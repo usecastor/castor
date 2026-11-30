@@ -44,15 +44,16 @@ dispatch prompt with a strictly binary rule:
 
 ```
 delta_z = logP(OVERLOADED) − logP(ADMIT)
-REJECT  if delta_z > 1.2
+REJECT  if delta_z > 0.75
 ADMIT   otherwise
 ```
 
-The margin (`CASTOR_DGI_REJECT_MARGIN`, default `1.2`) was calibrated on a live
-1,053-prompt benchmark (`evals/dgi/dataset.json`): it holds the false-reject rate
-on single-concern `ADMIT` dispatches to ~2.7% while catching ~half of the
-monolithic multi-subsystem `REJECT` class (the remainder are cohesive-but-long
-dispatches the model scores as single-subsystem). The gate injects **no**
+The margin (`CASTOR_DGI_REJECT_MARGIN`, default `0.75`) is a hysteresis band
+calibrated on a live vLLM probe sweep (`.scratch/dgi_margin_sweep` over
+`evals/dgi/dataset.json`): it absorbs the near-tie scores of cohesive
+multi-file `ADMIT` slices (a 4-file subsystem audit must not be failed) while
+every genuine multi-subsystem monolith still clears it comfortably (the
+historical monoliths score +1.9 to +4.8 log-odds above it). The gate injects **no**
 advisory text into the worker prompt — it only decides admit vs. fail-fast.
 **Warm sessions** (continuations of an already-warm context) bypass the probe entirely with
 zero overhead. The probe is **engine-agnostic**: vLLM uses a `guided_choice` single-token

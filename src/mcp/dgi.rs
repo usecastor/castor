@@ -16,29 +16,31 @@ use serde_json::json;
 
 /// Shared classification rubric for the DGI gatekeeper probe.
 ///
-/// Emphasizes cohesion (one coherent concern within a single subsystem, however
-/// many files it spans) versus unrelated multi-subsystem overhauls, so raw
-/// prompt length is not the deciding signal. The compact contrastive
-/// few-shot examples pin down the two failure modes of length-based
-/// classifiers: a long-but-cohesive task must be ADMITted, a short-but-sprawly
-/// multi-subsystem chain must be flagged OVERLOADED.
+/// Emphasizes cohesion (one coherent concern, however many files it spans)
+/// versus unsplit multi-subsystem overhauls, so raw prompt length is not the
+/// deciding signal. The compact contrastive few-shot examples pin down the two
+/// failure modes of length-based classifiers: a long-but-cohesive task must be
+/// ADMITted, a sprawling multi-subsystem chain must be flagged OVERLOADED.
 const CLASSIFY_RUBRIC: &str = concat!(
     "You are a decomposition gatekeeper. Classify the task below. ",
-    "ADMIT: a cohesive, bounded single-subsystem engineering task — one coherent ",
-    "concern, even if it touches several files within that one subsystem, or a focused ",
-    "audit of a single module/subsystem. ",
-    "OVERLOADED: (1) an unrelated multi-subsystem overhaul chaining distinct, ",
-    "independent subsystems (e.g. redesign A, rewrite B, re-architect C) with no single ",
-    "coherent goal; (2) a dispatch combining broad external web/paper research across ",
-    "multiple domains with deep codebase surgery and hardware sizing; or (3) a broad ",
-    "exhaustive read/audit across 2+ independent subsystems or >5 disparate files across ",
-    "multiple unrelated review criteria (which should be split into per-subsystem slices). ",
-    "The deciding test is cohesion and scope: if all work serves one bounded subsystem ",
-    "or single concern it is ADMIT; if it spans multiple independent subsystems or an ",
-    "exhaustive multi-file sweep it is OVERLOADED. ",
+    "ADMIT: a cohesive, bounded single-concern engineering task: one coherent concern ",
+    "served by all the work. This includes a bounded slice touching a small set of named ",
+    "files (2-4) even across a narrow subsystem seam (e.g. mcp/ + engine/ + platform.rs), ",
+    "a targeted bug-hunt, a PR review or hygiene pass, a single-module or single-subsystem ",
+    "audit, and a single-paper or focused research query. ",
+    "OVERLOADED: (1) an unsplit multi-subsystem overhaul chaining 3+ independent ",
+    "write/rewrite/re-architecture goals with no single coherent aim; (2) broad multi-domain ",
+    "web/paper research combined with deep codebase rewrites and deployment/hardware sizing; ",
+    "or (3) an exhaustive repo-wide or site-wide audit sweep scanning ~10+ disparate files ",
+    "or 3+ independent subsystems across multiple orthogonal review rubrics in a single pass. ",
+    "The deciding test is cohesion and scope: if all work serves one bounded subsystem or ",
+    "single concern it is ADMIT; if it spans multiple independent subsystems or an exhaustive ",
+    "multi-file sweep it is OVERLOADED. ",
     "Examples: ",
     "ADMIT — 'Add retry-with-backoff to the DGI probe in src/mcp/dgi.rs and thread the ",
     "new config knob through src/config.rs; add unit tests and run cargo test.' ",
+    "ADMIT — 'Read src/mcp/dgi.rs, src/mcp/mod.rs, and src/engine/lifecycle.rs to map how the ",
+    "DGI probe is built and sent, in one pass.' ",
     "ADMIT — 'Read-only audit of src/proxy/mod.rs and src/proxy/sanitize.rs for SSE framing bugs.' ",
     "OVERLOADED — 'Rewrite the config loader, re-architect the engine client onto a new ",
     "wire protocol, and rework the task registry schema, all in one dispatch.' ",

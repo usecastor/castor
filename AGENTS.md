@@ -62,7 +62,7 @@ Configuration precedence: `CASTOR_*` env vars > `~/.castor/config.json` (`$CASTO
 | `CASTOR_TOOL_PREFIX` | `castor` | Namespace prefix for MCP tools (`castor_coworker`, etc.). |
 | `CASTOR_WORKSPACE_SKELETON` | `true` | Prepend deterministic workspace skeleton to the system prompt. |
 | `CASTOR_TOOL_SPILL_BYTES` | `8192` | Max single tool output bytes before spilling to disk. |
-| `CASTOR_DGI_REJECT_MARGIN` / `BYPASS_WARM_SESSION` | `0.0` / `true` | DGI admission log-odds reject margin and warm-session bypass. |
+| `CASTOR_DGI_REJECT_MARGIN` / `BYPASS_WARM_SESSION` | `0.75` / `true` | DGI admission log-odds reject margin and warm-session bypass. |
 | `CASTOR_TURN_TIMEOUT_SECS` / `MAX_TURN_REASONING_TOKENS` | `600` / `16384` | Per-turn watchdog wall-clock and reasoning-token budgets (`0` disables). |
 | `CASTOR_SEARXNG_URL` / `CASTOR_BRAVE_API_KEY` | `http://127.0.0.1:8888/` / *(unset)* | Primary SearXNG endpoint and Brave fallback for `web_search`. |
 | `CASTOR_OPENALEX_EMAIL` / `CASTOR_OPENALEX_API_KEY` | *(unset)* | Optional polite-pool credentials for `paper_lookup`. |

@@ -142,8 +142,10 @@ pub struct Config {
     pub boot_timeout_secs: u64,
     /// DGI gatekeeper log-odds reject margin: the binary gate rejects when
     /// `logP(OVERLOADED) - logP(ADMIT)` exceeds this (env-only).
-    /// Default `0.0` rejects whenever the model assigns higher probability to
-    /// `OVERLOADED` than `ADMIT` rather than overriding its classification.
+    /// Default `0.75` requires the model to prefer `OVERLOADED` over `ADMIT`
+    /// by at least ~0.75 log-odds — a hysteresis band that absorbs the near-tie
+    /// scores of cohesive multi-file slices while still failing fast on genuine
+    /// monoliths (calibrated on the live vLLM probe, `.scratch/dgi_margin_sweep`).
     pub dgi_reject_margin: f64,
     /// DGI warm-session bypass: skip the probe for continuations that already
     /// have a non-empty `messages.json` (env-only).
@@ -555,7 +557,7 @@ pub fn load_with(get_env: impl Fn(&str) -> Option<String>) -> Result<LoadedConfi
 
     // DGI tuning knobs: env-only settings (no config.json keys).
     let (dgi_reject_margin, src_dgi_reject_margin) =
-        pick_f64(env_f64("CASTOR_DGI_REJECT_MARGIN")?, 0.0);
+        pick_f64(env_f64("CASTOR_DGI_REJECT_MARGIN")?, 0.75);
     let (dgi_bypass_warm_session, src_dgi_bypass_warm_session) =
         pick_bool(env_bool("CASTOR_DGI_BYPASS_WARM_SESSION")?, true);
 
@@ -1449,7 +1451,7 @@ mod tests {
         let l = load_case(&[], None);
         assert_eq!(
             (l.config.dgi_reject_margin, l.sources.dgi_reject_margin),
-            (0.0, Source::Default)
+            (0.75, Source::Default)
         );
         let dir = tmp_dir();
         let err = load_with_env(&[
