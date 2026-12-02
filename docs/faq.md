@@ -13,8 +13,8 @@ Castor is written in Rust (2024 edition) as an in-process agent microkernel. It 
 ### Q2: What is the "HyperQwen MTP" serving recipe?
 **A**: HyperQwen is our specialized serving configuration for `Qwen3.8-27B-W4A16-AutoRound`. It combines:
 1. **AutoRound W4A16 Quantization**: Compresses the 27B model into ~17 GB of VRAM while preserving >99% perplexity of full FP16 weights.
-2. **Multi-Token Prediction (MTP k=3)**: Speculative decoding where the model predicts 3 future tokens simultaneously in a single forward pass, verified by the base model. This boosts sustained decode speed to 280 tokens/sec across 4 concurrent streams with peak speculative bursts hitting 1,995 tok/s.
-3. **PagedAttention & Prefix Caching**: Pre-caches the Turn-1 system prompt and workspace skeleton, achieving a 93.7% KV-cache hit rate.
+2. **Multi-Token Prediction (MTP k=3)**: Speculative decoding where the model predicts 3 future tokens simultaneously in a single forward pass, verified by the base model. Throughput is engine-reported where available (vLLM per-request metrics, llama.cpp timings, SGLang meta_info); sessions recorded before those fields existed are backfilled from 3,176 engine-measured requests. The recorded ledger runs at 111.2 tok/s decode, 914 tok/s fresh prefill, and 12.8k tok/s effective ingestion including cache reads.
+3. **PagedAttention & Prefix Caching**: Pre-caches the Turn-1 system prompt and workspace skeleton. Cache-hit rate is computed from engine-reported cache-read tokens; on the recorded ledger it is 93.8% of cache-eligible prompt tokens.
 
 ### Q3: How does the In-Memory AST Syntax Gate work?
 **A**: When an autonomous agent attempts to edit a file via `edit_file` or `ast_replace`, Castor applies the diff in memory and immediately parses the rewritten buffer using `tree-sitter`. If the tree contains any `ERROR` or `UNDEFINED` syntax nodes, the write is aborted and an error is returned to the model with the exact parse failure coordinates. This guarantees that hallucinated syntax errors never corrupt the user's repository on disk.
@@ -34,7 +34,7 @@ Castor is written in Rust (2024 edition) as an in-process agent microkernel. It 
 
 ### Q5: "Claude Haiku 5.5 is $0.10 per million tokens. Why should I buy a GPU?"
 **A**:
-1. **Autonomous Volume**: Autocomplete uses 500 tokens. An autonomous agent uses 2M to 5M tokens per complex task. Over 60 days, our production telemetry ran **2.56 Billion tokens**. On Haiku, that would still have cost hundreds of dollars, and on Sonnet over $5,500. On Castor, local electricity cost **$9.07**.
+1. **Autonomous Volume**: Autocomplete uses 500 tokens. An autonomous agent uses 2M to 5M tokens per complex task. The recorded window (4 Sep - 30 Nov 2026) processed **3.26 billion tokens**. At Claude Sonnet 5 list prices, including the 5-minute cache TTL, that is **$1,810.65** (93.8% of cache-eligible prompt tokens are cache reads); local electricity was **$10.62** (250 W over 236 h of session wall clock).
 2. **Regulatory & Egress Compliance**: Under DoD CMMC Level 2, ITAR, HIPAA, and client NDAs, sending proprietary code to third-party cloud APIs is illegal or contractually forbidden. Egress policy is a binary filter: if code cannot leave the building, cloud price cuts are completely irrelevant.
 3. **Operating Safety**: Haiku provides raw text tokens, not a secured sandbox. Castor wraps local models in a 5-layer containment sandbox, an in-memory AST syntax gate, and a dynamic slot semaphore that prevents GPU out-of-memory crashes.
 

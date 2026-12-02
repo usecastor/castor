@@ -134,6 +134,28 @@ same workspace so repeat prompts avoid full re-prefill penalties.
 
 ---
 
+## Telemetry Projection
+
+`<state>/sessions/*/events.jsonl` and the terminal task records are the only
+authority. `castor stats` folds them into `telemetry/stats.json` on demand and
+persists the result; the projection cache is keyed by `(size, mtime)` so
+appended dispatches and task status transitions invalidate it.
+
+- Cache-read tokens come from engine usage only.
+- Decode and prefill speed come from `llama.cpp` `timings`, SGLang
+  `meta_info`, or vLLM per-request `metrics`. Sessions recorded before those
+  fields existed are backfilled per session from engine-measured request
+  traces (`scripts/backfill_velocity.py`); native
+  timings always win and the card labels backfilled turns.
+- `inference_compute_ms` is the sum of per-request prefill + decode and can
+  exceed wall clock when slots overlap.
+- Cost uses the benchmark list price with a 5-minute cache TTL (uncached prompt, cache read, expired cache write, output).
+- Task totals include every terminal status found on disk.
+- `castor stats --verify` compares a cold derivation with the cached one and
+  exits non-zero on drift.
+
+---
+
 ## MCP Tool Surface
 
 Castor registers three stdio MCP tools:

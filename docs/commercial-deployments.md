@@ -9,7 +9,7 @@
 
 Castor provides an in-process, zero-trust autonomous agent microkernel that turns on-premises GPU infrastructure into an uncapped, 24/7 software engineering team. By pairing with local OpenAI-compatible serving engines (such as vLLM or llama.cpp) running Qwen3.8-27B with Multi-Token Prediction (MTP), Castor delivers:
 
-- **280 tok/s Sustained Throughput** across 4 concurrent developer streams.
+- **Engine-reported throughput** across concurrent developer streams; `castor stats` shows decode/prefill only when the serving engine publishes per-request timings.
 - **$0 Marginal API Cost**: Eliminates token meters ($500–$2,000/developer/month cloud API charges).
 - **Zero Network Egress by Construction**: Verified 5-layer path containment and zero outbound network calls, fully compliant with DoD CMMC Level 2, ITAR, and client NDAs.
 - **In-Memory AST Syntax Verification**: Pre-validates every code modification via tree-sitter before disk commit, preventing repository breakage.
@@ -73,7 +73,7 @@ bash scripts/wsl/start_swarm.sh
 ```
 This launcher automatically initializes:
 - `Qwen3.8-27B-W4A16-AutoRound-fast` (27B dense model quantized to ~17GB VRAM).
-- `SPEC=mtp`, `DRAFT_TOKENS=3` (Multi-Token Prediction delivering 280 tok/s burst).
+- `SPEC=mtp`, `DRAFT_TOKENS=3` (Multi-Token Prediction; throughput is read from the engine's own timings, never inferred).
 - `MAX_SEQS=4`, `MAX_LEN=150000` (4 concurrent streams with 150k context window).
 - `PREFIX_CACHE=1` (PagedAttention prefix caching for warm workspace prompts).
 

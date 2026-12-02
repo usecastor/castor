@@ -2,7 +2,7 @@
 
 <a href="#the-receipts">
   <img src="docs/assets/hero-savings.svg"
-       alt="Castor: 99.85% cheaper than a cloud-only agent. $5,039.32 at Claude Sonnet 5 rates vs $7.53 in local electricity over 63 days and 2.31B tokens."
+       alt="Castor: 99.4% below cloud list price. $1,810.65 at Claude Sonnet 5 rates vs $10.62 in local electricity over 88 days and 3.26B tokens, at 111.2 tok/s decode."
        width="100%">
 </a>
 
@@ -49,29 +49,38 @@ Castor splits the job in two:
 
 ## The receipts
 
-These numbers come straight from `castor stats` on a real workstation, from **4 Sep to 6 Nov 2026**. They are not projections.
+These numbers come from `castor stats`, which projects the session ledger
+plus the historical baseline. The window covers **4 Sep to 30 Nov 2026**, including 432 earlier
+sessions folded in from the historical baseline (`--live-only` restricts the
+card to ledgers still on disk).
 
 <div align="center">
 
 | | |
 |---:|:---|
-| **\$5,039.32** | what the same workload would have cost at Claude Sonnet 5 API rates |
-| **\$7.53** | what it actually cost: 41.8 kWh of GPU electricity |
-| **\$5,031.79** | saved in 63 days, a **99.85% margin** |
-| **2.31 B** | tokens processed locally instead of billed |
-| **41,202** | agent turns across 993 sessions |
-| **96.7%** | tool-call success rate across 56,109 calls |
-| **93.7%** | KV prefix-cache hit rate, so repeated context stays warm |
+| **\$1,810.65** | Claude Sonnet 5 API list price for the same workload (\$2 uncached / \$0.20 read / \$2.50 write after the 5-minute TTL / \$10 output per MTok) |
+| **\$10.62** | local electricity upper bound: 59.0 kWh at 250 W over 236 h of session wall clock, \$0.18/kWh |
+| **\$1,800.03** | below list price, a **99.41% margin** |
+| **3.26 B** | tokens processed locally instead of billed |
+| **57,478** | agent turns across 1,393 sessions |
+| **97.3%** | tool-call success rate across 79,035 calls |
+| **93.8%** | KV prefix-cache hit rate on cache-eligible prompt tokens |
 
 </div>
 
-<details>
-<summary><b>See the raw telemetry screenshot</b></summary>
-<br>
-<img src="docs/assets/stats.webp" alt="Raw castor stats output" width="100%">
-</details>
+Velocity: **111.2 tok/s token-weighted decode**, **914 tok/s fresh prefill**, and **12.8k tok/s effective ingestion** including cache reads.
+New vLLM sessions report these natively (`--enable-per-request-metrics`), as do
+llama.cpp (`timings`) and SGLang (`meta_info`). Sessions recorded before those
+timings existed are backfilled per session from 3,176 engine-measured vLLM
+requests; the card labels the
+backfilled turns and `telemetry/velocity_backfill.json` records the method.
 
-Run `castor stats` yourself and you'll get the same breakdown for your own usage.
+Run `castor stats --verify` yourself: it re-derives with the projection cache
+disabled and fails on any drift.
+
+The dated Nov 2026 report and its dashboard screenshot are kept under
+[`docs/archive/`](docs/archive/); their figures used full-rate prompt pricing
+and do not reproduce.
 
 ---
 
