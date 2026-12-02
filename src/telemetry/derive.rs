@@ -39,6 +39,13 @@ pub(super) struct SessionAgg {
     pub(super) cached_tokens: u64,
     #[serde(default)]
     pub(super) cache_eligible_prompt_tokens: u64,
+    /// Cache reads that would still be inside a 5-minute cloud cache TTL.
+    #[serde(default)]
+    pub(super) cloud_cache_read_tokens: u64,
+    /// Cache reads whose previous turn was more than 5 minutes earlier: a
+    /// cloud cache would have expired and re-billed them as a cache write.
+    #[serde(default)]
+    pub(super) cloud_cache_write_tokens: u64,
     pub(super) completion_tokens: u64,
     pub(super) reasoning_tokens: u64,
     pub(super) tool_calls: u64,
@@ -54,31 +61,26 @@ pub(super) struct SessionAgg {
     pub(super) events_by_day: BTreeMap<String, DayEvents>,
     #[serde(default)]
     pub(super) is_final: bool,
+    /// Fresh prompt tokens the engine evaluated (cache misses), summed over
+    /// turns that reported engine timings.
     #[serde(default)]
-    pub(super) decode_duration_ms: f64,
+    pub(super) engine_prompt_tokens: u64,
+    /// Engine-reported prefill time (ms).
     #[serde(default)]
-    pub(super) decode_tokens: u64,
+    pub(super) engine_prompt_ms: f64,
+    /// Turns that published an engine prefill time.
     #[serde(default)]
-    pub(super) peak_decode_tps: Option<f64>,
+    pub(super) engine_prompt_turns: u64,
+    /// Tokens decoded by the engine.
     #[serde(default)]
-    pub(super) ttft_sum_ms: f64,
+    pub(super) engine_decode_tokens: u64,
+    /// Engine-reported decode time (ms).
     #[serde(default)]
-    pub(super) ttft_count: u64,
-    #[serde(default)]
-    pub(super) prefill_prompt_tokens: u64,
+    pub(super) engine_decode_ms: f64,
     #[serde(default)]
     pub(super) max_prompt_tokens: u64,
     #[serde(default)]
     pub(super) max_reasoning_tokens: u64,
-    /// Fastest TTFT (ms) observed in this session (best prefill latency).
-    #[serde(default)]
-    pub(super) min_ttft_ms: Option<f64>,
-    /// Real GPU model-compute time (ms): the sum of `ttft + decode` across all
-    /// qualifying turns. Tracked per turn regardless of whether the session
-    /// ever wrote a `final` event, so a crashed session's compute time is not
-    /// dropped to zero.
-    #[serde(default)]
-    pub(super) inference_compute_ms: f64,
 }
 
 #[derive(Deserialize)]
@@ -99,13 +101,14 @@ struct FastEvent<'a> {
     cached_tokens: Option<u64>,
     completion_tokens: Option<u64>,
     reasoning_tokens: Option<u64>,
-    tokens_per_sec: Option<f64>,
-    ttft_ms: Option<f64>,
-    total_ms: Option<f64>,
     cache_read_input_tokens: Option<u64>,
     cached_prompt_tokens: Option<u64>,
     cache_read_tokens: Option<u64>,
     prompt_tokens_details: Option<FastPromptDetails>,
+    engine_prompt_tokens: Option<u64>,
+    engine_prompt_ms: Option<f64>,
+    engine_decode_tokens: Option<u64>,
+    engine_decode_ms: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -127,14 +130,15 @@ struct FastMetrics {
     cached_tokens: Option<u64>,
     completion_tokens: Option<u64>,
     reasoning_tokens: Option<u64>,
-    tokens_per_sec: Option<f64>,
-    ttft_ms: Option<f64>,
-    total_ms: Option<f64>,
     cache_read_input_tokens: Option<u64>,
     cached_prompt_tokens: Option<u64>,
     cache_read_tokens: Option<u64>,
     prompt_tokens_details: Option<FastPromptDetails>,
     usage: Option<FastUsage>,
+    engine_prompt_tokens: Option<u64>,
+    engine_prompt_ms: Option<f64>,
+    engine_decode_tokens: Option<u64>,
+    engine_decode_ms: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -143,15 +147,27 @@ struct FastPromptDetails {
 }
 
 impl<'a> FastEvent<'a> {
-    fn timing(&self) -> (Option<f64>, Option<f64>, Option<f64>) {
+    /// Engine-reported timing block:
+    /// `(prompt_tokens, prompt_ms, decode_tokens, decode_ms)`.
+    ///
+    /// Only values the serving engine published are returned; a turn without
+    /// them contributes nothing, so client wall clock never becomes a hardware
+    /// metric.
+    fn engine(&self) -> (Option<u64>, Option<f64>, Option<u64>, Option<f64>) {
         if let Some(m) = &self.metrics {
             (
-                m.ttft_ms.or(self.ttft_ms),
-                m.total_ms.or(self.total_ms),
-                m.tokens_per_sec.or(self.tokens_per_sec),
+                m.engine_prompt_tokens,
+                m.engine_prompt_ms,
+                m.engine_decode_tokens,
+                m.engine_decode_ms,
             )
         } else {
-            (self.ttft_ms, self.total_ms, self.tokens_per_sec)
+            (
+                self.engine_prompt_tokens,
+                self.engine_prompt_ms,
+                self.engine_decode_tokens,
+                self.engine_decode_ms,
+            )
         }
     }
 
@@ -206,19 +222,12 @@ impl<'a> FastEvent<'a> {
 pub(super) struct FastTask<'a> {
     #[serde(borrow)]
     pub(super) status: Option<&'a str>,
+    #[serde(alias = "endedAt", alias = "finishedAt")]
     pub(super) ended_at: Option<u64>,
+    #[serde(alias = "startedAt")]
     pub(super) started_at: Option<u64>,
+    #[serde(alias = "createdAt")]
     pub(super) created_at: Option<u64>,
-}
-
-impl FastTask<'_> {
-    /// Task execution duration in ms (`ended_at - started_at`), `None` when
-    /// either bound is missing or the interval is degenerate.
-    pub(super) fn execution_ms(&self) -> Option<u64> {
-        let start = self.started_at?;
-        let end = self.ended_at?;
-        end.checked_sub(start)
-    }
 }
 
 /// Format an epoch-millisecond instant as a UTC civil date string
@@ -262,7 +271,7 @@ pub(super) fn read_dir_or_empty(dir: &Path) -> Vec<PathBuf> {
 pub(super) fn parse_session_events(raw: &str, since: Option<i128>) -> Option<SessionAgg> {
     let mut agg = SessionAgg::default();
     let mut any = false;
-    let mut prev_prompt_tokens: u64 = 0;
+    let mut last_dispatch_ms: Option<i128> = None;
 
     for line in raw.lines() {
         let line = line.trim();
@@ -305,81 +314,51 @@ pub(super) fn parse_session_events(raw: &str, since: Option<i128>) -> Option<Ses
                 let p = prompt.unwrap_or(0);
                 let comp = completion.unwrap_or(0);
                 agg.prompt_tokens += p;
-                let c_tok = cached.or_else(|| {
-                    if prev_prompt_tokens > 0 {
-                        Some(prev_prompt_tokens.min(p))
-                    } else if p > 131_072 {
-                        // Default prefix cache ratio for large initial dispatches (>128k)
-                        Some(((p as f64) * 0.9390).round() as u64)
-                    } else {
-                        None
-                    }
-                });
-                if let Some(c) = c_tok {
+                // Cache counts are evidence, not inference: only tokens the
+                // engine explicitly reported as reused are counted.
+                if let Some(c) = cached {
                     agg.cached_tokens += c;
                     agg.cache_eligible_prompt_tokens += p;
+                    // Cloud prompt caches expire after five minutes. Only
+                    // reads whose previous turn lands inside that window can
+                    // be billed at the cache-read rate; the rest would need a
+                    // fresh write at 1.25x.
+                    let within_ttl = last_dispatch_ms
+                        .zip(ms)
+                        .is_some_and(|(prev, now)| now.saturating_sub(prev) <= 300_000);
+                    if within_ttl {
+                        agg.cloud_cache_read_tokens += c;
+                    } else {
+                        agg.cloud_cache_write_tokens += c;
+                    }
                 }
-                prev_prompt_tokens = p;
                 agg.completion_tokens += comp;
                 let r = reasoning.unwrap_or(0);
                 agg.reasoning_tokens += r;
                 agg.max_prompt_tokens = agg.max_prompt_tokens.max(p);
                 agg.max_reasoning_tokens = agg.max_reasoning_tokens.max(r);
 
-                let (ttft_opt, total_opt, _) = ev.timing();
-                if let Some(ttft) = ttft_opt
-                    && ttft >= 0.0
-                {
-                    // A 0.0 ttft is a "not measured" sentinel, not a real
-                    // prefill observation — it must not inflate the TTFT
-                    // count/sum (which would bias the average) nor contribute
-                    // prompt tokens into the prefill-throughput denominator.
-                    if ttft > 0.0 {
-                        agg.ttft_sum_ms += ttft;
-                        agg.ttft_count += 1;
-                        agg.min_ttft_ms = Some(agg.min_ttft_ms.map_or(ttft, |cur| cur.min(ttft)));
-                        if p > 0 {
-                            agg.prefill_prompt_tokens += p;
-                        }
-                    }
-                    if let Some(total) = total_opt
-                        && total > ttft
-                    {
-                        let decode_ms = total - ttft;
-                        if decode_ms >= 50.0 && comp > 0 {
-                            let turn_tps = (comp as f64) / (decode_ms / 1000.0);
-                            // Generous ceiling: admit high-acceptance DFlash2
-                            // speculative-decode bursts (hundreds of t/s)
-                            // instead of capping them at the 250 t/s that
-                            // used to silently drop them from the peak/sustained
-                            // decode metrics; the `decode_ms >= 50.0` guard
-                            // above still filters zero-duration division
-                            // artifacts.
-                            if turn_tps <= 2000.0 {
-                                agg.decode_duration_ms += decode_ms;
-                                agg.decode_tokens += comp;
-                                // Real GPU compute time: prefill (TTFT) +
-                                // decode for this turn, tracked even for
-                                // sessions that never write a `final` event.
-                                if ttft > 0.0 {
-                                    agg.inference_compute_ms += ttft + decode_ms;
-                                }
-                                if comp >= 4 && decode_ms >= 80.0 {
-                                    agg.peak_decode_tps = Some(
-                                        agg.peak_decode_tps
-                                            .map_or(turn_tps, |cur| cur.max(turn_tps)),
-                                    );
-                                }
-                            }
-                        }
-                    }
+                if let Some(now) = ms {
+                    last_dispatch_ms = Some(now);
+                }
+                let (ep, ep_ms, ed, ed_ms) = ev.engine();
+                // Tokens and time must arrive together: a duration without a
+                // token count would poison the token-weighted rate.
+                if let (Some(n), Some(ms)) = (ep, ep_ms.filter(|x| x.is_finite() && *x > 0.0)) {
+                    agg.engine_prompt_tokens += n;
+                    agg.engine_prompt_ms += ms;
+                    agg.engine_prompt_turns += 1;
+                }
+                if let (Some(n), Some(ms)) = (ed, ed_ms.filter(|x| x.is_finite() && *x > 0.0)) {
+                    agg.engine_decode_tokens += n;
+                    agg.engine_decode_ms += ms;
                 }
 
                 if let Some(day) = day {
                     let ev_day = agg.events_by_day.entry(day).or_default();
                     ev_day.turns += 1;
                     ev_day.prompt_tokens += p;
-                    if let Some(c) = c_tok {
+                    if let Some(c) = cached {
                         ev_day.cached_tokens += c;
                         ev_day.cache_eligible_prompt_tokens += p;
                     }
@@ -408,7 +387,9 @@ pub(super) fn parse_session_events(raw: &str, since: Option<i128>) -> Option<Ses
             Some("final") => {
                 agg.is_final = true;
                 if let Some(d) = ev.duration_ms {
-                    agg.duration_ms = Some(d);
+                    // A session directory can hold several dispatches. Sum
+                    // their wall clock instead of keeping only the last one.
+                    agg.duration_ms = Some(agg.duration_ms.unwrap_or(0).saturating_add(d));
                 }
             }
             _ => {}
@@ -578,39 +559,39 @@ mod tests {
         assert!(agg.first_ms.unwrap() < agg.last_ms.unwrap());
     }
 
-    /// Regression guard (#18): a `ttft_ms` of exactly `0.0` is a "not
-    /// measured" sentinel and must NOT collapse `min_ttft_ms` (and the average)
-    /// to zero. Only strictly-positive TTFTs are admitted to the min.
+    /// Velocity is engine-reported only: client `ttft_ms` / `total_ms` are
+    /// ignored, cache counts are never synthesized, and a turn without engine
+    /// timings contributes zero to the engine accumulators.
     #[test]
-    fn min_ttft_ignores_zero_sentinel() {
+    fn engine_timings_are_the_only_velocity_source() {
         let ledger = concat!(
-            // First dispatch has no measured TTFT (0.0 sentinel); it must not
-            // drive the min to zero.
-            "{\"type\":\"dispatch\",\"turn\":1,\"timestamp\":\"2026-10-01T12:00:00.000Z\",\"metrics\":{\"prompt_tokens\":1000,\"ttft_ms\":0.0}}\n",
-            // Second dispatch has a real 250ms TTFT.
-            "{\"type\":\"dispatch\",\"turn\":2,\"timestamp\":\"2026-10-01T12:00:01.000Z\",\"metrics\":{\"prompt_tokens\":1000,\"ttft_ms\":250.0}}\n",
-            // Third dispatch has a 100ms TTFT — the true min.
-            "{\"type\":\"dispatch\",\"turn\":3,\"timestamp\":\"2026-10-01T12:00:02.000Z\",\"metrics\":{\"prompt_tokens\":1000,\"ttft_ms\":100.0}}\n",
-            // Terminal so the session is finalized.
-            "{\"type\":\"final\",\"status\":\"completed\",\"duration_ms\":1000,\"timestamp\":\"2026-10-01T12:00:03.000Z\"}\n",
+            "{\"type\":\"dispatch\",\"turn\":1,\"timestamp\":\"2026-10-01T12:00:00.000Z\",\"metrics\":{\"prompt_tokens\":1000,\"cached_tokens\":400,\"completion_tokens\":200,\"ttft_ms\":9000.0,\"total_ms\":9500.0}}\n",
+            "{\"type\":\"dispatch\",\"turn\":2,\"timestamp\":\"2026-10-01T12:00:01.000Z\",\"metrics\":{\"prompt_tokens\":2000,\"cached_tokens\":1500,\"completion_tokens\":300,\"engine_prompt_tokens\":500,\"engine_prompt_ms\":250.0,\"engine_decode_tokens\":300,\"engine_decode_ms\":6000.0}}\n",
+            "{\"type\":\"final\",\"status\":\"completed\",\"duration_ms\":1000,\"timestamp\":\"2026-10-01T12:00:02.000Z\"}\n",
         );
         let agg = parse_session_events(ledger, None).expect("ledger parses");
-        // Only the two strictly-positive TTFTs count as observations; the
-        // 0.0 sentinel is a "not measured" marker, not a real prefill.
-        assert_eq!(agg.ttft_count, 2);
-        // But the min must be 100.0, not the 0.0 sentinel.
-        assert_eq!(agg.min_ttft_ms, Some(100.0));
+        assert_eq!(agg.turns, 2);
+        // Client timing is not aggregated anywhere.
+        assert_eq!(agg.engine_prompt_tokens, 500);
+        assert_eq!(agg.engine_prompt_ms, 250.0);
+        assert_eq!(agg.engine_prompt_turns, 1);
+        assert_eq!(agg.engine_decode_tokens, 300);
+        assert_eq!(agg.engine_decode_ms, 6000.0);
+        assert_eq!(agg.cached_tokens, 1900);
+    }
 
-        // A session with ONLY 0.0 sentinels yields no TTFT observations at
-        // all.
-        let only_zero = concat!(
-            "{\"type\":\"dispatch\",\"turn\":1,\"timestamp\":\"2026-10-01T12:00:00.000Z\",\"metrics\":{\"prompt_tokens\":1000,\"ttft_ms\":0.0}}\n",
-            "{\"type\":\"final\",\"status\":\"completed\",\"duration_ms\":1000,\"timestamp\":\"2026-10-01T12:00:01.000Z\"}\n",
+    /// A turn that reports no cache count contributes nothing; the old
+    /// previous-prompt / 0.939 heuristics no longer fabricate hits.
+    #[test]
+    fn cache_counts_are_never_synthesized() {
+        let ledger = concat!(
+            "{\"type\":\"dispatch\",\"turn\":1,\"timestamp\":\"2026-10-01T12:00:00.000Z\",\"metrics\":{\"prompt_tokens\":200000}}\n",
+            "{\"type\":\"dispatch\",\"turn\":2,\"timestamp\":\"2026-10-01T12:00:01.000Z\",\"metrics\":{\"prompt_tokens\":210000}}\n",
+            "{\"type\":\"final\",\"status\":\"completed\",\"duration_ms\":1000,\"timestamp\":\"2026-10-01T12:00:02.000Z\"}\n",
         );
-        let agg0 = parse_session_events(only_zero, None).expect("ledger parses");
-        assert_eq!(agg0.ttft_count, 0);
-        assert_eq!(agg0.ttft_sum_ms, 0.0);
-        assert_eq!(agg0.min_ttft_ms, None);
+        let agg = parse_session_events(ledger, None).expect("ledger parses");
+        assert_eq!(agg.cached_tokens, 0);
+        assert_eq!(agg.cache_eligible_prompt_tokens, 0);
     }
 
     /// Regression guard: a ledger carrying non-canonical schema spellings

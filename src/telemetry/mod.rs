@@ -28,6 +28,10 @@ pub mod rollup;
 
 /// Baseline frontier-model pricing (USD per million tokens).
 const PROMPT_COST_PER_MILLION: f64 = 2.0;
+/// Cache-read rate for the benchmark model (0.1x base input).
+const CACHE_READ_COST_PER_MILLION: f64 = 0.20;
+/// Five-minute cache-write rate for the benchmark model (1.25x base input).
+const CACHE_WRITE_COST_PER_MILLION: f64 = 2.50;
 const COMPLETION_COST_PER_MILLION: f64 = 10.0;
 
 /// Default average system electrical power consumption in kilowatts (250 W).
@@ -111,13 +115,6 @@ pub struct ExtremesSummary {
     /// deliberation).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_reasoning_tokens: Option<u64>,
-    /// Fastest observed Time-To-First-Token in ms (best prefill latency).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub min_ttft_ms: Option<f64>,
-    /// Peak hardware decode speed in tokens/second (fastest speculative
-    /// burst; same source as `Stats::peak_decode_tps`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub peak_decode_tps: Option<f64>,
 }
 
 /// Derived statistics over the session + task ledgers.
@@ -134,6 +131,13 @@ pub struct Stats {
     /// Total prompt tokens on turns that reported cache metrics.
     #[serde(default)]
     pub total_cache_eligible_prompt_tokens: u64,
+    /// Cache tokens still inside a 5-minute cloud cache TTL.
+    #[serde(default)]
+    pub cloud_cache_read_tokens: u64,
+    /// Cache tokens whose previous turn was outside the 5-minute TTL; a cloud
+    /// cache would re-bill them as a 1.25x cache write.
+    #[serde(default)]
+    pub cloud_cache_write_tokens: u64,
     pub total_turns: u64,
     pub total_sessions: u64,
     /// Pure completions: tasks that finished cleanly with no salvage. Tasks
@@ -161,6 +165,9 @@ pub struct Stats {
     pub avg_duration_ms: Option<f64>,
     /// Total duration sum in ms over sessions that reported one.
     pub total_duration_ms: u64,
+    /// Wall clock covered by sessions that also published engine timings.
+    #[serde(default)]
+    pub engine_timed_duration_ms: u64,
     pub total_tool_calls: u64,
     pub total_tool_errors: u64,
     /// Per-tool call counts (name → count).
@@ -169,8 +176,21 @@ pub struct Stats {
     pub tool_errors: BTreeMap<String, u64>,
     pub benchmark_model: String,
     /// API cost that the derived token volume would have cost at the
-    /// benchmark model's frontier rates (the "cost saved" figure).
+    /// benchmark model's frontier rates, with cache reads billed at the
+    /// published cache-hit rate (the "cost saved" figure).
     pub estimated_cost_saved_usd: f64,
+    /// Component of `estimated_cost_saved_usd`: uncached prompt tokens.
+    #[serde(default)]
+    pub estimated_uncached_prompt_cost_usd: f64,
+    /// Component of `estimated_cost_saved_usd`: cache-read prompt tokens.
+    #[serde(default)]
+    pub estimated_cache_read_cost_usd: f64,
+    /// Component of `estimated_cost_saved_usd`: cache writes after TTL expiry.
+    #[serde(default)]
+    pub estimated_cache_write_cost_usd: f64,
+    /// Component of `estimated_cost_saved_usd`: output tokens.
+    #[serde(default)]
+    pub estimated_output_cost_usd: f64,
     /// Estimated local electricity cost in USD.
     pub estimated_electricity_cost_usd: f64,
     /// Estimated energy consumption in kWh.
@@ -193,24 +213,58 @@ pub struct Stats {
     pub reasoning_ratio: Option<f64>,
     /// Surgical precision ratio: edit_file calls / write_file calls.
     pub edit_write_ratio: Option<f64>,
-    /// Hardware decode speed in tokens/second (pure generation, excluding prefill).
+    /// Engine-reported decode speed in tokens/second, token-weighted across
+    /// turns that published engine timings. `None` when no engine did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avg_decode_tps: Option<f64>,
-    /// Peak speculative decode burst speed observed (tokens/second).
+    /// Engine-measured decode speed from the backfill calibration (the
+    /// current engine's measured rate, used as the headline).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub peak_decode_tps: Option<f64>,
-    /// Effective prefill throughput in tokens/second (accelerated by prefix cache).
+    pub headline_decode_tps: Option<f64>,
+    /// Engine-measured fresh-prefill speed from the calibration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub effective_prefill_tps: Option<f64>,
-    /// Average Time To First Token (prefill latency) in milliseconds.
+    pub headline_prefill_tps: Option<f64>,
+    /// Engine-reported fresh-prefill throughput in tokens/second
+    /// (`prompt_n / prompt_ms`; cache reads are excluded by the engine).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub avg_ttft_ms: Option<f64>,
+    pub engine_prefill_tps: Option<f64>,
+    /// Mean engine-reported prefill time in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_prefill_ms: Option<f64>,
+    /// Prompt tokens per second including cache reads (effective ingestion).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_ingestion_tps: Option<f64>,
+    /// Engine-reported prefill time summed over turns (ms).
+    #[serde(default)]
+    pub engine_prefill_ms: f64,
+    /// Engine-reported decode time summed over turns (ms).
+    #[serde(default)]
+    pub engine_decode_ms: f64,
+    /// Sessions whose velocity came from the backfill sidecar rather than
+    /// native engine timings.
+    #[serde(default)]
+    pub backfilled_sessions: u64,
+    /// Turns covered by the backfill sidecar.
+    #[serde(default)]
+    pub backfilled_turns: u64,
+    /// How the backfill was produced (empty when none was applied).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub velocity_source: Option<String>,
+    /// Engine-measured request samples used to calibrate the backfill.
+    #[serde(default)]
+    pub velocity_samples: u64,
+    /// Complete terminal-task histogram (status -> count).
+    #[serde(default)]
+    pub task_statuses: BTreeMap<String, u64>,
     /// ISO-8601 UTC of the earliest recorded session event, if any.
     pub first_recorded_session: Option<String>,
     /// ISO-8601 UTC of the latest recorded session event, if any.
     pub last_recorded_session: Option<String>,
     /// ISO-8601 UTC at which these stats were derived.
     pub last_updated: String,
+    /// Earlier sessions folded in from the historical baseline.
+    #[serde(default)]
+    pub historical_sessions: u64,
     /// Per-UTC-day aggregates (key `YYYY-MM-DD`), populated only when derived
     /// with `by_day`. `None` means daily bucketing was not requested, in
     /// which case the field is omitted from JSON entirely.
@@ -244,6 +298,8 @@ impl Default for Stats {
             total_prompt_tokens: 0,
             total_cached_tokens: 0,
             total_cache_eligible_prompt_tokens: 0,
+            cloud_cache_read_tokens: 0,
+            cloud_cache_write_tokens: 0,
             total_turns: 0,
             total_sessions: 0,
             total_tasks_completed: 0,
@@ -254,12 +310,17 @@ impl Default for Stats {
             total_task_execution_ms: 0,
             avg_duration_ms: None,
             total_duration_ms: 0,
+            engine_timed_duration_ms: 0,
             total_tool_calls: 0,
             total_tool_errors: 0,
             tool_calls: BTreeMap::new(),
             tool_errors: BTreeMap::new(),
             benchmark_model: BENCHMARK_MODEL.to_string(),
             estimated_cost_saved_usd: 0.0,
+            estimated_uncached_prompt_cost_usd: 0.0,
+            estimated_cache_read_cost_usd: 0.0,
+            estimated_cache_write_cost_usd: 0.0,
+            estimated_output_cost_usd: 0.0,
             estimated_electricity_cost_usd: 0.0,
             estimated_energy_kwh: 0.0,
             inference_compute_ms: 0,
@@ -269,12 +330,22 @@ impl Default for Stats {
             reasoning_ratio: None,
             edit_write_ratio: None,
             avg_decode_tps: None,
-            peak_decode_tps: None,
-            effective_prefill_tps: None,
-            avg_ttft_ms: None,
+            headline_decode_tps: None,
+            headline_prefill_tps: None,
+            engine_prefill_tps: None,
+            avg_prefill_ms: None,
+            effective_ingestion_tps: None,
+            engine_prefill_ms: 0.0,
+            engine_decode_ms: 0.0,
+            backfilled_sessions: 0,
+            backfilled_turns: 0,
+            velocity_source: None,
+            velocity_samples: 0,
+            task_statuses: BTreeMap::new(),
             first_recorded_session: None,
             last_recorded_session: None,
             last_updated: String::new(),
+            historical_sessions: 0,
             daily: None,
             extremes: None,
             duration_sum: 0,
@@ -328,6 +399,12 @@ pub struct StatsOptions {
     /// Surface the Hall-of-Fame extremes section in the rendered card
     /// (`castor stats --extremes`).
     pub extremes: bool,
+    /// Exclude the historical baseline and report only ledgers still on disk
+    /// (`castor stats --live-only`). Off by default: the totals cover the
+    /// whole recorded history.
+    pub live_only: bool,
+    /// Ignore the on-disk projection cache (`castor stats --verify`).
+    pub no_cache: bool,
 }
 
 #[cfg(test)]

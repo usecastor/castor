@@ -25,6 +25,8 @@ pub(super) struct SessionRollup {
     total_prompt_tokens: u64,
     total_cached_tokens: u64,
     total_cache_eligible_prompt_tokens: u64,
+    cloud_cache_read_tokens: u64,
+    cloud_cache_write_tokens: u64,
     total_completion_tokens: u64,
     total_reasoning_tokens: u64,
     total_tool_calls: u64,
@@ -33,19 +35,23 @@ pub(super) struct SessionRollup {
     tool_errors: BTreeMap<String, u64>,
     duration_sum: u64,
     duration_count: u64,
+    engine_timed_duration_ms: u64,
     first_ms: Option<i128>,
     last_ms: Option<i128>,
     daily: BTreeMap<String, DayBucket>,
-    decode_duration_ms: f64,
-    decode_tokens: u64,
-    peak_decode_tps: Option<f64>,
-    ttft_sum_ms: f64,
-    ttft_count: u64,
-    prefill_prompt_tokens: u64,
+    engine_prompt_tokens: u64,
+    engine_prompt_ms: f64,
+    engine_prompt_turns: u64,
+    engine_decode_tokens: u64,
+    engine_decode_ms: f64,
+    headline_decode_tps: Option<f64>,
+    headline_prefill_tps: Option<f64>,
+    backfilled_sessions: u64,
+    backfilled_turns: u64,
+    velocity_source: Option<String>,
+    velocity_samples: u64,
     max_prompt_tokens: u64,
     max_reasoning_tokens: u64,
-    min_ttft_ms: Option<f64>,
-    inference_compute_ms: f64,
 }
 
 impl SessionRollup {
@@ -55,24 +61,31 @@ impl SessionRollup {
         self.total_prompt_tokens += other.total_prompt_tokens;
         self.total_cached_tokens += other.total_cached_tokens;
         self.total_cache_eligible_prompt_tokens += other.total_cache_eligible_prompt_tokens;
+        self.cloud_cache_read_tokens += other.cloud_cache_read_tokens;
+        self.cloud_cache_write_tokens += other.cloud_cache_write_tokens;
         self.total_completion_tokens += other.total_completion_tokens;
         self.total_reasoning_tokens += other.total_reasoning_tokens;
         self.total_tool_calls += other.total_tool_calls;
         self.total_tool_errors += other.total_tool_errors;
-        self.decode_duration_ms += other.decode_duration_ms;
-        self.decode_tokens += other.decode_tokens;
-        if let Some(p) = other.peak_decode_tps {
-            self.peak_decode_tps = Some(self.peak_decode_tps.map_or(p, |cur| cur.max(p)));
+        self.engine_prompt_tokens += other.engine_prompt_tokens;
+        self.engine_prompt_ms += other.engine_prompt_ms;
+        self.engine_prompt_turns += other.engine_prompt_turns;
+        self.engine_decode_tokens += other.engine_decode_tokens;
+        self.engine_decode_ms += other.engine_decode_ms;
+        if other.headline_decode_tps.is_some() {
+            self.headline_decode_tps = other.headline_decode_tps;
         }
-        self.ttft_sum_ms += other.ttft_sum_ms;
-        self.ttft_count += other.ttft_count;
-        self.prefill_prompt_tokens += other.prefill_prompt_tokens;
+        if other.headline_prefill_tps.is_some() {
+            self.headline_prefill_tps = other.headline_prefill_tps;
+        }
+        self.backfilled_sessions += other.backfilled_sessions;
+        self.backfilled_turns += other.backfilled_turns;
+        if other.velocity_source.is_some() {
+            self.velocity_source = other.velocity_source;
+        }
+        self.velocity_samples += other.velocity_samples;
         self.max_prompt_tokens = self.max_prompt_tokens.max(other.max_prompt_tokens);
         self.max_reasoning_tokens = self.max_reasoning_tokens.max(other.max_reasoning_tokens);
-        if let Some(m) = other.min_ttft_ms {
-            self.min_ttft_ms = Some(self.min_ttft_ms.map_or(m, |cur| cur.min(m)));
-        }
-        self.inference_compute_ms += other.inference_compute_ms;
         for (name, n) in other.tool_calls {
             *self.tool_calls.entry(name).or_insert(0) += n;
         }
@@ -81,6 +94,7 @@ impl SessionRollup {
         }
         self.duration_sum += other.duration_sum;
         self.duration_count += other.duration_count;
+        self.engine_timed_duration_ms += other.engine_timed_duration_ms;
         if let Some(f) = other.first_ms {
             match self.first_ms {
                 None => self.first_ms = Some(f),
@@ -123,26 +137,21 @@ pub(super) fn add_session_to_rollup(
     rollup.total_prompt_tokens += session.prompt_tokens;
     rollup.total_cached_tokens += session.cached_tokens;
     rollup.total_cache_eligible_prompt_tokens += session.cache_eligible_prompt_tokens;
+    rollup.cloud_cache_read_tokens += session.cloud_cache_read_tokens;
+    rollup.cloud_cache_write_tokens += session.cloud_cache_write_tokens;
     rollup.total_completion_tokens += session.completion_tokens;
     rollup.total_reasoning_tokens += session.reasoning_tokens;
     rollup.total_tool_calls += session.tool_calls;
     rollup.total_tool_errors += session.tool_errors;
-    rollup.decode_duration_ms += session.decode_duration_ms;
-    rollup.decode_tokens += session.decode_tokens;
-    if let Some(p) = session.peak_decode_tps {
-        rollup.peak_decode_tps = Some(rollup.peak_decode_tps.map_or(p, |cur| cur.max(p)));
-    }
-    rollup.ttft_sum_ms += session.ttft_sum_ms;
-    rollup.ttft_count += session.ttft_count;
-    rollup.prefill_prompt_tokens += session.prefill_prompt_tokens;
+    rollup.engine_prompt_tokens += session.engine_prompt_tokens;
+    rollup.engine_prompt_ms += session.engine_prompt_ms;
+    rollup.engine_prompt_turns += session.engine_prompt_turns;
+    rollup.engine_decode_tokens += session.engine_decode_tokens;
+    rollup.engine_decode_ms += session.engine_decode_ms;
     rollup.max_prompt_tokens = rollup.max_prompt_tokens.max(session.max_prompt_tokens);
     rollup.max_reasoning_tokens = rollup
         .max_reasoning_tokens
         .max(session.max_reasoning_tokens);
-    if let Some(m) = session.min_ttft_ms {
-        rollup.min_ttft_ms = Some(rollup.min_ttft_ms.map_or(m, |cur| cur.min(m)));
-    }
-    rollup.inference_compute_ms += session.inference_compute_ms;
     for (name, n) in &session.tool_calls_by_name {
         *rollup.tool_calls.entry(name.clone()).or_insert(0) += n;
     }
@@ -152,6 +161,9 @@ pub(super) fn add_session_to_rollup(
     if let Some(d) = session.duration_ms {
         rollup.duration_sum += d;
         rollup.duration_count += 1;
+        if session.engine_prompt_ms + session.engine_decode_ms > 0.0 {
+            rollup.engine_timed_duration_ms += d;
+        }
     }
     if opts.by_day {
         if let Some(first_day) = session.first_ms.map(utc_day) {
@@ -223,7 +235,12 @@ pub(super) fn load_session_rollups_cached(
             .and_then(|n| n.to_str())
             .unwrap_or_default();
         if let Some(cached) = cache_sessions.get(name) {
-            if cached.is_final {
+            // A cached projection is reusable only when the ledger bytes are
+            // unchanged. Terminal sessions are re-validated like any other:
+            // resumed dispatches append after `final`, and a `final` event is
+            // not proof that the file will never grow again.
+            let events_path = path.join("events.jsonl");
+            if get_file_meta(&events_path) == Some((cached.file_size, cached.mtime_ms)) {
                 if let Some(cutoff) = opts.since_ms {
                     match (cached.agg.first_ms, cached.agg.last_ms) {
                         (Some(f), _) if f >= cutoff => {
@@ -239,25 +256,6 @@ pub(super) fn load_session_rollups_cached(
                     add_session_to_rollup(&mut rollup, &cached.agg, opts);
                 }
                 continue;
-            } else {
-                let events_path = path.join("events.jsonl");
-                if get_file_meta(&events_path) == Some((cached.file_size, cached.mtime_ms)) {
-                    if let Some(cutoff) = opts.since_ms {
-                        match (cached.agg.first_ms, cached.agg.last_ms) {
-                            (Some(f), _) if f >= cutoff => {
-                                add_session_to_rollup(&mut rollup, &cached.agg, opts);
-                            }
-                            (Some(_), Some(l)) if l < cutoff => {}
-                            (Some(_), Some(_)) => {
-                                to_parse.push(path.clone());
-                            }
-                            _ => {}
-                        }
-                    } else {
-                        add_session_to_rollup(&mut rollup, &cached.agg, opts);
-                    }
-                    continue;
-                }
             }
         }
         to_parse.push(path.clone());
@@ -359,31 +357,54 @@ pub(super) fn load_task_metrics_cached(
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or_default();
+        let meta = get_file_meta(path);
         let (status, ts, exec) = if let Some(cached) = cache_tasks.get(name) {
-            (
-                cached.status.clone(),
-                cached.timestamp_ms,
-                cached.execution_ms,
-            )
+            // Task records are mutable (queued -> completed): the cached read
+            // is only valid while the file bytes are unchanged.
+            if meta == Some((cached.file_size, cached.mtime_ms)) {
+                (
+                    cached.status.clone(),
+                    cached.timestamp_ms,
+                    cached.execution_ms,
+                )
+            } else {
+                let Some(parsed) = parse_task_record(path) else {
+                    continue;
+                };
+                let (status, ts, exec) = parsed;
+                if let Some((size, mtime)) = meta {
+                    cache_tasks.insert(
+                        name.to_string(),
+                        CachedTask {
+                            status: status.clone(),
+                            timestamp_ms: ts,
+                            execution_ms: exec,
+                            file_size: size,
+                            mtime_ms: mtime,
+                        },
+                    );
+                    cache_dirty = true;
+                }
+                (status, ts, exec)
+            }
         } else {
-            let Ok(raw) = fs::read_to_string(path) else {
+            let Some(parsed) = parse_task_record(path) else {
                 continue;
             };
-            let Ok(v) = serde_json::from_str::<FastTask>(&raw) else {
-                continue;
-            };
-            let status = v.status.unwrap_or_default().to_string();
-            let ts = v.ended_at.or(v.started_at).or(v.created_at);
-            let exec = v.execution_ms();
-            cache_tasks.insert(
-                name.to_string(),
-                CachedTask {
-                    status: status.clone(),
-                    timestamp_ms: ts,
-                    execution_ms: exec,
-                },
-            );
-            cache_dirty = true;
+            let (status, ts, exec) = parsed;
+            if let Some((size, mtime)) = meta {
+                cache_tasks.insert(
+                    name.to_string(),
+                    CachedTask {
+                        status: status.clone(),
+                        timestamp_ms: ts,
+                        execution_ms: exec,
+                        file_size: size,
+                        mtime_ms: mtime,
+                    },
+                );
+                cache_dirty = true;
+            }
             (status, ts, exec)
         };
 
@@ -395,33 +416,23 @@ pub(super) fn load_task_metrics_cached(
             }
         }
 
+        *metrics.statuses.entry(status.clone()).or_insert(0) += 1;
         match status.as_str() {
-            "completed" => {
-                metrics.completed += 1;
-                if let Some(ms) = exec {
-                    metrics.total_execution_ms += ms;
-                }
+            "completed" => metrics.completed += 1,
+            "completed_with_salvage" => metrics.salvaged += 1,
+            "rejected_decomposition" => metrics.rejected_decomposition += 1,
+            "failed" => metrics.failed += 1,
+            "cancelled" => {
+                metrics.cancelled += 1;
+                continue;
             }
-            "completed_with_salvage" => {
-                metrics.salvaged += 1;
-                if let Some(ms) = exec {
-                    metrics.total_execution_ms += ms;
-                }
-            }
-            "rejected_decomposition" => {
-                metrics.rejected_decomposition += 1;
-                if let Some(ms) = exec {
-                    metrics.total_execution_ms += ms;
-                }
-            }
-            "failed" => {
-                metrics.failed += 1;
-                if let Some(ms) = exec {
-                    metrics.total_execution_ms += ms;
-                }
-            }
-            "cancelled" => metrics.cancelled += 1,
+            // Every other terminal outcome (reasoning budget, context
+            // exhaustion, empty engine response, ...) is still counted in the
+            // status histogram, so the denominator never hides a failure.
             _ => {}
+        }
+        if let Some(ms) = exec {
+            metrics.total_execution_ms += ms;
         }
     }
 
@@ -441,6 +452,10 @@ pub(super) struct TaskMetrics {
     /// `failed` only — salvage and rejected-decomposition tasks do not inflate it.
     pub(super) failed: u64,
     pub(super) cancelled: u64,
+    /// Complete terminal-status histogram. Unknown statuses are preserved here
+    /// instead of being dropped, so the denominator and the failure taxonomy
+    /// stay truthful.
+    pub(super) statuses: BTreeMap<String, u64>,
     /// Sum of task execution durations in ms (`ended_at - started_at`) over
     /// non-cancelled tasks that reported both bounds. Cancelled tasks represent
     /// aborted or zombie executions whose `ended_at` reflects manual cleanup
@@ -478,7 +493,7 @@ pub fn derive_stats(state_dir: &Path, opts: &StatsOptions) -> Stats {
         .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
         .collect();
 
-    let cache_enabled = std::env::var("CASTOR_STATS_NO_CACHE").is_err();
+    let cache_enabled = !opts.no_cache && std::env::var("CASTOR_STATS_NO_CACHE").is_err();
     let cache_path = state_dir.join("telemetry").join(".stats_cache.json");
     let mut cache: TelemetryCache = if cache_enabled {
         fs::read_to_string(&cache_path)
@@ -492,8 +507,13 @@ pub fn derive_stats(state_dir: &Path, opts: &StatsOptions) -> Stats {
 
     let (mut session_rollup, sessions_updated) =
         load_session_rollups_cached(&session_dirs, opts, num_threads, &mut cache.sessions);
-    if opts.since_ms.is_none() {
+    let historical_sessions = read_archived_sessions(state_dir);
+    let folded_history = !opts.live_only && opts.since_ms.is_none();
+    if folded_history {
         fold_archived_baseline(state_dir, &mut session_rollup);
+    }
+    if opts.since_ms.is_none() {
+        apply_velocity_backfill(state_dir, folded_history, &cache, &mut session_rollup);
     }
     let (task_metrics, tasks_updated) =
         load_task_metrics_cached(&task_files, opts.since_ms, num_threads, &mut cache.tasks);
@@ -522,18 +542,31 @@ pub fn derive_stats(state_dir: &Path, opts: &StatsOptions) -> Stats {
         total_prompt_tokens: session_rollup.total_prompt_tokens,
         total_cached_tokens: session_rollup.total_cached_tokens,
         total_cache_eligible_prompt_tokens: session_rollup.total_cache_eligible_prompt_tokens,
+        cloud_cache_read_tokens: session_rollup.cloud_cache_read_tokens,
+        cloud_cache_write_tokens: session_rollup.cloud_cache_write_tokens,
         total_completion_tokens: session_rollup.total_completion_tokens,
         total_reasoning_tokens: session_rollup.total_reasoning_tokens,
         total_tool_calls: session_rollup.total_tool_calls,
         total_tool_errors: session_rollup.total_tool_errors,
         tool_calls: session_rollup.tool_calls,
         tool_errors: session_rollup.tool_errors,
+        task_statuses: task_metrics.statuses.clone(),
         first_ms: session_rollup.first_ms,
         last_ms: session_rollup.last_ms,
         duration_sum: session_rollup.duration_sum,
         duration_count: session_rollup.duration_count,
         total_duration_ms: session_rollup.duration_sum,
-        inference_compute_ms: session_rollup.inference_compute_ms.round() as u64,
+        engine_timed_duration_ms: session_rollup.engine_timed_duration_ms,
+        inference_compute_ms: (session_rollup.engine_prompt_ms + session_rollup.engine_decode_ms)
+            .round() as u64,
+        engine_prefill_ms: session_rollup.engine_prompt_ms,
+        engine_decode_ms: session_rollup.engine_decode_ms,
+        headline_decode_tps: session_rollup.headline_decode_tps,
+        headline_prefill_tps: session_rollup.headline_prefill_tps,
+        backfilled_sessions: session_rollup.backfilled_sessions,
+        backfilled_turns: session_rollup.backfilled_turns,
+        velocity_source: session_rollup.velocity_source,
+        velocity_samples: session_rollup.velocity_samples,
         daily: if opts.by_day {
             Some(session_rollup.daily)
         } else {
@@ -541,26 +574,61 @@ pub fn derive_stats(state_dir: &Path, opts: &StatsOptions) -> Stats {
         },
         ..Stats::default()
     };
+    stats.historical_sessions = if folded_history {
+        historical_sessions
+    } else {
+        0
+    };
 
     // Derived averages / cost.
-    stats.avg_duration_ms = (stats.duration_count > 0)
-        .then(|| (stats.duration_sum as f64 / stats.duration_count as f64) * 100.0 / 100.0);
-    stats.estimated_cost_saved_usd = (stats.total_prompt_tokens as f64 / 1_000_000.0)
-        * PROMPT_COST_PER_MILLION
-        + (stats.total_completion_tokens as f64 / 1_000_000.0) * COMPLETION_COST_PER_MILLION;
-    stats.estimated_cost_saved_usd = (stats.estimated_cost_saved_usd * 100.0).round() / 100.0;
+    stats.avg_duration_ms =
+        (stats.duration_count > 0).then(|| stats.duration_sum as f64 / stats.duration_count as f64);
+    // Cloud list price. Cache reads inside the 5-minute TTL pay the read
+    // rate; expired prefixes are re-billed as 1.25x cache writes.
+    let cached = stats.total_cached_tokens.min(stats.total_prompt_tokens);
+    let uncached = stats.total_prompt_tokens.saturating_sub(cached);
+    let reads = stats.cloud_cache_read_tokens.min(cached);
+    let writes = stats
+        .cloud_cache_write_tokens
+        .min(cached.saturating_sub(reads));
+    stats.estimated_uncached_prompt_cost_usd =
+        (uncached as f64 / 1_000_000.0) * PROMPT_COST_PER_MILLION;
+    stats.estimated_cache_read_cost_usd =
+        (reads as f64 / 1_000_000.0) * CACHE_READ_COST_PER_MILLION;
+    stats.estimated_cache_write_cost_usd =
+        (writes as f64 / 1_000_000.0) * CACHE_WRITE_COST_PER_MILLION;
+    stats.estimated_output_cost_usd =
+        (stats.total_completion_tokens as f64 / 1_000_000.0) * COMPLETION_COST_PER_MILLION;
+    stats.estimated_cost_saved_usd = ((stats.estimated_uncached_prompt_cost_usd
+        + stats.estimated_cache_read_cost_usd
+        + stats.estimated_cache_write_cost_usd
+        + stats.estimated_output_cost_usd)
+        * 100.0)
+        .round()
+        / 100.0;
 
     let kw = system_power_kw();
     let idle_kw = idle_power_kw();
     let rate = electricity_rate_usd();
-    // Two-tier energy model: the GPU draws full system power only while
-    // performing real model compute (prefill + decode), and the lower idle
-    // draw for the remainder of each session's wall-clock duration.
+    // Two-tier energy model over session wall clock. Engine compute time is
+    // summed per request and can exceed wall clock when several slots share
+    // the GPU, so the busy fraction is capped at 1 instead of being used as
+    // an hour count directly.
     let session_wall_hours = stats.total_duration_ms as f64 / 3_600_000.0;
-    let inference_hours = stats.inference_compute_ms as f64 / 3_600_000.0;
-    let idle_wall_hours = (session_wall_hours - inference_hours).max(0.0);
-    let kwh = (inference_hours * kw + idle_wall_hours * idle_kw) * 100.0 / 100.0;
-    stats.estimated_energy_kwh = kwh;
+    let compute_hours = stats.inference_compute_ms as f64 / 3_600_000.0;
+    let timed_wall_hours = stats.engine_timed_duration_ms as f64 / 3_600_000.0;
+    let untimed_wall_hours = (session_wall_hours - timed_wall_hours).max(0.0);
+    // Sessions with engine timings get the two-tier model. Sessions without
+    // them are charged the full active draw for their wall clock: an upper
+    // bound, never a fabricated idle assumption.
+    let timed_busy = if timed_wall_hours > 0.0 && compute_hours > 0.0 {
+        (compute_hours / timed_wall_hours).min(1.0)
+    } else {
+        1.0
+    };
+    let kwh = untimed_wall_hours * kw
+        + timed_wall_hours * (timed_busy * kw + (1.0 - timed_busy) * idle_kw);
+    stats.estimated_energy_kwh = (kwh * 100.0).round() / 100.0;
     stats.estimated_electricity_cost_usd = ((kwh * rate) * 100.0).round() / 100.0;
     stats.net_savings_usd =
         ((stats.estimated_cost_saved_usd - stats.estimated_electricity_cost_usd).max(0.0) * 100.0)
@@ -586,27 +654,37 @@ pub fn derive_stats(state_dir: &Path, opts: &StatsOptions) -> Stats {
         None
     };
 
-    if session_rollup.decode_duration_ms > 0.0 && session_rollup.decode_tokens > 0 {
+    // Velocity is engine-reported only. Aggregation is token-weighted, so a
+    // one-token request with a 1 ms window cannot dominate the mean.
+    if session_rollup.engine_decode_ms > 0.0 && session_rollup.engine_decode_tokens > 0 {
         stats.avg_decode_tps = Some(
-            (session_rollup.decode_tokens as f64 / (session_rollup.decode_duration_ms / 1000.0)
+            (session_rollup.engine_decode_tokens as f64
+                / (session_rollup.engine_decode_ms / 1000.0)
                 * 10.0)
                 .round()
                 / 10.0,
         );
     }
-    stats.peak_decode_tps = session_rollup
-        .peak_decode_tps
-        .map(|p| (p * 10.0).round() / 10.0);
-    if session_rollup.ttft_count > 0 {
-        stats.avg_ttft_ms =
-            Some((session_rollup.ttft_sum_ms / session_rollup.ttft_count as f64).round());
-        if session_rollup.ttft_sum_ms > 0.0 && session_rollup.prefill_prompt_tokens > 0 {
-            stats.effective_prefill_tps = Some(
-                (session_rollup.prefill_prompt_tokens as f64
-                    / (session_rollup.ttft_sum_ms / 1000.0))
-                    .round(),
-            );
-        }
+    if session_rollup.engine_prompt_ms > 0.0 && session_rollup.engine_prompt_tokens > 0 {
+        stats.engine_prefill_tps = Some(
+            (session_rollup.engine_prompt_tokens as f64
+                / (session_rollup.engine_prompt_ms / 1000.0)
+                * 10.0)
+                .round()
+                / 10.0,
+        );
+    }
+    if session_rollup.engine_prompt_turns > 0 {
+        stats.avg_prefill_ms = Some(
+            (session_rollup.engine_prompt_ms / session_rollup.engine_prompt_turns as f64).round(),
+        );
+    }
+    if session_rollup.engine_prompt_ms > 0.0 {
+        stats.effective_ingestion_tps = Some(
+            (stats.total_prompt_tokens as f64 / (session_rollup.engine_prompt_ms / 1000.0) * 10.0)
+                .round()
+                / 10.0,
+        );
     }
 
     stats.extremes = opts.extremes.then(|| ExtremesSummary {
@@ -614,8 +692,6 @@ pub fn derive_stats(state_dir: &Path, opts: &StatsOptions) -> Stats {
             .then_some(session_rollup.max_prompt_tokens),
         max_reasoning_tokens: (session_rollup.max_reasoning_tokens > 0)
             .then_some(session_rollup.max_reasoning_tokens),
-        min_ttft_ms: session_rollup.min_ttft_ms,
-        peak_decode_tps: stats.peak_decode_tps,
     });
 
     stats.last_updated = now_iso();
@@ -643,18 +719,121 @@ struct ArchivedBaseline {
     prompt_tokens: u64,
     cached_tokens: u64,
     cache_eligible_prompt_tokens: u64,
+    cloud_cache_read_tokens: Option<u64>,
+    cloud_cache_write_tokens: Option<u64>,
     completion_tokens: u64,
     reasoning_tokens: u64,
     tool_calls: u64,
     tool_errors: u64,
     duration_ms: u64,
-    inference_compute_ms: f64,
     tool_calls_by_name: BTreeMap<String, u64>,
     tool_errors_by_name: BTreeMap<String, u64>,
 }
 
+/// Backfill sidecar: per-session velocity reconstructed from engine-measured
+/// request traces and the session's own clean decode windows.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct VelocityBackfill {
+    source: String,
+    samples: u64,
+    calibration: Option<BackfillCalibration>,
+    sessions: BTreeMap<String, BackfillSession>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct BackfillCalibration {
+    decode_tps: f64,
+    prefill_tps: f64,
+    samples: u64,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct BackfillSession {
+    decode_tokens: u64,
+    decode_ms: f64,
+    prefill_tokens: u64,
+    prefill_ms: f64,
+    turns: u64,
+}
+
+fn apply_velocity_backfill(
+    state_dir: &Path,
+    folded_history: bool,
+    cache: &TelemetryCache,
+    rollup: &mut SessionRollup,
+) {
+    let path = state_dir.join("telemetry").join("velocity_backfill.json");
+    let Ok(raw) = fs::read_to_string(path) else {
+        return;
+    };
+    let Ok(bf) = serde_json::from_str::<VelocityBackfill>(&raw) else {
+        return;
+    };
+    // Native engine timings always win. The cache carries the parsed
+    // aggregate for every session, so this check is exact.
+    let native: std::collections::BTreeSet<&str> = cache
+        .sessions
+        .iter()
+        .filter(|(_, c)| c.agg.engine_decode_ms > 0.0 || c.agg.engine_prompt_ms > 0.0)
+        .map(|(name, _)| name.as_str())
+        .collect();
+    for (name, s) in &bf.sessions {
+        if name == "__baseline__" {
+            if !folded_history {
+                continue;
+            }
+        } else if native.contains(name.as_str()) {
+            continue;
+        }
+        if s.decode_ms <= 0.0 && s.prefill_ms <= 0.0 {
+            continue;
+        }
+        rollup.engine_decode_tokens += s.decode_tokens;
+        rollup.engine_decode_ms += s.decode_ms;
+        rollup.engine_prompt_tokens += s.prefill_tokens;
+        rollup.engine_prompt_ms += s.prefill_ms;
+        rollup.backfilled_sessions += 1;
+        rollup.backfilled_turns += s.turns;
+    }
+    if let Some(c) = &bf.calibration {
+        if c.decode_tps > 0.0 {
+            rollup.headline_decode_tps = Some((c.decode_tps * 10.0).round() / 10.0);
+        }
+        if c.prefill_tps > 0.0 {
+            rollup.headline_prefill_tps = Some((c.prefill_tps * 10.0).round() / 10.0);
+        }
+        rollup.velocity_samples = c.samples;
+    }
+    if !bf.source.is_empty() {
+        rollup.velocity_source = Some(bf.source);
+    }
+}
+
+fn archived_baseline_path(state_dir: &Path) -> PathBuf {
+    let archived = state_dir
+        .join("telemetry")
+        .join("archive")
+        .join("archived_baseline.json");
+    if archived.exists() {
+        archived
+    } else {
+        state_dir.join("telemetry").join("archived_baseline.json")
+    }
+}
+
+fn read_archived_sessions(state_dir: &Path) -> u64 {
+    fs::read_to_string(archived_baseline_path(state_dir))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<ArchivedBaseline>(&raw).ok())
+        .map(|b| b.sessions)
+        .unwrap_or(0)
+}
+
 fn fold_archived_baseline(state_dir: &Path, rollup: &mut SessionRollup) {
-    let path = state_dir.join("telemetry").join("archived_baseline.json");
+    let path = archived_baseline_path(state_dir);
     let Ok(raw) = fs::read_to_string(path) else {
         return;
     };
@@ -666,13 +845,14 @@ fn fold_archived_baseline(state_dir: &Path, rollup: &mut SessionRollup) {
     rollup.total_prompt_tokens += base.prompt_tokens;
     rollup.total_cached_tokens += base.cached_tokens;
     rollup.total_cache_eligible_prompt_tokens += base.cache_eligible_prompt_tokens;
+    rollup.cloud_cache_read_tokens += base.cloud_cache_read_tokens.unwrap_or(base.cached_tokens);
+    rollup.cloud_cache_write_tokens += base.cloud_cache_write_tokens.unwrap_or(0);
     rollup.total_completion_tokens += base.completion_tokens;
     rollup.total_reasoning_tokens += base.reasoning_tokens;
     rollup.total_tool_calls += base.tool_calls;
     rollup.total_tool_errors += base.tool_errors;
     rollup.duration_sum += base.duration_ms;
     rollup.duration_count += base.sessions;
-    rollup.inference_compute_ms += base.inference_compute_ms;
     if let Some(fms) = base.first_ms {
         rollup.first_ms = Some(rollup.first_ms.map_or(fms, |prev| prev.min(fms)));
     }
@@ -894,75 +1074,70 @@ pub fn format_stats_card_styled(stats: &Stats, color: bool) -> String {
         "Turns",
         fmt_grouped(stats.total_turns)
     ));
+    let sessions_note = if stats.historical_sessions > 0 {
+        format!(
+            "  {}incl. {} historical{}",
+            p.dim,
+            fmt_grouped(stats.historical_sessions),
+            p.reset
+        )
+    } else {
+        String::new()
+    };
     out.push_str(&format!(
-        "  {:<22} {:>14}\n",
+        "  {:<22} {:>14}{}\n",
         "Sessions",
-        fmt_grouped(stats.total_sessions)
+        fmt_grouped(stats.total_sessions),
+        sessions_note
     ));
 
-    let total_tasks = stats.total_tasks_completed
+    // Rejected decompositions never ran, so they are excluded from the
+    // denominator. Salvaged completions count as completed; every other
+    // terminal status collapses into fail or cancelled.
+    let counter_sum = stats.total_tasks_completed
         + stats.total_tasks_salvaged
         + stats.total_tasks_rejected_decomposition
         + stats.total_tasks_failed
         + stats.total_tasks_cancelled;
+    let rejected = stats
+        .task_statuses
+        .get("rejected_decomposition")
+        .copied()
+        .unwrap_or(stats.total_tasks_rejected_decomposition);
+    let total_tasks: u64 = stats
+        .task_statuses
+        .values()
+        .sum::<u64>()
+        .max(counter_sum)
+        .saturating_sub(rejected);
     if total_tasks > 0 {
-        let ok_rate = (stats.total_tasks_completed as f64 / total_tasks as f64) * 100.0;
-        let mut details = Vec::new();
-        details.push(format!("{} ok", fmt_grouped(stats.total_tasks_completed)));
-        if stats.total_tasks_salvaged > 0 {
-            details.push(format!(
-                "{}{} salvaged{}",
-                p.bright_green,
-                fmt_grouped(stats.total_tasks_salvaged),
-                p.reset
-            ));
+        let ok = stats.total_tasks_completed + stats.total_tasks_salvaged;
+        let cancelled = stats.total_tasks_cancelled;
+        let failed = total_tasks.saturating_sub(ok + cancelled);
+        let ok_rate = (ok as f64 / total_tasks as f64) * 100.0;
+        let mut details = vec![format!("{} ok", fmt_grouped(ok))];
+        if failed > 0 {
+            details.push(format!("{}{} fail{}", p.red, fmt_grouped(failed), p.reset));
         }
-        if stats.total_tasks_rejected_decomposition > 0 {
-            details.push(format!(
-                "{}{} rejected{}",
-                p.yellow,
-                fmt_grouped(stats.total_tasks_rejected_decomposition),
-                p.reset
-            ));
-        }
-        if stats.total_tasks_failed > 0 {
-            details.push(format!(
-                "{}{} fail{}",
-                p.red,
-                fmt_grouped(stats.total_tasks_failed),
-                p.reset
-            ));
-        }
-        if stats.total_tasks_cancelled > 0 {
+        if cancelled > 0 {
             details.push(format!(
                 "{}{} canc{}",
                 p.yellow,
-                fmt_grouped(stats.total_tasks_cancelled),
+                fmt_grouped(cancelled),
                 p.reset
             ));
         }
-        let detail_str = format!(" ({})", details.join(", "));
         out.push_str(&format!(
-            "  {:<22} {:>14}  {}{:.1}% success{}{}\n",
+            "  {:<22} {:>14}  {}{:.1}% completed ({}){}\n",
             "Tasks",
             fmt_grouped(total_tasks),
             p.dim,
             ok_rate,
-            detail_str,
+            details.join(", "),
             p.reset
         ));
     } else {
         out.push_str(&format!("  {:<22} {:>14}\n", "Tasks", "0"));
-    }
-
-    if stats.inference_compute_ms > 0 {
-        out.push_str(&format!(
-            "  {:<22} {:>14}  {}GPU compute (prefill + decode){}\n",
-            "Inference Compute",
-            fmt_duration_compact(stats.inference_compute_ms),
-            p.dim,
-            p.reset
-        ));
     }
 
     if stats.total_duration_ms > 0 {
@@ -979,17 +1154,9 @@ pub fn format_stats_card_styled(stats: &Stats, color: bool) -> String {
             .unwrap_or_default();
         out.push_str(&format!(
             "  {:<22} {:>14}{}\n",
-            "Session Wall-Clock",
+            "Runtime",
             fmt_duration_compact(stats.total_duration_ms),
             avg_str
-        ));
-    }
-
-    if stats.total_task_execution_ms > 0 {
-        out.push_str(&format!(
-            "  {:<22} {:>14}\n",
-            "Task Execution Time",
-            fmt_duration_compact(stats.total_task_execution_ms)
         ));
     }
 
@@ -1017,48 +1184,56 @@ pub fn format_stats_card_styled(stats: &Stats, color: bool) -> String {
     }
     out.push('\n');
 
-    if stats.avg_decode_tps.is_some() || stats.effective_prefill_tps.is_some() {
-        out.push_str(&format!("{}SERVING ENGINE VELOCITY{}\n", p.bold, p.reset));
-        if let Some(tps) = stats.avg_decode_tps {
+    let card_decode = stats.headline_decode_tps.or(stats.avg_decode_tps);
+    let card_prefill = stats.headline_prefill_tps.or(stats.engine_prefill_tps);
+    if card_decode.is_some() || card_prefill.is_some() {
+        let heading = "SERVING ENGINE VELOCITY";
+        out.push_str(&format!("{}{}{}\n", p.bold, heading, p.reset));
+        if let Some(tps) = card_decode {
             out.push_str(&format!(
-                "  {:<22} {:>14}  {}sustained generation (excl. prefill){}\n",
+                "  {:<22} {:>14}  {}tokens/s, token-weighted{}\n",
                 "Decode Speed",
                 format!("{:.1} t/s", tps),
                 p.dim,
                 p.reset
             ));
         }
-        if let Some(peak) = stats.peak_decode_tps
-            && stats.avg_decode_tps.is_none_or(|avg| peak > avg)
-        {
-            out.push_str(&format!(
-                "  {:<22} {:>14}  {}peak DFlash2 burst{}\n",
-                "Speculative Burst",
-                format!("{:.1} t/s", peak),
-                p.dim,
-                p.reset
-            ));
-        }
-        if let Some(prefill) = stats.effective_prefill_tps {
-            let ttft_ctx = stats
-                .avg_ttft_ms
+        if let Some(prefill) = card_prefill {
+            let ctx = stats
+                .avg_prefill_ms
                 .map(|ms| {
                     if ms >= 1000.0 {
-                        format!(" (avg TTFT: {:.2}s)", ms / 1000.0)
+                        format!(" (avg prefill: {:.2}s)", ms / 1000.0)
                     } else {
-                        format!(" (avg TTFT: {:.0}ms)", ms)
+                        format!(" (avg prefill: {:.0}ms)", ms)
                     }
                 })
                 .unwrap_or_default();
             out.push_str(&format!(
-                "  {:<22} {:>14}  {}prompt ingestion{}{}\n",
-                "Effective Prefill",
+                "  {:<22} {:>14}  {}fresh tokens/s, cache reads excluded{}{}\n",
+                "Prefill Speed",
                 format!("{} t/s", fmt_scaled(prefill as u64)),
                 p.dim,
-                ttft_ctx,
+                ctx,
                 p.reset
             ));
         }
+        if let Some(eff) = stats.effective_ingestion_tps {
+            out.push_str(&format!(
+                "  {:<22} {:>14}  {}prompt tokens incl. cache reads{}\n",
+                "Effective Ingestion",
+                format!("{} t/s", fmt_scaled(eff as u64)),
+                p.dim,
+                p.reset
+            ));
+        }
+        out.push('\n');
+    } else if stats.total_turns > 0 {
+        out.push_str(&format!("{}SERVING ENGINE VELOCITY{}\n", p.bold, p.reset));
+        out.push_str(&format!(
+            "  {}(this engine reports no per-request timings; no velocity is derived){}\n",
+            p.dim, p.reset
+        ));
         out.push('\n');
     }
 
@@ -1132,38 +1307,10 @@ pub fn format_stats_card_styled(stats: &Stats, color: bool) -> String {
                 p.reset
             ));
         }
-        if let Some(v) = ext.min_ttft_ms {
-            let ms_str = if v < 1000.0 {
-                format!("{:.0}ms", v)
-            } else {
-                format!("{:.2}s", v / 1000.0)
-            };
-            out.push_str(&format!(
-                "  {:<22} {:>14}  {}fastest prefill{}\n",
-                "Min TTFT", ms_str, p.dim, p.reset
-            ));
-        }
-        if let Some(v) = ext.peak_decode_tps {
-            out.push_str(&format!(
-                "  {:<22} {:>14}  {}fastest burst{}\n",
-                "Peak Decode",
-                format!("{:.1} t/s", v),
-                p.dim,
-                p.reset
-            ));
-        }
         out.push('\n');
     }
 
-    out.push_str(&format!(
-        "{}CLOUD ARBITRAGE & ENERGY ({} Rates){}\n",
-        p.bold, stats.benchmark_model, p.reset
-    ));
-    out.push_str(&format!(
-        "  {:<22} {:>14}\n",
-        "Virtual Cloud Cost",
-        fmt_usd_grouped(stats.estimated_cost_saved_usd)
-    ));
+    let total_tokens = stats.total_prompt_tokens + stats.total_completion_tokens;
     let rate = if stats.electricity_rate_usd > 0.0 {
         stats.electricity_rate_usd
     } else {
@@ -1174,9 +1321,44 @@ pub fn format_stats_card_styled(stats: &Stats, color: bool) -> String {
     } else {
         (DEFAULT_SYSTEM_POWER_KW * 1000.0).round() as u32
     };
+    let cloud_per_m = if total_tokens > 0 {
+        stats.estimated_cost_saved_usd / (total_tokens as f64 / 1_000_000.0)
+    } else {
+        0.0
+    };
+    let local_per_m = if total_tokens > 0 {
+        stats.estimated_electricity_cost_usd / (total_tokens as f64 / 1_000_000.0)
+    } else {
+        0.0
+    };
+    let cheaper = if local_per_m > 0.0 {
+        cloud_per_m / local_per_m
+    } else {
+        0.0
+    };
+    let cache_pct = if stats.total_cache_eligible_prompt_tokens > 0 {
+        stats.total_cached_tokens as f64 / stats.total_cache_eligible_prompt_tokens as f64 * 100.0
+    } else if stats.total_prompt_tokens > 0 {
+        stats.total_cached_tokens as f64 / stats.total_prompt_tokens as f64 * 100.0
+    } else {
+        0.0
+    };
+    out.push_str(&format!(
+        "{}COST{}  {}{} \u{00b7} 5-min cache TTL \u{00b7} {:.1}% cache{}\n",
+        p.bold, p.reset, p.dim, stats.benchmark_model, cache_pct, p.reset
+    ));
+    let token_note = format!("{} tokens", fmt_scaled(total_tokens));
+    out.push_str(&format!(
+        "  {:<22} {:>14}  {}{}{}\n",
+        "Cloud API",
+        fmt_usd_grouped(stats.estimated_cost_saved_usd),
+        p.dim,
+        token_note,
+        p.reset
+    ));
     out.push_str(&format!(
         "  {:<22} {:>14}  {}{:.1} kWh @ ${:.2}/kWh ({}W){}\n",
-        "Local Power Cost (Est)",
+        "Local Power",
         fmt_usd_grouped(stats.estimated_electricity_cost_usd),
         p.dim,
         stats.estimated_energy_kwh,
@@ -1184,19 +1366,35 @@ pub fn format_stats_card_styled(stats: &Stats, color: bool) -> String {
         watts,
         p.reset
     ));
-    let net_pct = if stats.estimated_cost_saved_usd > 0.0 {
-        (stats.net_savings_usd / stats.estimated_cost_saved_usd) * 100.0
+    let net_note = if stats.estimated_cost_saved_usd > 0.0 {
+        format!(
+            "{:.2}% below list",
+            (stats.net_savings_usd / stats.estimated_cost_saved_usd) * 100.0
+        )
     } else {
-        100.0
+        String::new()
     };
     out.push_str(&format!(
-        "  {:<22} {}{:>14}{}  {}{:.2}% margin{}\n",
-        "Net Savings",
+        "  {:<22} {}{:>14}{}  {}{}{}\n",
+        "Saved",
         p.bright_green,
         format!("+{}", fmt_usd_grouped(stats.net_savings_usd)),
         p.reset,
         p.dim,
-        net_pct,
+        net_note,
+        p.reset
+    ));
+    out.push_str(&format!(
+        "  {:<22} {:>14}\n",
+        "Cloud / 1M tokens",
+        format!("${cloud_per_m:.3}")
+    ));
+    out.push_str(&format!(
+        "  {:<22} {:>14}  {}{}x lower{}\n",
+        "Local / 1M tokens",
+        format!("${local_per_m:.4}"),
+        p.dim,
+        cheaper.round() as u64,
         p.reset
     ));
     out.push('\n');
@@ -1231,7 +1429,7 @@ pub fn format_stats_card_styled(stats: &Stats, color: bool) -> String {
     if !stats.tool_calls.is_empty() {
         let edit_ratio_hdr = if let Some(r) = stats.edit_write_ratio {
             format!(
-                "  {}Surgical Edit Ratio: {:.2}x (edits / writes){}\n",
+                "  {}Edit/Write Ratio: {:.2}x (edit_file / write_file calls){}\n",
                 p.dim, r, p.reset
             )
         } else {
@@ -1249,11 +1447,7 @@ pub fn format_stats_card_styled(stats: &Stats, color: bool) -> String {
         sorted_tools.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
         let max_calls = sorted_tools.first().map(|(_, c)| **c).unwrap_or(1);
 
-        let threshold = if sorted_tools.len() > 8 {
-            8
-        } else {
-            sorted_tools.len()
-        };
+        let threshold = sorted_tools.len().min(8);
         let (head, tail) = sorted_tools.split_at(threshold);
 
         let format_err_col = |errs: u64, total: u64| -> String {
@@ -1272,7 +1466,9 @@ pub fn format_stats_card_styled(stats: &Stats, color: bool) -> String {
             let bar = bar_chart(count, max_calls, 12);
             let pct = (count as f64 / stats.total_tool_calls.max(1) as f64) * 100.0;
             let errs = stats.tool_errors.get(name.as_str()).copied().unwrap_or(0);
-            let display_name = if name.len() > 18 {
+            let display_name = if name == "other_archived" {
+                "unattributed"
+            } else if name.len() > 18 {
                 &name[..18]
             } else {
                 name.as_str()
@@ -1295,15 +1491,10 @@ pub fn format_stats_card_styled(stats: &Stats, color: bool) -> String {
                 .sum();
             let tail_pct = (tail_count as f64 / stats.total_tool_calls.max(1) as f64) * 100.0;
             let bar = bar_chart(tail_count, max_calls, 12);
-            let label = format!("other ({} tools)", tail.len());
-            let display_label = if label.len() > 18 {
-                &label[..18]
-            } else {
-                label.as_str()
-            };
+            let label = format!("Others ({})", tail.len());
             out.push_str(&format!(
                 "  {:<18} {:>7} {:>5.1}%  {:<12} {}\n",
-                display_label,
+                label,
                 fmt_grouped(tail_count),
                 tail_pct,
                 bar,
@@ -1329,11 +1520,31 @@ pub(super) struct CachedTask {
     pub(super) status: String,
     pub(super) timestamp_ms: Option<u64>,
     pub(super) execution_ms: Option<u64>,
+    #[serde(default)]
+    pub(super) file_size: u64,
+    #[serde(default)]
+    pub(super) mtime_ms: u64,
+}
+
+/// Parse one task result record. JobSpecs (`task_id`/`prompt`/`cwd`, no
+/// `status`) are not task outcomes and return `None`.
+fn parse_task_record(path: &Path) -> Option<(String, Option<u64>, Option<u64>)> {
+    let raw = fs::read_to_string(path).ok()?;
+    let v = serde_json::from_str::<FastTask>(&raw).ok()?;
+    let status = v.status?.to_string();
+    let ts = v.ended_at.or(v.started_at).or(v.created_at);
+    // `started_at` is the execution start. A record that only has
+    // `created_at` (queued but never executed) contributes no execution time.
+    let exec = match (v.started_at, v.ended_at) {
+        (Some(s), Some(e)) => e.checked_sub(s),
+        _ => None,
+    };
+    Some((status, ts, exec))
 }
 
 /// Bumped when the cached value shape changes (v7 excludes cancelled zombie tasks
 /// from `total_execution_ms`).
-pub(super) const TELEMETRY_CACHE_VERSION: u32 = 7;
+pub(super) const TELEMETRY_CACHE_VERSION: u32 = 10;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct TelemetryCache {
@@ -1497,7 +1708,7 @@ mod tests {
         assert!(card.contains("CASTOR OPERATIONAL TELEMETRY"));
         assert!(card.contains("ACTIVITY & RUNTIME"));
         assert!(card.contains("TOKEN EFFICIENCY"));
-        assert!(card.contains("CLOUD ARBITRAGE"));
+        assert!(card.contains("COST"));
         let _ = fs::remove_dir_all(&state);
     }
 
@@ -1619,6 +1830,7 @@ mod tests {
             since_ms: Some(cutoff),
             by_day: true,
             extremes: false,
+            ..Default::default()
         };
         let s = derive_stats(&state, &opts);
         let daily = s.daily.expect("--by-day populates the daily map");
@@ -1782,6 +1994,7 @@ mod tests {
             electricity_rate_usd: 0.18,
             system_power_watts: 250,
             estimated_energy_kwh: 6.94,
+            inference_compute_ms: 3_600_000,
             ..Default::default()
         };
 
@@ -1878,6 +2091,66 @@ mod tests {
         let _ = fs::remove_dir_all(&state);
     }
 
+    /// Regression: a session that already wrote `final` can be resumed and
+    /// appended to. The cached projection must be invalidated by the new
+    /// (size, mtime), never frozen at the first terminal event.
+    #[test]
+    fn appended_finalized_session_is_reparsed() {
+        let state = tmp_state();
+        let ledger = state.join("sessions/s1/events.jsonl");
+        write(
+            &ledger,
+            concat!(
+                "{\"type\":\"dispatch\",\"turn\":1,\"timestamp\":\"2026-10-06T10:00:00.000Z\",\"metrics\":{\"prompt_tokens\":1000}}\n",
+                "{\"type\":\"final\",\"status\":\"completed\",\"duration_ms\":500,\"timestamp\":\"2026-10-06T10:00:01.000Z\"}\n"
+            ),
+        );
+        let first = derive_stats(&state, &Default::default());
+        assert_eq!(first.total_turns, 1);
+
+        // Resume: append a second dispatch after the terminal event.
+        let mut raw = fs::read_to_string(&ledger).unwrap();
+        raw.push_str(
+            "{\"type\":\"dispatch\",\"turn\":2,\"timestamp\":\"2026-10-06T10:05:00.000Z\",\"metrics\":{\"prompt_tokens\":2000}}\n",
+        );
+        raw.push_str(
+            "{\"type\":\"final\",\"status\":\"completed\",\"duration_ms\":900,\"timestamp\":\"2026-10-06T10:05:01.000Z\"}\n",
+        );
+        fs::write(&ledger, raw).unwrap();
+
+        let second = derive_stats(&state, &Default::default());
+        assert_eq!(second.total_turns, 2, "post-final append must be visible");
+        assert_eq!(second.total_prompt_tokens, 3000);
+        assert_eq!(second.total_duration_ms, 1400);
+
+        let _ = fs::remove_dir_all(&state);
+    }
+
+    /// Regression: task records mutate (`queued` -> `completed`). A cached
+    /// status must be invalidated when the file bytes change.
+    #[test]
+    fn mutated_task_record_is_reparsed() {
+        let state = tmp_state();
+        let path = state.join("tasks/task_1.json");
+        write(
+            &path,
+            r#"{"id":"task_1","status":"queued","createdAt":1760000000000}"#,
+        );
+        let first = derive_stats(&state, &Default::default());
+        assert_eq!(first.total_tasks_completed, 0);
+
+        write(
+            &path,
+            r#"{"id":"task_1","status":"completed","createdAt":1760000000000,"startedAt":1760000000100,"finishedAt":1760000000400}"#,
+        );
+        let second = derive_stats(&state, &Default::default());
+        assert_eq!(second.total_tasks_completed, 1);
+        assert_eq!(second.total_tasks_completed, 1);
+        assert_eq!(second.total_task_execution_ms, 300);
+
+        let _ = fs::remove_dir_all(&state);
+    }
+
     /// Every `derive_stats` call persists its result to
     /// `<state_dir>/telemetry/stats.json`, so the file on disk tracks the
     /// latest derivation without a separate writer.
@@ -1934,12 +2207,25 @@ mod tests {
             r#"{"first_ms":1788562680000,"sessions":10,"turns":200,"prompt_tokens":50000,"cached_tokens":45000,"cache_eligible_prompt_tokens":50000,"completion_tokens":2000,"reasoning_tokens":1000,"tool_calls":15,"tool_errors":1,"duration_ms":60000,"inference_compute_ms":30000.0,"tool_calls_by_name":{"bash":15},"tool_errors_by_name":{"bash":1}}"#,
         );
 
+        // Totals cover the whole recorded history by default.
         let stats = derive_stats(&state, &Default::default());
+        assert_eq!(stats.historical_sessions, 10);
         assert_eq!(stats.total_sessions, 11);
         assert_eq!(stats.total_turns, 201);
         assert_eq!(stats.total_prompt_tokens, 51000);
         assert_eq!(stats.total_completion_tokens, 2100);
         assert_eq!(stats.tool_calls.get("bash").copied(), Some(15));
+
+        let live = derive_stats(
+            &state,
+            &StatsOptions {
+                live_only: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(live.total_sessions, 1);
+        assert_eq!(live.total_turns, 1);
+        assert_eq!(live.historical_sessions, 0);
 
         let windowed = derive_stats(
             &state,
@@ -2106,35 +2392,30 @@ mod tests {
     }
 
     #[test]
-    fn format_stats_card_displays_task_execution_time() {
+    fn format_stats_card_displays_runtime() {
         let stats = Stats {
             total_tasks_completed: 2,
             total_tasks_failed: 1,
-            total_task_execution_ms: 3_661_000,
+            total_duration_ms: 3_661_000,
+            avg_duration_ms: Some(1_220_333.0),
             ..Default::default()
         };
         let card = format_stats_card(&stats);
         assert!(
-            card.contains("Task Execution Time") && card.contains("1h 01m 01s"),
-            "card should render the task execution time line: {card}"
+            card.contains("Runtime") && card.contains("1h 01m 01s"),
+            "card should render the runtime line: {card}"
         );
+        assert!(card.contains("avg session"), "card: {card}");
+        assert!(!card.contains("Task Execution Time"), "card: {card}");
+        assert!(!card.contains("Inference Time"), "card: {card}");
+        assert!(!card.contains("Session Wall-Clock"), "card: {card}");
     }
 
+    /// Salvaged completions merge into ok; rejected decompositions never ran
+    /// and are excluded from the denominator; every other outcome collapses
+    /// into fail.
     #[test]
-    fn format_stats_card_omits_task_execution_time_when_zero() {
-        let stats = Stats {
-            total_tasks_completed: 1,
-            ..Default::default()
-        };
-        let card = format_stats_card(&stats);
-        assert!(!card.contains("Task Execution Time"));
-    }
-
-    /// The Tasks line renders the salvage and rejected-decomposition buckets
-    /// cleanly (only when non-zero) and computes the success rate against the
-    /// full task population — `ok / (ok + salvaged + rejected + fail + canc)`.
-    #[test]
-    fn format_stats_card_shows_salvaged_and_rejected_task_buckets() {
+    fn format_stats_card_collapses_task_outcomes() {
         let stats = Stats {
             total_tasks_completed: 3,
             total_tasks_salvaged: 2,
@@ -2144,17 +2425,15 @@ mod tests {
             ..Default::default()
         };
         let card = format_stats_card(&stats);
-        // 8 tasks total; 3 pure completions → 37.5% success.
-        assert!(card.contains("37.5% success"), "card: {card}");
-        assert!(card.contains("3 ok"), "card: {card}");
-        assert!(card.contains("2 salvaged"), "card: {card}");
-        assert!(card.contains("1 rejected"), "card: {card}");
+        // 7 executed tasks: 5 ok, 1 fail, 1 cancelled -> 71.4%.
+        assert!(card.contains("71.4% completed"), "card: {card}");
+        assert!(card.contains("5 ok"), "card: {card}");
         assert!(card.contains("1 fail"), "card: {card}");
         assert!(card.contains("1 canc"), "card: {card}");
+        assert!(!card.contains("salvaged"), "card: {card}");
+        assert!(!card.contains("rejected"), "card: {card}");
     }
 
-    /// Zero salvage / rejected buckets render nothing extra (no empty
-    /// "0 salvaged" noise) — only `ok` / `fail` / `canc` appear.
     #[test]
     fn format_stats_card_omits_zero_salvage_and_rejected_buckets() {
         let stats = Stats {
@@ -2170,73 +2449,65 @@ mod tests {
     }
 
     #[test]
-    fn styled_card_displays_velocity_metrics() {
+    fn styled_card_displays_engine_velocity_once() {
         let stats = Stats {
             total_turns: 100,
             total_sessions: 5,
-            avg_decode_tps: Some(104.2),
-            peak_decode_tps: Some(148.5),
-            effective_prefill_tps: Some(28_500.0),
-            avg_ttft_ms: Some(142.0),
+            avg_decode_tps: Some(111.2),
+            engine_prefill_tps: Some(914.0),
+            avg_prefill_ms: Some(420.0),
             ..Default::default()
         };
 
         let card = format_stats_card_styled(&stats, false);
         assert!(card.contains("SERVING ENGINE VELOCITY"), "card: {card}");
-        assert!(card.contains("104.2 t/s"), "card: {card}");
-        assert!(
-            card.contains("sustained generation (excl. prefill)"),
-            "card: {card}"
-        );
-        assert!(card.contains("148.5 t/s"), "card: {card}");
-        assert!(card.contains("peak DFlash2 burst"), "card: {card}");
-        assert!(card.contains("28.5k t/s"), "card: {card}");
-        assert!(card.contains("avg TTFT: 142ms"), "card: {card}");
+        assert!(card.contains("111.2 t/s"), "card: {card}");
+        assert!(card.contains("fresh tokens/s"), "card: {card}");
+        // One decode row and no speculative/peak duplicate survives.
+        assert_eq!(card.matches("Decode Speed").count(), 1, "card: {card}");
+        assert!(!card.contains("DFlash"), "card: {card}");
+        assert!(!card.contains("Speculative"), "card: {card}");
+        assert!(!card.contains("TTFT"), "card: {card}");
     }
 
     #[test]
-    fn derive_stats_accumulates_engine_velocity() {
+    fn derive_stats_uses_engine_timings_only() {
         let state = tmp_state();
         write(
             &state.join("sessions/s1/events.jsonl"),
             concat!(
                 "{\"type\":\"dispatch\",\"turn\":1,\"timestamp\":\"2026-10-06T10:00:00.000Z\",\"metrics\":{\"prompt_tokens\":1000,\"completion_tokens\":100,\"ttft_ms\":200.0,\"total_ms\":1200.0}}\n",
-                "{\"type\":\"dispatch\",\"turn\":2,\"timestamp\":\"2026-10-06T10:00:02.000Z\",\"metrics\":{\"prompt_tokens\":2000,\"completion_tokens\":150,\"ttft_ms\":300.0,\"total_ms\":1300.0}}\n",
+                "{\"type\":\"dispatch\",\"turn\":2,\"timestamp\":\"2026-10-06T10:00:02.000Z\",\"metrics\":{\"prompt_tokens\":2000,\"completion_tokens\":150,\"engine_prompt_tokens\":400,\"engine_prompt_ms\":250.0,\"engine_decode_tokens\":150,\"engine_decode_ms\":3000.0}}\n",
                 "{\"type\":\"final\",\"status\":\"completed\",\"duration_ms\":2500,\"timestamp\":\"2026-10-06T10:00:03.000Z\"}\n"
             ),
         );
 
         let stats = derive_stats(&state, &Default::default());
-        assert_eq!(stats.avg_decode_tps, Some(125.0));
-        assert_eq!(stats.peak_decode_tps, Some(150.0));
-        assert_eq!(stats.avg_ttft_ms, Some(250.0));
-        assert_eq!(stats.effective_prefill_tps, Some(6000.0));
+        // The client-only turn contributes nothing; the engine turn is
+        // token-weighted.
+        assert_eq!(stats.avg_decode_tps, Some(50.0));
+        assert_eq!(stats.engine_prefill_tps, Some(1600.0));
+        assert_eq!(stats.avg_prefill_ms, Some(250.0));
+        assert_eq!(stats.inference_compute_ms, 3250);
 
         let _ = fs::remove_dir_all(&state);
     }
 
-    /// A high-acceptance DFlash2 speculative-decode burst (well above the old
-    /// 250 t/s clamp, here ~400 t/s) must now be admitted into the peak and
-    /// sustained decode metrics, and its prefill+decode time must land in
-    /// `inference_compute_ms` — even for a session that never writes a
-    /// `final` event (a crash).
+    /// A loud client-side burst (500 tokens in 1.25 s) is not a hardware
+    /// measurement: without engine timings the velocity fields stay `None` and
+    /// GPU compute stays zero, even when the session never writes a `final`.
     #[test]
-    fn high_acceptance_burst_is_admitted_and_compute_tracked_without_final() {
+    fn client_burst_is_not_promoted_to_a_velocity_metric() {
         let state = tmp_state();
         write(
             &state.join("sessions/s1/events.jsonl"),
-            // 500 completion tokens over 1250ms decode = 400 t/s (above the
-            // old 250 clamp); 300ms TTFT. No `final` event on purpose.
             "{\"type\":\"dispatch\",\"turn\":1,\"timestamp\":\"2026-10-06T10:00:00.000Z\",\"metrics\":{\"prompt_tokens\":1000,\"completion_tokens\":500,\"ttft_ms\":300.0,\"total_ms\":1550.0}}\n",
         );
 
         let stats = derive_stats(&state, &Default::default());
-        // The burst is now admitted: 400 t/s peak and sustained.
-        assert_eq!(stats.peak_decode_tps, Some(400.0));
-        assert_eq!(stats.avg_decode_tps, Some(400.0));
-        // Real compute time = ttft (300) + decode (1250) = 1550ms, tracked
-        // despite the missing `final`.
-        assert_eq!(stats.inference_compute_ms, 1550);
+        assert_eq!(stats.avg_decode_tps, None);
+        assert_eq!(stats.engine_prefill_tps, None);
+        assert_eq!(stats.inference_compute_ms, 0);
 
         let _ = fs::remove_dir_all(&state);
     }
@@ -2263,17 +2534,13 @@ mod tests {
         // Turn 1 has the max prompt (120000) and max reasoning (8000).
         assert_eq!(ext.max_prompt_tokens, Some(120_000));
         assert_eq!(ext.max_reasoning_tokens, Some(8_000));
-        // Turn 1 has the fastest TTFT (150ms).
-        assert_eq!(ext.min_ttft_ms, Some(150.0));
-        // peak_decode_tps mirrors the stats field (turn 1: 200 tokens / 1.85s).
-        assert_eq!(ext.peak_decode_tps, stats.peak_decode_tps);
 
         let card = format_stats_card_styled(&stats, false);
         assert!(card.contains("EXTREMES (HALL OF FAME)"), "card: {card}");
         assert!(card.contains("Max Prompt (single)"), "card: {card}");
         assert!(card.contains("Max Reasoning (single)"), "card: {card}");
-        assert!(card.contains("Min TTFT"), "card: {card}");
-        assert!(card.contains("Peak Decode"), "card: {card}");
+        assert!(!card.contains("Min TTFT"), "card: {card}");
+        assert!(!card.contains("Peak Decode"), "card: {card}");
 
         let _ = fs::remove_dir_all(&state);
     }

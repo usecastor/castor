@@ -567,6 +567,26 @@ async fn context_handler(State(state): State<StateDir>) -> impl IntoResponse {
     (default_headers(), Json(resp))
 }
 
+/// Read `<state>/telemetry/stats.json` as raw JSON for the Fleet view.
+pub fn read_telemetry_stats(state: &StateDir) -> Option<Value> {
+    let path = state.telemetry().join("stats.json");
+    let raw = fs::read_to_string(path).ok()?;
+    serde_json::from_str::<Value>(&raw).ok()
+}
+
+async fn stats_handler(State(state): State<StateDir>) -> Response {
+    if let Some(val) = read_telemetry_stats(&state) {
+        (default_headers(), Json(val)).into_response()
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            default_headers(),
+            Json(serde_json::json!({ "error": "telemetry stats not found" })),
+        )
+            .into_response()
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Handlers
 // ---------------------------------------------------------------------------
@@ -724,6 +744,7 @@ pub fn trace_router(state: StateDir) -> Router {
         .route("/api/tasks", get(tasks_handler))
         .route("/api/latest", get(latest_task_handler))
         .route("/api/context", get(context_handler))
+        .route("/api/stats", get(stats_handler))
         .route("/api/task/{id}", get(task_trace_handler))
         .route("/api/task/{id}/turns", get(task_trace_handler))
         .with_state(state)
@@ -991,6 +1012,27 @@ mod tests {
         )
         .unwrap();
         assert_eq!(read_context_config(&state), Some(245760));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_read_telemetry_stats() {
+        let root = std::env::temp_dir().join(format!("castor_trace_stats_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = StateDir::new(&root);
+        std::fs::create_dir_all(state.telemetry()).unwrap();
+
+        assert_eq!(read_telemetry_stats(&state), None);
+
+        std::fs::write(
+            state.telemetry().join("stats.json"),
+            r#"{"total_turns":42,"net_savings_usd":123.45}"#,
+        )
+        .unwrap();
+        let val = read_telemetry_stats(&state).expect("valid stats.json must parse");
+        assert_eq!(val["total_turns"], 42);
+        assert_eq!(val["net_savings_usd"], 123.45);
 
         let _ = std::fs::remove_dir_all(&root);
     }

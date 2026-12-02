@@ -112,6 +112,8 @@ pub enum Command {
         #[arg(long)]
         yes: bool,
     },
+    /// Archive stale state debris (never deletes)
+    Archive,
     /// View telemetry and operational statistics
     Stats {
         /// Print machine-readable JSON
@@ -130,6 +132,12 @@ pub enum Command {
         /// Surface the Hall of Fame extremes section
         #[arg(long)]
         extremes: bool,
+        /// Report only ledgers still on disk (exclude historical baseline)
+        #[arg(long)]
+        live_only: bool,
+        /// Re-derive with the cache disabled and fail on any drift
+        #[arg(long)]
+        verify: bool,
     },
     /// Evo engine
     Evo {
@@ -763,18 +771,38 @@ pub async fn run_with(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
+        Command::Archive => {
+            let loaded = config::load().map_err(|e| format!("config: {e}"))?;
+            let state = state::StateDir::from_config(&loaded.config);
+            let _ = state.ensure();
+            match pruner::archive_state(state.root()) {
+                Ok(lines) if lines.is_empty() => println!("nothing to archive"),
+                Ok(lines) => {
+                    for line in lines {
+                        println!("{line}");
+                    }
+                }
+                Err(msg) => {
+                    eprintln!("castor: {msg}");
+                    std::process::exit(1);
+                }
+            }
+        }
         Command::Stats {
             json,
             since,
             by_day,
             no_color,
             extremes,
+            live_only,
+            verify,
         } => {
             let loaded = config::load().map_err(|e| format!("config: {e}"))?;
             let state = state::StateDir::from_config(&loaded.config);
             let mut opts = telemetry::StatsOptions {
                 by_day,
                 extremes,
+                live_only,
                 ..Default::default()
             };
             if let Some(s) = &since {
@@ -786,6 +814,51 @@ pub async fn run_with(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 })?;
                 let since_ms = now_epoch_ms() as i128 - duration.as_secs_f64() as i128 * 1000;
                 opts.since_ms = Some(since_ms);
+            }
+            if verify {
+                // The projection cache is an optimization, never an authority.
+                // A cached derivation and a cold derivation must agree on every
+                // field except the derivation timestamp itself.
+                let fresh = telemetry::rollup::derive_stats(
+                    state.root(),
+                    &telemetry::StatsOptions {
+                        no_cache: true,
+                        ..opts
+                    },
+                );
+                let cached = telemetry::rollup::derive_stats(state.root(), &opts);
+                let mut a = fresh.clone();
+                let mut b = cached.clone();
+                a.last_updated.clear();
+                b.last_updated.clear();
+                if a == b {
+                    println!(
+                        "stats verify: OK ({} turns, {} sessions, {} tasks, ${:.2} list price)",
+                        cached.total_turns,
+                        cached.total_sessions,
+                        cached
+                            .task_statuses
+                            .values()
+                            .sum::<u64>()
+                            .saturating_sub(cached.total_tasks_rejected_decomposition),
+                        cached.estimated_cost_saved_usd
+                    );
+                } else {
+                    eprintln!("stats verify: MISMATCH between cached and cold derivation");
+                    eprintln!(
+                        "  turns {} vs {} | prompt {} vs {} | cached {} vs {} | tasks {} vs {}",
+                        cached.total_turns,
+                        fresh.total_turns,
+                        cached.total_prompt_tokens,
+                        fresh.total_prompt_tokens,
+                        cached.total_cached_tokens,
+                        fresh.total_cached_tokens,
+                        cached.task_statuses.values().sum::<u64>(),
+                        fresh.task_statuses.values().sum::<u64>()
+                    );
+                    std::process::exit(1);
+                }
+                return Ok(());
             }
             let stats = telemetry::rollup::derive_stats(state.root(), &opts);
             if json {
