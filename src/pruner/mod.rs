@@ -21,10 +21,12 @@
 //! that has already been applied (typed error). Nothing is ever deleted
 //! implicitly.
 
+pub mod archive;
 pub mod cleanup;
 #[cfg(test)]
 mod tests;
 
+pub use archive::archive_state;
 pub use cleanup::{
     maybe_auto_prune, needs_auto_prune, plan_scratch, prune_scratch_dir, record_last_prune,
 };
