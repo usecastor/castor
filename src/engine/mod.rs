@@ -13,6 +13,7 @@ pub use backend::{
 };
 pub use lifecycle::{EngineLifecycle, LifecycleError};
 pub use provider::{
-    ChatOptions, Completion, EngineClient, EngineError, Message, Metrics, ToolCall, ToolSchema,
+    ChatOptions, Completion, EngineClient, EngineError, EngineTiming, Message, Metrics,
+    TimingSource, ToolCall, ToolSchema,
 };
 pub use sanitize::{Repetition, RepetitionDetector};

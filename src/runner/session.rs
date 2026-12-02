@@ -1388,6 +1388,7 @@ mod tests {
                 cached_tokens: None,
                 completion_tokens: None,
                 reasoning_tokens: None,
+                ..Metrics::default()
             },
         }
     }

@@ -170,10 +170,85 @@ impl ToolSchema {
     }
 }
 
+/// Which serving engine produced the timing block for a turn.
+///
+/// Only engines that publish per-request timings populate the `engine_*`
+/// fields; everything else stays [`TimingSource::Unavailable`] and the
+/// telemetry layer reports the metric as unavailable rather than estimating
+/// it from client-side wall clock.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TimingSource {
+    /// The engine reported no per-request timings.
+    #[default]
+    Unavailable,
+    /// `llama.cpp` `timings{}` block.
+    LlamaCpp,
+    /// SGLang `meta_info{}` block.
+    Sglang,
+    /// vLLM per-request `metrics{}` block (`--enable-per-request-metrics`).
+    Vllm,
+}
+
+impl TimingSource {
+    /// Stable wire name written to the session ledger.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unavailable => "unavailable",
+            Self::LlamaCpp => "llama.cpp",
+            Self::Sglang => "sglang",
+            Self::Vllm => "vllm",
+        }
+    }
+}
+
+/// Engine-reported timing block extracted from one completion.
+#[derive(Debug, Clone, Default)]
+pub struct EngineTiming {
+    pub source: TimingSource,
+    /// Prompt tokens the engine actually evaluated (cache misses).
+    pub prompt_tokens: Option<u64>,
+    /// Wall-clock prefill time reported by the engine.
+    pub prompt_ms: Option<f64>,
+    /// Prompt tokens the engine reused from its prefix cache.
+    pub cached_tokens: Option<u64>,
+    /// Tokens the engine decoded for this request.
+    pub decode_tokens: Option<u64>,
+    /// Wall-clock decode time reported by the engine.
+    pub decode_ms: Option<f64>,
+}
+
+impl EngineTiming {
+    fn is_empty(&self) -> bool {
+        self.prompt_ms.is_none() && self.decode_ms.is_none()
+    }
+
+    /// Fresh-prefill throughput in tokens/second.
+    pub fn prefill_tps(&self) -> Option<f64> {
+        match (self.prompt_tokens, self.prompt_ms) {
+            (Some(n), Some(ms)) if n > 0 && ms > 0.0 => Some(n as f64 / (ms / 1000.0)),
+            _ => None,
+        }
+    }
+
+    /// Decode throughput in tokens/second.
+    pub fn decode_tps(&self) -> Option<f64> {
+        match (self.decode_tokens, self.decode_ms) {
+            (Some(n), Some(ms)) if n > 0 && ms > 0.0 => Some(n as f64 / (ms / 1000.0)),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Metrics {
+    /// Client-observed time to the first streamed delta. Not a prefill
+    /// measurement: reasoning parsers may buffer the whole thought block and
+    /// emit it at the end of deliberation.
     pub ttft_ms: Option<f64>,
+    /// Client-observed end-to-end request wall clock.
     pub total_ms: f64,
+    /// End-to-end throughput (`completion_tokens / total_ms`). Never
+    /// presented as decode speed.
     pub tokens_per_sec: Option<f64>,
     /// Engine-reported prompt-token count for the turn (from the `usage`
     /// object). `None` when the engine did not report it.
@@ -181,6 +256,8 @@ pub struct Metrics {
     pub cached_tokens: Option<u64>,
     pub completion_tokens: Option<u64>,
     pub reasoning_tokens: Option<u64>,
+    /// Per-request timings reported by the serving engine itself.
+    pub engine: EngineTiming,
 }
 
 #[derive(Debug, Clone)]
@@ -366,6 +443,7 @@ impl EngineClient {
         let mut completion_tokens: Option<u64> = None;
         let mut reasoning_tokens: Option<u64> = None;
         let mut tool_calls: BTreeMap<usize, ToolCall> = BTreeMap::new();
+        let mut engine_timing = EngineTiming::default();
         let mut detector = crate::engine::sanitize::RepetitionDetector::new();
 
         while let Some(chunk) = stream.next().await {
@@ -392,6 +470,7 @@ impl EngineClient {
                             cached_tokens,
                             completion_tokens,
                             reasoning_tokens,
+                            engine_timing.clone(),
                             t0,
                         ));
                     }
@@ -402,6 +481,9 @@ impl EngineClient {
                 };
                 if let Some(error) = frame.get("error") {
                     return Err(EngineError::Sse(format!("upstream error: {error}")));
+                }
+                if let Some(timing) = extract_engine_timing(&frame) {
+                    engine_timing = timing;
                 }
                 if let Some(usage) = frame.get("usage") {
                     let parsed = parse_usage_tokens(usage);
@@ -525,6 +607,7 @@ impl EngineClient {
             cached_tokens,
             completion_tokens,
             reasoning_tokens,
+            engine_timing,
             t0,
         ))
     }
@@ -596,6 +679,7 @@ impl EngineClient {
                     .filter(|s| !s.trim().is_empty())
             })
             .map(String::from);
+        let engine_timing = extract_engine_timing(&body).unwrap_or_default();
         Ok(assemble(
             &content,
             reasoning_content,
@@ -606,9 +690,107 @@ impl EngineClient {
             cached_tokens,
             completion_tokens,
             reasoning_tokens,
+            engine_timing,
             t0,
         ))
     }
+}
+
+/// Extract per-request timings published by the serving engine.
+///
+/// Supported shapes:
+/// - `llama.cpp`: `timings { cache_n, prompt_n, prompt_ms, predicted_n, predicted_ms }`
+/// - SGLang: `meta_info { prompt_tokens, cached_tokens, completion_tokens,
+///   e2e_latency, request_received_ts, request_scheduled_ts, prefill_finished_ts }`
+///
+/// Returns `None` when the payload carries neither block. A block is only
+/// accepted when its numeric fields are finite and non-negative; engines that
+/// publish no timings (vLLM's OpenAI surface, plain OpenAI-compatible servers)
+/// stay unavailable so no client-side number is promoted to a hardware metric.
+pub fn extract_engine_timing(v: &Value) -> Option<EngineTiming> {
+    if let Some(t) = v.get("timings").and_then(Value::as_object) {
+        let num = |k: &str| t.get(k).and_then(Value::as_f64).filter(|x| x.is_finite());
+        let uint = |k: &str| {
+            t.get(k)
+                .and_then(Value::as_u64)
+                .or_else(|| t.get(k).and_then(Value::as_f64).map(|x| x.max(0.0) as u64))
+        };
+        let timing = EngineTiming {
+            source: TimingSource::LlamaCpp,
+            prompt_tokens: uint("prompt_n"),
+            prompt_ms: num("prompt_ms").filter(|x| *x > 0.0),
+            cached_tokens: uint("cache_n"),
+            decode_tokens: uint("predicted_n"),
+            decode_ms: num("predicted_ms").filter(|x| *x > 0.0),
+        };
+        if !timing.is_empty() {
+            return Some(timing);
+        }
+    }
+    // vLLM per-request metrics (`--enable-per-request-metrics`). The block
+    // carries engine-measured queue, prefill (TTFT), and decode time.
+    if let Some(m) = v.get("metrics").and_then(Value::as_object) {
+        let num = |k: &str| m.get(k).and_then(Value::as_f64).filter(|x| x.is_finite());
+        let gen_ms = num("generation_time_ms").filter(|x| *x > 0.0);
+        let ttft_ms = num("time_to_first_token_ms").filter(|x| *x > 0.0);
+        if gen_ms.is_some() || ttft_ms.is_some() {
+            let queue_ms = num("queue_time_ms").unwrap_or(0.0).max(0.0);
+            let parsed = v.get("usage").map(parse_usage_tokens).unwrap_or_default();
+            let timing = EngineTiming {
+                source: TimingSource::Vllm,
+                prompt_tokens: match (parsed.prompt_tokens, parsed.cached_tokens) {
+                    (Some(p), Some(c)) => p.checked_sub(c),
+                    (Some(p), None) => Some(p),
+                    _ => None,
+                },
+                prompt_ms: ttft_ms
+                    .map(|t| (t - queue_ms).max(0.0))
+                    .filter(|x| *x > 0.0),
+                cached_tokens: parsed.cached_tokens,
+                decode_tokens: parsed.completion_tokens,
+                decode_ms: gen_ms,
+            };
+            if !timing.is_empty() {
+                return Some(timing);
+            }
+        }
+    }
+    if let Some(m) = v.get("meta_info").and_then(Value::as_object) {
+        let num = |k: &str| m.get(k).and_then(Value::as_f64).filter(|x| x.is_finite());
+        let received = num("request_received_ts");
+        let scheduled = num("request_scheduled_ts").or(received);
+        let prefill_done = num("prefill_finished_ts");
+        let e2e_ms = num("e2e_latency").map(|s| s * 1000.0);
+        let prompt_tokens = m.get("prompt_tokens").and_then(Value::as_u64);
+        let cached_tokens = m.get("cached_tokens").and_then(Value::as_u64);
+        let completion_tokens = m.get("completion_tokens").and_then(Value::as_u64);
+        let prompt_ms = match (scheduled, prefill_done) {
+            (Some(start), Some(done)) if done >= start => Some((done - start) * 1000.0),
+            _ => None,
+        };
+        let decode_ms = match (e2e_ms, received, prefill_done) {
+            (Some(e2e), Some(start), Some(done)) if e2e >= (done - start) * 1000.0 => {
+                Some(e2e - (done - start) * 1000.0)
+            }
+            _ => None,
+        };
+        let timing = EngineTiming {
+            source: TimingSource::Sglang,
+            prompt_tokens: match (prompt_tokens, cached_tokens) {
+                (Some(p), Some(c)) => p.checked_sub(c),
+                (Some(p), None) => Some(p),
+                _ => None,
+            },
+            prompt_ms: prompt_ms.filter(|x| *x > 0.0),
+            cached_tokens,
+            decode_tokens: completion_tokens,
+            decode_ms: decode_ms.filter(|x| *x > 0.0),
+        };
+        if !timing.is_empty() {
+            return Some(timing);
+        }
+    }
+    None
 }
 
 /// Extracted token usage metrics: (prompt_tokens, cached_tokens, completion_tokens, reasoning_tokens).
@@ -850,6 +1032,7 @@ fn assemble(
     cached_tokens: Option<u64>,
     completion_tokens: Option<u64>,
     reasoning_tokens: Option<u64>,
+    engine_timing: EngineTiming,
     t0: Instant,
 ) -> Completion {
     let mut final_content = content.to_string();
@@ -906,9 +1089,10 @@ fn assemble(
             total_ms: total.as_secs_f64() * 1000.0,
             tokens_per_sec,
             prompt_tokens,
-            cached_tokens,
+            cached_tokens: cached_tokens.or(engine_timing.cached_tokens),
             completion_tokens,
             reasoning_tokens,
+            engine: engine_timing,
         },
     }
 }
@@ -1085,6 +1269,87 @@ mod tests {
         assert!(out.metrics.tokens_per_sec.is_some());
         assert!(out.metrics.total_ms > 0.0);
         assert_eq!(out.metrics.completion_tokens, Some(5));
+    }
+
+    /// llama.cpp `timings{}` is the authoritative source: fresh prompt tokens,
+    /// cache reuse, and decode tokens/time come straight from the server.
+    #[test]
+    fn extract_llama_cpp_timings() {
+        let v = json!({
+            "timings": {
+                "cache_n": 236,
+                "prompt_n": 100,
+                "prompt_ms": 50.0,
+                "predicted_n": 100,
+                "predicted_ms": 2000.0
+            }
+        });
+        let t = extract_engine_timing(&v).expect("llama.cpp timings");
+        assert_eq!(t.source, TimingSource::LlamaCpp);
+        assert_eq!(t.prompt_tokens, Some(100));
+        assert_eq!(t.cached_tokens, Some(236));
+        assert_eq!(t.decode_tokens, Some(100));
+        assert_eq!(t.prefill_tps(), Some(2000.0));
+        assert_eq!(t.decode_tps(), Some(50.0));
+    }
+
+    /// SGLang's `meta_info{}` publishes engine timestamps; prefill and decode
+    /// are derived only from those timestamps, never from client wall clock.
+    #[test]
+    fn extract_sglang_meta_info() {
+        let v = json!({
+            "meta_info": {
+                "prompt_tokens": 1000,
+                "cached_tokens": 800,
+                "completion_tokens": 50,
+                "e2e_latency": 2.0,
+                "request_received_ts": 1000.0,
+                "request_scheduled_ts": 1000.0,
+                "prefill_finished_ts": 1000.2
+            }
+        });
+        let t = extract_engine_timing(&v).expect("sglang meta_info");
+        assert_eq!(t.source, TimingSource::Sglang);
+        assert_eq!(t.prompt_tokens, Some(200));
+        assert_eq!(t.cached_tokens, Some(800));
+        assert!((t.prompt_ms.unwrap() - 200.0).abs() < 0.01);
+        assert!((t.decode_ms.unwrap() - 1800.0).abs() < 0.01);
+        assert!((t.decode_tps().unwrap() - 50.0 / 1.8).abs() < 0.01);
+    }
+
+    /// vLLM's `metrics{}` block (enabled with `--enable-per-request-metrics`)
+    /// is engine-measured: queue, TTFT, and decode time.
+    #[test]
+    fn extract_vllm_per_request_metrics() {
+        let v = json!({
+            "usage": {
+                "prompt_tokens": 4265,
+                "completion_tokens": 127,
+                "prompt_tokens_details": {"cached_tokens": 3264}
+            },
+            "metrics": {
+                "time_to_first_token_ms": 1121.25,
+                "generation_time_ms": 985.69,
+                "queue_time_ms": 0.02,
+                "tokens_per_second": 60.28
+            }
+        });
+        let t = extract_engine_timing(&v).expect("vllm per-request metrics");
+        assert_eq!(t.source, TimingSource::Vllm);
+        assert_eq!(t.prompt_tokens, Some(1001));
+        assert_eq!(t.cached_tokens, Some(3264));
+        assert_eq!(t.decode_tokens, Some(127));
+        assert!((t.prompt_ms.unwrap() - 1121.23).abs() < 0.1);
+        assert!((t.decode_ms.unwrap() - 985.69).abs() < 0.1);
+        assert!((t.decode_tps().unwrap() - 128.84).abs() < 0.1);
+    }
+
+    /// A plain OpenAI-compatible payload exposes usage but no engine timings;
+    /// the extractor must refuse to invent them.
+    #[test]
+    fn extract_returns_none_without_engine_timings() {
+        let v = json!({"usage": {"prompt_tokens": 10, "completion_tokens": 5}});
+        assert!(extract_engine_timing(&v).is_none());
     }
 
     #[tokio::test]
@@ -1344,6 +1609,7 @@ mod tests {
             None,
             None,
             None,
+            EngineTiming::default(),
             Instant::now(),
         );
         assert_eq!(completion.content, "");

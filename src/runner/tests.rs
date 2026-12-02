@@ -119,6 +119,7 @@ fn comp(content: &str, tool_calls: Vec<ToolCall>) -> Completion {
             cached_tokens: None,
             completion_tokens: None,
             reasoning_tokens: None,
+            ..Metrics::default()
         },
     }
 }
@@ -178,6 +179,7 @@ fn comp_metrics(content: &str, tool_calls: Vec<ToolCall>, prompt_tokens: u64) ->
             cached_tokens: None,
             completion_tokens: None,
             reasoning_tokens: None,
+            ..Metrics::default()
         },
     }
 }
@@ -593,6 +595,7 @@ fn comp_finish(content: &str, finish: &str) -> Completion {
             cached_tokens: None,
             completion_tokens: None,
             reasoning_tokens: None,
+            ..Metrics::default()
         },
     }
 }
@@ -1612,6 +1615,7 @@ fn stall_comp(reasoning_tokens: u64) -> Completion {
             cached_tokens: None,
             completion_tokens: None,
             reasoning_tokens: Some(reasoning_tokens),
+            ..Metrics::default()
         },
     }
 }
@@ -2286,6 +2290,7 @@ async fn in_flight_context_ceiling_preserves_effort_and_falls_back_on_length() {
             cached_tokens: None,
             completion_tokens: None,
             reasoning_tokens: Some(50),
+            ..Metrics::default()
         },
     };
     let engine = EffortRecordingEngine {
@@ -2355,6 +2360,7 @@ async fn in_flight_context_ceiling_reasoning_exhausted_not_completed() {
             cached_tokens: None,
             completion_tokens: None,
             reasoning_tokens: Some(50),
+            ..Metrics::default()
         },
     };
     let engine = EffortRecordingEngine {

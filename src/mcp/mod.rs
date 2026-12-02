@@ -286,7 +286,11 @@ impl CastorMcpServer {
             timeout_ms: params.timeout_ms,
         };
 
-        let spec_path = state.tasks().join(format!("job_{task_id}.json"));
+        // Dispatch specs are inputs, not task outcomes: keep them out of the
+        // result directory so audit and telemetry never parse them as tasks.
+        let jobs_dir = state.tasks().join("jobs");
+        let _ = std::fs::create_dir_all(&jobs_dir);
+        let spec_path = jobs_dir.join(format!("job_{task_id}.json"));
         let json_str = serde_json::to_string_pretty(&spec).unwrap_or_default();
         if let Err(e) = std::fs::write(&spec_path, json_str) {
             return CallToolResult::error(vec![ContentBlock::text(format!(
@@ -298,7 +302,7 @@ impl CastorMcpServer {
         let bin = Self::resolve_worker_bin();
         let mut cmd = tokio::process::Command::new(&bin);
         cmd.arg("__worker").arg(&spec_path);
-        let log_file = state.tasks().join(format!("worker_{task_id}.log"));
+        let log_file = jobs_dir.join(format!("worker_{task_id}.log"));
         cmd.stdin(std::process::Stdio::null());
         if let Ok(file) = std::fs::File::create(&log_file) {
             if let Ok(dup) = file.try_clone() {
@@ -624,9 +628,14 @@ impl CastorMcpServer {
                      - total_task_execution_ms: {}\n\
                      - total_tool_calls: {}\n\
                      - total_tool_errors: {}\n\
+                     - total_tasks: {}\n\
+                     - total_task_statuses: {}\n\
                      - estimated_cost_saved_usd: {:.2}\n\
                      - net_savings_usd: {:.2}\n\
-                     - benchmark_model: {}\n",
+                     - benchmark_model: {}\n\
+                     - avg_decode_tps: {}\n\
+                     - engine_prefill_tps: {}\n\
+                     - historical_sessions: {}\n",
                     stats.total_prompt_tokens,
                     stats.total_completion_tokens,
                     stats.total_reasoning_tokens,
@@ -641,9 +650,20 @@ impl CastorMcpServer {
                     stats.total_task_execution_ms,
                     stats.total_tool_calls,
                     stats.total_tool_errors,
+                    stats.task_statuses.values().sum::<u64>(),
+                    serde_json::to_string(&stats.task_statuses).unwrap_or_default(),
                     stats.estimated_cost_saved_usd,
                     stats.net_savings_usd,
-                    stats.benchmark_model
+                    stats.benchmark_model,
+                    stats
+                        .avg_decode_tps
+                        .map(|v| format!("{v:.1}"))
+                        .unwrap_or_else(|| "unavailable".into()),
+                    stats
+                        .engine_prefill_tps
+                        .map(|v| format!("{v:.1}"))
+                        .unwrap_or_else(|| "unavailable".into()),
+                    stats.historical_sessions
                 );
                 CallToolResult::success(vec![ContentBlock::text(text)])
             }

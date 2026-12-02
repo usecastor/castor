@@ -94,6 +94,24 @@ pub(crate) fn metrics_json(m: &Metrics) -> serde_json::Value {
         o.insert("ttft_ms".into(), serde_json::json!(t));
     }
     o.insert("total_ms".into(), serde_json::json!(m.total_ms));
+    if m.engine.source != crate::engine::TimingSource::Unavailable {
+        o.insert(
+            "timing_source".into(),
+            serde_json::json!(m.engine.source.as_str()),
+        );
+    }
+    if let Some(n) = m.engine.prompt_tokens {
+        o.insert("engine_prompt_tokens".into(), serde_json::json!(n));
+    }
+    if let Some(ms) = m.engine.prompt_ms {
+        o.insert("engine_prompt_ms".into(), serde_json::json!(ms));
+    }
+    if let Some(n) = m.engine.decode_tokens {
+        o.insert("engine_decode_tokens".into(), serde_json::json!(n));
+    }
+    if let Some(ms) = m.engine.decode_ms {
+        o.insert("engine_decode_ms".into(), serde_json::json!(ms));
+    }
     serde_json::Value::Object(o)
 }
 

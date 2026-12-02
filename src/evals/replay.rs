@@ -100,6 +100,7 @@ impl ReplayEngine {
                             cached_tokens: None,
                             completion_tokens: None,
                             reasoning_tokens: None,
+                            ..Metrics::default()
                         },
                     })
                 }
@@ -150,6 +151,7 @@ impl ChatEngine for ReplayEngine {
                         cached_tokens: None,
                         completion_tokens: None,
                         reasoning_tokens: None,
+                        ..Metrics::default()
                     },
                 })
             }

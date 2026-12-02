@@ -165,6 +165,7 @@ fn comp(content: &str, tool_calls: Vec<ToolCall>) -> Completion {
             cached_tokens: None,
             completion_tokens: Some(50),
             reasoning_tokens: None,
+            ..Metrics::default()
         },
     }
 }
