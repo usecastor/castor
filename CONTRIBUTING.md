@@ -23,8 +23,8 @@ clone to merged pull request.
 
 ### Clone & Build
 ```bash
-git clone https://github.com/ApatheticMioz/Castor.git
-cd Castor
+git clone https://github.com/usecastor/castor.git
+cd castor
 
 # Build debug binary
 cargo build

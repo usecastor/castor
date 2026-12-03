@@ -1,155 +1,223 @@
-<div align="center">
-
-<a href="#the-receipts">
-  <img src="docs/assets/hero-savings.svg"
-       alt="Castor: 99.4% below cloud list price. $1,810.65 at Claude Sonnet 5 rates vs $10.62 in local electricity over 88 days and 3.26B tokens, at 111.2 tok/s decode."
-       width="100%">
-</a>
-
-# Castor
-
-### Keep your frontier model. Stop paying it to read files.
-
-Castor lets Claude Code, Antigravity, and Cursor hand the grunt work (reading, grepping, editing, running tests) to a model on **your own GPU**.<br>
-The cloud model still does the thinking. Your cloud bill drops to almost nothing.
-
-<p>
-  <a href="https://www.npmjs.com/package/mcp-castor"><img alt="npm" src="https://img.shields.io/badge/npm-mcp--castor-d97706?logo=npm&logoColor=white"></a>
-  <a href=".github/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/badge/CI-Passing-1d4ed8?logo=githubactions&logoColor=white"></a>
-  <a href="https://www.rust-lang.org/"><img alt="Rust" src="https://img.shields.io/badge/Rust-2024_Edition-1d4ed8?logo=rust&logoColor=white"></a>
-  <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/License-AGPL--3.0-161e2e"></a>
+<p align="center">
+  <a href="https://usecastor.github.io">
+    <picture>
+      <source srcset="docs/assets/logo-dark.svg" media="(prefers-color-scheme: dark)">
+      <source srcset="docs/assets/logo-light.svg" media="(prefers-color-scheme: light)">
+      <img src="docs/assets/logo-light.svg" alt="Castor" width="260">
+    </picture>
+  </a>
 </p>
 
-```bash
-npx -y mcp-castor install --client all
-```
+<p align="center">
+  <strong>Private LLM infrastructure without the cloud tax.</strong><br>
+  Keep your frontier model for planning. Run file reads, greps, edits, and tests on your own GPU inside a zero-trust Rust sandbox.
+</p>
 
-<sub>One command. Registers with every MCP client it finds. No config file needed.</sub>
+<p align="center">
+  <a href="https://www.npmjs.com/package/mcp-castor"><img alt="npm" src="https://img.shields.io/npm/v/mcp-castor?style=flat-square&color=0F52EE"></a>
+  <a href="https://github.com/usecastor/castor/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/usecastor/castor/ci.yml?style=flat-square&label=CI"></a>
+  <a href="https://www.rust-lang.org/"><img alt="Rust 2024" src="https://img.shields.io/badge/Rust-2024-0B1324?style=flat-square&logo=rust&logoColor=white"></a>
+  <a href="LICENSE"><img alt="License AGPL-3.0" src="https://img.shields.io/badge/License-AGPL--3.0-0B1324?style=flat-square"></a>
+</p>
 
-</div>
+<p align="center">
+  <a href="https://usecastor.github.io">Website</a> ·
+  <a href="https://usecastor.github.io/proof/">88-Day Proof</a> ·
+  <a href="https://usecastor.github.io/deployments/">Deployment Atlas</a> ·
+  <a href="https://usecastor.github.io/security/">Security</a> ·
+  <a href="docs/README.md">Docs</a>
+</p>
 
----
-
-## Where your tokens actually go
-
-Watch a cloud coding agent work and you'll see that **most of what you pay for isn't thinking.** It's the agent reading 20 files, grepping, running `cargo test`, and reading the logs. Then every one of those outputs gets **sent again and billed again on every later turn.**
-
-Castor splits the job in two:
-
-| | Cloud-only agent | **With Castor** |
-|---|---|---|
-| Planning & architecture | Frontier model | **Frontier model** (unchanged) |
-| Reading, grepping, editing, testing | Frontier model, billed per token, every turn | **Your local GPU, \$0 in tokens** |
-| What reaches the cloud | Every raw log and file dump | **Only the short, verified result** |
-| Cloud context window | Fills up with terminal noise | **Stays clean** |
-
-> **You keep frontier-quality planning. You stop paying frontier prices for `cat` and `grep`.**
-
----
-
-## The receipts
-
-These numbers come from `castor stats`, which projects the session ledger
-plus the historical baseline. The window covers **4 Sep to 30 Nov 2026**, including 432 earlier
-sessions folded in from the historical baseline (`--live-only` restricts the
-card to ledgers still on disk).
-
-<div align="center">
-
-| | |
-|---:|:---|
-| **\$1,810.65** | Claude Sonnet 5 API list price for the same workload (\$2 uncached / \$0.20 read / \$2.50 write after the 5-minute TTL / \$10 output per MTok) |
-| **\$10.62** | local electricity upper bound: 59.0 kWh at 250 W over 236 h of session wall clock, \$0.18/kWh |
-| **\$1,800.03** | below list price, a **99.41% margin** |
-| **3.26 B** | tokens processed locally instead of billed |
-| **57,478** | agent turns across 1,393 sessions |
-| **97.3%** | tool-call success rate across 79,035 calls |
-| **93.8%** | KV prefix-cache hit rate on cache-eligible prompt tokens |
-
-</div>
-
-Velocity: **111.2 tok/s token-weighted decode**, **914 tok/s fresh prefill**, and **12.8k tok/s effective ingestion** including cache reads.
-New vLLM sessions report these natively (`--enable-per-request-metrics`), as do
-llama.cpp (`timings`) and SGLang (`meta_info`). Sessions recorded before those
-timings existed are backfilled per session from 3,176 engine-measured vLLM
-requests; the card labels the
-backfilled turns and `telemetry/velocity_backfill.json` records the method.
-
-Run `castor stats --verify` yourself: it re-derives with the projection cache
-disabled and fails on any drift.
-
-The dated Nov 2026 report and its dashboard screenshot are kept under
-[`docs/archive/`](docs/archive/); their figures used full-rate prompt pricing
-and do not reproduce.
+<p align="center">
+  <a href="https://usecastor.github.io">
+    <img src="docs/assets/alpine-banner.webp" alt="Castor — Alpine Mineral & Glacial Cobalt" width="100%">
+  </a>
+</p>
 
 ---
 
-## See it work
+Castor is an in-process agent microkernel written in Rust. It exposes three MCP tools over stdio (`castor_coworker`, `castor_task`, `castor_server`) so cloud coding agents—or local orchestrators—can delegate multi-turn workspace execution to any OpenAI-compatible local or VPC serving engine.
 
-<div align="center">
-<a href="docs/assets/demo.mp4">
-  <img src="docs/assets/demo.webp"
-       alt="Castor in action: cloud architect dispatches, local engine executes" width="100%">
-</a>
-<sub>The cloud model plans → Castor runs the edit-and-test loop locally → a short, verified result goes back. <a href="docs/assets/demo.mp4">Watch in 1080p60</a>.</sub>
-</div>
+## Quickstart
 
----
-
-## Why engineers trust it
-
-- **Built in Rust and fast.** Tool calls run in-process in under 0.1 ms, with no network round trip per `grep`.
-- **Sandboxed by default.** A zero-trust containment pipeline blocks path escapes, symlink tricks, and destructive shell commands before anything runs.
-- **Hard to wedge.** A pre-flight check rejects oversized "mega-prompts". A token-budgeted scheduler keeps concurrent tasks from overloading your VRAM. A stream guard kills runaway output loops.
-- **No polling bill.** Long tasks hand back a wait hook, so your cloud agent sleeps for \$0 and wakes up the moment the work is done.
-- **Works with what you already run.** Any OpenAI-compatible engine works, and it's auto-detected.
-
-<div align="center">
-
-| Cloud clients | Local engines |
-|:---:|:---:|
-| Claude Code · Google Antigravity · Cursor · Claude Desktop · any MCP client | vLLM · llama.cpp · LM Studio · SGLang · Ollama · any OpenAI-compatible `/v1` |
-
-</div>
-
----
-
-## Get started in 60 seconds
-
-**1. Install**
+Register Castor with every detected MCP client in one command:
 
 ```bash
 npx -y mcp-castor install --client all
 ```
 
-**2. Point it at your engine.** If your engine is on the default `127.0.0.1:18020`, Castor finds it automatically. If not:
+Or install globally / build from source:
+
+```bash
+# Global npm CLI
+npm install -g mcp-castor
+castor install --client all
+
+# From source (Rust 2024, Node 22+ for npm shim)
+cargo build --release
+```
+
+Verify your local engine and ask your agent to use Castor:
+
+```bash
+castor server status   # probes 127.0.0.1:18020/v1 automatically
+```
+
+> *"Refactor the auth middleware to use JWT and verify with `cargo test` using castor."*
+
+If your serving engine runs on another port or host, set `CASTOR_BASE_URL`:
 
 ```bash
 export CASTOR_BASE_URL="http://127.0.0.1:1234/v1"   # e.g. LM Studio
 ```
 
-**3. Ask your cloud agent as usual**
+---
 
-> *"Refactor the auth middleware to use JWT and verify with `cargo test` using castor."*
+## How it works
 
-That's it. For engine profiles, manual MCP config, and per-engine notes, see **[Getting Started](docs/getting-started.md)**.
+In a cloud-only agent, every file read, grep, and test log gets re-sent and re-billed on every turn. Castor keeps the high-level plan in the cloud (or a local orchestrator) and executes the raw tool loop locally at \$0 in API tokens.
+
+<p align="center">
+  <a href="docs/architecture.md">
+    <img src="docs/assets/architecture.svg" alt="Castor execution architecture" width="100%">
+  </a>
+</p>
+
+| Dimension | Cloud-only agent | **Castor Hybrid** | **Local-only (with local host)** |
+|---|---|---|---|
+| **Planning & review** | Frontier model | **Frontier model** (unchanged) | Local orchestrator (`opencode`, `goose`, `aider`) |
+| **File, grep, edit & test loop** | Frontier API, re-billed every turn | **Your local / VPC GPU (\$0 tokens)** | **Your local / VPC GPU (\$0 tokens)** |
+| **Raw logs & file dumps** | Sent to cloud on every turn | **Stays inside workspace / GPU** | **Stays inside perimeter** |
+| **Context window** | Fills with terminal noise | **Only short verified results return** | Isolated to local engine |
+| **Execution safety** | Host-dependent | **5-layer path + shell + Landlock + AST gate** | **5-layer path + shell + Landlock + AST gate** |
+
+See [docs/architecture.md](docs/architecture.md) for the full microkernel specification.
+
+---
+
+## Measured 88-day ledger & benchmarks
+
+Figures below come from `castor stats` across **4 Sep to 1 Dec 2026** (single-developer workstation: `RTX 3090 24 GB`, `Qwen3.8-27B-W4A16-AutoRound`, `vLLM 0.33.0`, 150K context), including 432 earlier sessions folded in from the archived baseline.
+
+| Metric | Measured value | Notes |
+|---|---:|---|
+| **Local tokens processed** | **3.30 B** | 58,045 turns across 1,396 sessions (427 tasks) |
+| **Tool calls** | **79,760** | 97.3% success rate (43.1% bash, 24.9% read, 12.4% edit) |
+| **KV prefix-cache hit** | **93.9%** | Engine-reported cache reads over cache-eligible prompt tokens |
+| **Decode velocity** | **111.1 tok/s** | Token-weighted decode (127 tok/s single-stream peak) |
+| **Prefill / ingestion** | **914 / 3,659 tok/s** | Fresh prefill / effective ingestion; engine timings + labelled backfill |
+| **Cloud counterfactual** | **\$2,617.90** | Claude Sonnet 5 list (\$3 / \$0.30 read / \$15 output, 5-min TTL) |
+| **Local electricity** | **\$12.31** | 68.4 kWh at 250 W, \$0.18/kWh (\$0.0037/1M vs \$0.794/1M, hardware excluded) |
+
+Independent coding quality for `Qwen3.8-27B` measured by Vals AI (2026-09-01, separate from vendor model cards): **84.0%** LiveCodeBench v6, **86.0%** SWE-bench Verified, and **58.4%** Terminal-Bench 2.1.
+
+Reproduce the ledger check locally (`--live-only` restricts to sessions still on disk, `--verify` re-derives cold and fails on drift):
+
+```bash
+castor stats --verify
+```
+
+Full methodology, tool distribution, and GPU sizing recipes (16 GB workstation through L40S / H100 / multi-node) are published at [usecastor.github.io/proof](https://usecastor.github.io/proof/) and [usecastor.github.io/deployments](https://usecastor.github.io/deployments/).
+
+---
+
+## Supported clients & engines
+
+### Clients
+
+| Client | Integration | Status |
+|---|---|---|
+| **Claude Code** | `castor install --client claude` | Supported (writes `~/.claude.json`) |
+| **Google Antigravity** | `castor install --client antigravity` | Supported (writes `~/.gemini/config/mcp_config.json`) |
+| **Cursor / Codex / Claude Desktop** | Manual stdio MCP config | Documented |
+| **opencode / goose / aider** | Local orchestrator over stdio MCP | Local-only loop |
+| **Any stdio MCP client** | Standard `mcpServers` block | Supported |
+
+<details>
+<summary>Manual stdio MCP configuration (Cursor, Codex, Claude Desktop)</summary>
+
+```json
+{
+  "mcpServers": {
+    "castor": {
+      "command": "npx",
+      "args": ["-y", "mcp-castor", "mcp"]
+    }
+  }
+}
+```
+
+</details>
+
+### Local serving engines
+
+Castor auto-detects `/v1/models`, model ID, and `max_model_len` on `127.0.0.1:18020`, or wherever `CASTOR_BASE_URL` points:
+
+| Engine | Default port | Notes |
+|---|---|---|
+| **vLLM** | `18020` | Auto-detected; `guided_choice` DGI probe + per-request metrics |
+| **llama.cpp** (`llama-server`) | `18020` | Managed start/stop via `castor server`; `--jinja` tool calling |
+| **LM Studio** | `1234` | Set `CASTOR_BASE_URL="http://127.0.0.1:1234/v1"` |
+| **SGLang** | `30000` | Set `CASTOR_BASE_URL="http://127.0.0.1:30000/v1"` |
+| **Ollama** | `11434` | Set `CASTOR_BASE_URL="http://127.0.0.1:11434/v1"` |
+
+Loopback ports: `:18020` serving engine, `:18021` long-poll wait server, `:18022` SSE stream proxy, `:18030` local trace UI.
+
+---
+
+## Runtime & security model
+
+<p align="center">
+  <a href="docs/security.md">
+    <img src="docs/assets/security_sandbox.svg" alt="Castor five-layer workspace containment pipeline" width="100%">
+  </a>
+</p>
+
+- **In-process Rust runtime (< 0.1 ms tool dispatch):** Core worker tools (`read_file`, `write_file`, `edit_file`, `list_dir`, `search_code`, `bash`, `web_search`, `web_fetch`) run in-process without per-tool subprocess overhead. Optional Cargo gates add `ast_search` / `ast_replace` (`ast`, enabled by default) and `paper_lookup` (`paper`).
+- **DGI mega-prompt firewall:** A 1-forward-pass logit probe rejects overloaded multi-subsystem prompts before they burn GPU compute or lease a slot; warm continuations bypass the probe with zero overhead.
+- **Token-budget semaphore:** Atomic two-phase `O_EXCL` leases bound concurrent KV allocation against GPU capacity and coordinate cooperative yielding under load.
+- **Zero-turn reactive wakeups:** Tasks exceeding the sync window return a task ID and block on `castor wait <id>` (HTTP long-poll on `:18021`) so the cloud supervisor sleeps at \$0.
+- **Stream guard & context ceiling:** The SSE proxy (`:18022`) halts degenerate repetition loops mid-stream; an in-flight 90% context ceiling stops tool calls cleanly before HTTP 400 overflows.
+- **Five-layer containment sandbox:** Canonical root anchoring, symlink realpath checks, out-of-tree refusal, traversal/null-byte normalization, binary sniffing, a lexical shell scanner with dead-man fuse, Linux 5.13+ Landlock confinement, and a 27-grammar tree-sitter AST gate with atomic rollback (137 sandbox test vectors: 123 blocked, 14 allowed).
+- **Honest egress boundary:** Castor binds strictly to `127.0.0.1`, ships zero telemetry beacons or auto-updaters, and logs every tool verdict to an append-only JSONL ledger (`~/.castor/telemetry/`). Note that `web_search` and `web_fetch` are compiled into the default open-source build; compile-time web-tool exclusion, hash-chained audit verification, and SSO are delivered separately in sovereign pilots.
+
+---
+
+## CLI & building from source
+
+```bash
+castor mcp                            # stdio MCP server (default entry point)
+castor install --client all           # register with Claude Code and Antigravity
+castor server <status|start|stop>     # manage local serving engine lifecycle
+castor stats [--live-only] [--verify] # derive telemetry ledger and cost counterfactual
+castor wait <task-id>                 # long-poll task completion (:18021 + disk fallback)
+castor trace                          # local execution trace viewer (:18030)
+castor config                         # print effective config (env > config.json > defaults)
+castor archive | clean                # archive stale debris or prune per retention policy
+```
+
+Verification gates from source:
+
+```bash
+cargo test --all-features
+cargo clippy --all-targets --all-features -- -D warnings
+```
 
 ---
 
 ## Documentation
 
-| | |
+| Guide | Covers |
 |---|---|
-| 🚀 **[Getting Started](docs/getting-started.md)** | Install, manual MCP config, engine setup, supported clients and engines |
-| 🧠 **[Architecture](docs/architecture.md)** | DGI firewall, zero-turn lifecycle, token-budget semaphore, stream proxy, Evo, MCP tool surface |
-| 🛡️ **[Security](docs/security.md)** | The zero-trust workspace containment pipeline |
-| ⌨️ **[CLI & Development](docs/cli.md)** | Command reference, building from source, test gate |
-| ⚙️ **[Engine Profiles](docs/engine-profiles.md)** · **[llama.cpp](docs/llama-cpp.md)** | Serving-engine tuning and managed `llama-server` |
+| [Getting Started](docs/getting-started.md) | Installation, manual MCP config, and engine connection |
+| [Architecture](docs/architecture.md) | DGI, zero-turn lifecycle, semaphore, SSE proxy, Evo, and MCP tools |
+| [Security](docs/security.md) | Zero-trust workspace containment pipeline and [SECURITY.md](SECURITY.md) |
+| [CLI & Development](docs/cli.md) | Command reference, telemetry contract, and build gates |
+| [Engine Profiles](docs/engine-profiles.md) · [llama.cpp](docs/llama-cpp.md) | Serving-engine tuning and managed `llama-server` |
+| [Contributing](CONTRIBUTING.md) | Development workflow and PR requirements |
 
 ---
 
-## License
+## Deployment services & license
 
-**[AGPL-3.0](LICENSE)** open source. Network-deployed modifications must publish their source.
-
-**Commercial dual-licensing** is available for proprietary embedding without copyleft obligations. Contact [`m.abdullah.ali.2523@gmail.com`](mailto:m.abdullah.ali.2523@gmail.com).
+Castor's open-source engine is licensed under **[AGPL-3.0](LICENSE)**; if your team needs inference sizing/tuning, a managed hybrid rollout, an air-gapped sovereign pilot, or commercial dual-licensing without copyleft obligations, see [usecastor.github.io/pricing](https://usecastor.github.io/pricing/) or contact [`m.abdullah.ali.2523@gmail.com`](mailto:m.abdullah.ali.2523@gmail.com).

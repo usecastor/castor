@@ -12,7 +12,7 @@ projects the session ledgers on disk and reports engine timings only.
 - [`architecture.md`](architecture.md) - System flow, DGI, zero-turn lifecycle, token-budget semaphore, stream proxy, Evo, the 8-tool core, skills, and the MCP tool surface.
 - [`security.md`](security.md) - The zero-trust workspace containment pipeline.
 - [`cli.md`](cli.md) - CLI reference, telemetry derivation, archive policy, building, and the test gate.
-- [`commercial-deployments.md`](commercial-deployments.md) - On-premises enterprise and software studio setup guide (Turnkey Sprints, air-gapped defense enclaves).
+- [`commercial-deployments.md`](commercial-deployments.md) - On-premises enterprise and software studio setup guide (Hybrid rollouts, Sovereign air-gapped pilots).
 - [`faq.md`](faq.md) - Technical, commercial, and regulatory frequently asked questions.
 
 ## Active Specifications

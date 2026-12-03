@@ -10,9 +10,9 @@
 Castor provides an in-process, zero-trust autonomous agent microkernel that turns on-premises GPU infrastructure into an uncapped, 24/7 software engineering team. By pairing with local OpenAI-compatible serving engines (such as vLLM or llama.cpp) running Qwen3.8-27B with Multi-Token Prediction (MTP), Castor delivers:
 
 - **Engine-reported throughput** across concurrent developer streams; `castor stats` shows decode/prefill only when the serving engine publishes per-request timings.
-- **$0 Marginal API Cost**: Eliminates token meters ($500–$2,000/developer/month cloud API charges).
-- **Zero Network Egress by Construction**: Verified 5-layer path containment and zero outbound network calls, fully compliant with DoD CMMC Level 2, ITAR, and client NDAs.
-- **In-Memory AST Syntax Verification**: Pre-validates every code modification via tree-sitter before disk commit, preventing repository breakage.
+- **$0 Marginal API Cost on Local Execution**: Offloads bulk file reads, greps, edits, and test runs to local or VPC GPUs.
+- **Loopback-Only Infrastructure & Containment**: Verified 5-layer path containment, lexical shell scanner, Linux Landlock confinement, and loopback-only listeners (`127.0.0.1:18020–18022`), with compile-time outbound web-tool exclusion delivered in sovereign pilots.
+- **In-Memory AST Syntax Verification**: Pre-validates every code modification via 27 bundled tree-sitter grammars before disk commit, preventing repository breakage.
 
 ---
 
@@ -56,9 +56,9 @@ graph TD
 
 ---
 
-## 3. 48-Hour Turnkey Deployment Checklist
+## 3. Deployment Checklist (Hybrid & Sovereign)
 
-For teams participating in our **48-Hour Turnkey Swarm Setup Sprint**:
+For teams deploying Castor on a workstation or shared GPU server:
 
 ### Step 1: Pre-Flight Hardware Verification
 - GPU with $\ge 24\text{ GB}$ VRAM (NVIDIA CUDA Compute Capability $\ge 8.6$).
@@ -100,20 +100,22 @@ The client now dispatches tasks directly into Castor's 5-layer containment sandb
 
 ---
 
-## 4. Compliance & Verification Guarantees
+## 4. Verification & Boundary Controls
 
-Every commercial deployment includes:
-1. **Zero-Egress Network Verification**: Automated audit script testing all process network sockets (`netstat`, `ss`, `lsof`) confirming zero outbound TCP/UDP traffic to public IP ranges.
-2. **NIST SP 800-171 & CMMC Level 2 Attestation Pack**: Pre-mapped controls for System & Information Integrity (SI.L2-3.14.1) and Access Control (AC.L2-3.1.1).
-3. **Tamper-Evident Event Ledger**: An append-only JSONL session log (`~/.castor/telemetry/`) recording every tool invocation, AST diff, and execution timestamp for compliance assessors.
+Every sovereign pilot includes:
+1. **Outbound Egress Attestation**: Compile-time web-tool exclusion (`web_search`/`web_fetch` removed) plus reproducible socket inspection (`ss`, `netstat`) verifying loopback-only listeners (`127.0.0.1:18020–18022`).
+2. **Signed Runbook & Offline Bundle**: Checksums, install/rollback scripts, and SSO/SAML integration for the pilot seats.
+3. **Hash-Chained Audit Ledger**: Extends the shipped append-only JSONL session log (`~/.castor/telemetry/`) with hash chaining and `castor audit verify`.
 
 ---
 
-## 5. Commercial Licensing & Support
+## 5. Commercial Services & Licensing
 
-- **Community Core**: Open source under AGPLv3.
-- **Turnkey Setup Sprint**: $1,500 fixed-fee deployment including on-site/remote GPU tuning, Git integration, and a 14-day 75% API cost reduction guarantee.
-- **Team Appliance License**: $49 / developer / month (includes shared multi-user slot semaphore and real-time Web HUD).
-- **Enterprise Air-Gap License**: $25,000 / year / enclave (includes signed offline bundles, zero-egress legal attestation, and 24/7 dedicated engineering SLA).
+- **Open-Source Core**: AGPL-3.0 (`castor` binary + `mcp-castor` npm shim).
+- **Deployment X-ray**: `$2,500` fixed (5 business days) — benchmark three candidate stacks on your GPU and hand over the winning launch config.
+- **Performance Sprint**: `$8,500` fixed (10 business days) — engine, quantization, batching, prefix cache, and speculative decode tuning (no fee if agreed metric is not improved).
+- **Hybrid Rollout**: `$5,500` fixed (5 business days, up to 10 seats) — Castor, engine profile, team routing, and sandbox policy wired together.
+- **Team License**: `$29 / seat / month` (minimum 5 seats) for packaged hybrid deployments.
+- **Sovereign Pilot**: `$18,000` fixed (4 weeks, up to 10 seats) — air-gapped build, local orchestrator integration, hash-chained audit ledger, SSO/SAML, and egress attestation.
 
-*Inquiries & Pilot Bookings*: `sales@castor-ai.com` | `https://castor-technologies.vercel.app`
+*Inquiries & Pilot Bookings*: [`m.abdullah.ali.2523@gmail.com`](mailto:m.abdullah.ali.2523@gmail.com) | [`https://usecastor.github.io`](https://usecastor.github.io)
