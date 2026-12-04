@@ -41,6 +41,17 @@ pub enum ShellPolicyError {
     )]
     ProtectedRoot(String, String),
     #[error(
+        "CommandSecurityError: Execution blocked. Command uses process-detachment utility '{0}': \
+         backgrounded or session-escaped children can outlive the tool call, hold output pipes \
+         open, and escape process-tree cleanup. The command was not run. This is a binding \
+         security decision, not a transient failure. Do NOT bypass it with privilege escalation, \
+         backgrounding, shell wrappers, or alternative detachment tricks. If the task genuinely \
+         cannot proceed without this operation, stop and report the constraint in your final \
+         report to the Lead Architect / user. Run ordinary work in the foreground instead — the \
+         executor terminates the entire process tree on exit and timeout."
+    )]
+    DetachedProcess(String),
+    #[error(
         "FatalDeadManFuseError: Execution halted by dead-man fuse (synthetic canary tripped). The command was not run. Do not retry this command — report the trigger to the Lead Architect / user."
     )]
     DeadManFuse,
@@ -109,7 +120,11 @@ const DESTRUCTIVE: &[&str] = &[
 /// `env` is handled separately in `analyze_segment` (it consumes
 /// `KEY=VAL` prefix tokens before the real command) and is intentionally
 /// absent here.
-const TRANSPARENT: &[&str] = &["sudo", "doas", "nice", "nohup", "xargs"];
+const TRANSPARENT: &[&str] = &["sudo", "doas", "nice", "xargs"];
+/// Process-detachment utilities that are refused outright: a child wrapped in
+/// any of these (or backgrounded alongside one) can survive the tool call,
+/// hold output pipes open, and escape process-tree termination (issue #32).
+const DETACHED: &[&str] = &["nohup", "setsid", "disown"];
 const WIN_FLAGS: &[&str] = &["/f", "/s", "/q", "/p", "/a", "/c", "/e", "/t", "/y", "/i"];
 
 // ---------------------------------------------------------------------------
@@ -884,6 +899,41 @@ fn analyze_segment(cmd: &str, cwd: &str, home: &str, depth: usize) -> Result<(),
             continue;
         } else {
             break;
+        }
+    }
+    // Detachment-escape scan (issue #32): a token is a refusal candidate only
+    // in a *command position*. After the wrapper / env-assignment prefix walk
+    // above, `tokens[i]` is the segment's head command; every later token that
+    // directly follows a control operator (`|`, `&&`, `||`, `;`, `&`,
+    // newline) is the head of a pipeline branch or list element and is equally
+    // a command position. Plain words, operands, flags, and quoted strings
+    // (`echo nohup`, `cat setsid_notes.txt`, `grep disown README.md`) sit
+    // after non-operator tokens and are never flagged. Wrappers (`sudo nohup`),
+    // pipelines (`echo a | setsid cat`), and separators (`true; disown`) all
+    // route through here because `analyze_command` pre-splits segments and
+    // group / case / substitution bodies recurse back into `analyze_segment`.
+    // Command positions: the head command at `tokens[i]` (already validated
+    // above) plus every token directly following a control operator.
+    // `split_segments` keeps control operators inside their segments
+    // (`echo a | setsid cat` → [`echo a |`, `setsid cat`]), and group /
+    // substitution bodies recurse through `analyze_command` →
+    // `split_segments` → `analyze_segment`, so nested positions are covered.
+    let mut expect_command = true;
+    for tok in tokens.iter().skip(i) {
+        let lower = tok.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "|" | "||" | "&&" | ";" | "&&;" | "&" | "||;" | "\n"
+        ) {
+            expect_command = true;
+            continue;
+        }
+        if expect_command {
+            let name = command_name(tok);
+            if DETACHED.contains(&name.as_str()) {
+                return Err(ShellPolicyError::DetachedProcess(name));
+            }
+            expect_command = false;
         }
     }
     if i >= tokens.len() {
