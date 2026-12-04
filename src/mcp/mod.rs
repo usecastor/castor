@@ -877,8 +877,16 @@ pub fn format_live_turn_status(
                 if let Some(c) = m.get("cached_tokens").and_then(|v| v.as_u64()) {
                     cached_tokens = Some(c);
                 }
-                if let Some(t) = m.get("ttft_ms").and_then(|v| v.as_u64()) {
-                    ttft_ms = Some(t);
+                if let Some(t) = m
+                    .get("ttft_ms")
+                    .and_then(|v| v.as_f64())
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                {
+                    // Audit fix #3: the ledger writer emits fractional f64
+                    // (e.g. 916.5416); `as_u64()` returns None for non-integral
+                    // floats, which made live status print `ttft_ms=-` on every
+                    // real turn. Accept both int and float shapes.
+                    ttft_ms = Some(t.round() as u64);
                 }
                 if let Some(x) = m.get("tokens_per_sec").and_then(|v| v.as_f64()) {
                     tokens_per_sec = Some(x);
@@ -1442,7 +1450,7 @@ mod tests {
         writeln!(f, r#"{{"type":"tool_result","turn":2,"name":"read_file"}}"#).unwrap();
         writeln!(
             f,
-            r#"{{"type":"dispatch","turn":3,"metrics":{{"prompt_tokens":250,"cached_tokens":180,"ttft_ms":95,"tokens_per_sec":42.0,"reasoning_tokens":33}}}}"#
+            r#"{{"type":"dispatch","turn":3,"metrics":{{"prompt_tokens":250,"cached_tokens":180,"ttft_ms":95.4,"tokens_per_sec":42.0,"reasoning_tokens":33}}}}"#
         )
         .unwrap();
         writeln!(f, r#"{{"type":"tool_result","turn":4,"name":"bash"}}"#).unwrap();

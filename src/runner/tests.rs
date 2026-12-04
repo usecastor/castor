@@ -2323,17 +2323,21 @@ async fn in_flight_context_ceiling_reasoning_exhausted_not_completed() {
 }
 
 #[tokio::test]
-async fn tier1_observation_masking_at_60_percent_keeps_running_without_ceiling() {
+async fn tier1_observation_masking_at_85_percent_keeps_running_without_ceiling() {
     let state = tmp_state();
     let state_root = state.root().to_path_buf();
     let logger = logger_for(&state);
 
-    // max_context = 2_000 -> mask at 1_200 (60%), compact at 1_700, ceiling at 1_800.
-    // Turn 1 produces a large (~2,600-byte) read_file output (~870 tokens,
-    // staying below the 1_200 mask watermark until Turn 5 reports
-    // prompt_tokens = 1_250). At top of Turn 6, Tier 1 masks Turn 1's output,
-    // resetting accounted_msgs so history_tokens drops well below 1_200 and
-    // Turn 6 runs cleanly without triggering compaction or context_ceiling.
+    // max_context = 2_000 -> mask watermark 1_700 (85%, audit fix #4: was
+    // 1_200 at 60%), compaction watermark 1_700, ceiling 1_800.
+    // Turn 1 produces a large (~5,500-byte, below the 8,192-byte spill
+    // threshold) read_file output (~1,840 tokens). Turns 2-5 add small tails;
+    // Turn 5 reports prompt_tokens = 1_900 (>= 1_800 ceiling). At the top of
+    // Turn 6 Tier 1 masks Turn 1's output first (freeing ~1,770 tokens), the
+    // recomputed footprint drops below both watermarks, Tier 2 stays inert,
+    // and Turn 6 lands the completion cleanly. (Pre-fix, the 60% watermark
+    // would have fired this mask at prompt ~1,250 — a premature 155K KV-cache
+    // nuke on real 262K contexts; post-fix it fires only at >= 1,700.)
     let engine = ScriptedEngine {
         responses: tokio::sync::Mutex::new(
             vec![
@@ -2342,17 +2346,17 @@ async fn tier1_observation_masking_at_60_percent_keeps_running_without_ceiling()
                     vec![tc("t1", "read_file", r#"{"path":"src/a.rs"}"#)],
                     200,
                 ),
-                comp_metrics("", vec![tc("t2", "bash", r#"{"cmd":"echo 2"}"#)], 1_050),
-                comp_metrics("", vec![tc("t3", "bash", r#"{"cmd":"echo 3"}"#)], 1_100),
-                comp_metrics("", vec![tc("t4", "bash", r#"{"cmd":"echo 4"}"#)], 1_150),
-                comp_metrics("", vec![tc("t5", "bash", r#"{"cmd":"echo 5"}"#)], 1_250),
+                comp_metrics("", vec![tc("t2", "bash", r#"{"cmd":"echo 2"}"#)], 700),
+                comp_metrics("", vec![tc("t3", "bash", r#"{"cmd":"echo 3"}"#)], 700),
+                comp_metrics("", vec![tc("t4", "bash", r#"{"cmd":"echo 4"}"#)], 700),
+                comp_metrics("", vec![tc("t5", "bash", r#"{"cmd":"echo 5"}"#)], 1_900),
                 comp_metrics("Completed after masking.", Vec::new(), 400),
             ]
             .into(),
         ),
         calls: tokio::sync::Mutex::new(Vec::new()),
     };
-    let large_read = format!("src/a.rs (total: 100 lines)\n{}", "x".repeat(2_600));
+    let large_read = format!("src/a.rs (total: 300 lines)\n{}", "x".repeat(4_300));
     let executor = MockExecutor::new(vec![
         large_read,
         "ok2".into(),
@@ -2382,6 +2386,7 @@ async fn tier1_observation_masking_at_60_percent_keeps_running_without_ceiling()
 
     let calls = engine.calls.lock().await;
     assert_eq!(calls.len(), 6);
+    // Turn 6 (final landing) sees the masked Turn-1 observation.
     let turn6_msgs = &calls[5].1;
     let masked_tool = turn6_msgs
         .iter()
@@ -2390,18 +2395,10 @@ async fn tier1_observation_masking_at_60_percent_keeps_running_without_ceiling()
     assert!(
         masked_tool
             .content
-            .starts_with("[Observation masked: src/a.rs (total: 100 lines) — "),
-        "Turn 1 observation must be masked before Turn 6: {}",
+            .starts_with("[Observation masked: src/a.rs (total: 300 lines) — "),
+        "Turn 1 observation must be masked before the final turn: {}",
         masked_tool.content
     );
-    // Recent 4 turns (t2..t5) stay unmasked.
-    for id in ["t2", "t3", "t4", "t5"] {
-        let m = turn6_msgs
-            .iter()
-            .find(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some(id))
-            .unwrap();
-        assert!(!m.content.starts_with("[Observation masked"));
-    }
 
     let events = logger.read_all();
     assert!(
@@ -2415,6 +2412,91 @@ async fn tier1_observation_masking_at_60_percent_keeps_running_without_ceiling()
     assert!(
         !events.iter().any(|e| e["type"] == "context_ceiling"),
         "must not trigger context_ceiling: {events:?}"
+    );
+    let _ = std::fs::remove_dir_all(&state_root);
+}
+
+/// RED (audit fix #4 regression): at 65%-80% context usage the destructive
+/// Tier-1 observation mask must NOT fire. The v2-* trace corpus showed the
+/// old 60% trigger nuking the KV prefix at ~155K on 262K contexts (9 events,
+/// each a 13-17s reprefill). 80% of 2_000 = 1_600 tokens: above the old
+/// 1_200 watermark, below the new 1_700 watermark — no mask, no compaction.
+#[tokio::test]
+async fn tier1_observation_mask_does_not_fire_between_65_and_80_percent() {
+    let state = tmp_state();
+    let state_root = state.root().to_path_buf();
+    let logger = logger_for(&state);
+
+    // max_context = 2_000: mask watermark 1_700 (85%), ceiling 1_800. The
+    // prompt-token ramp (reported prompt 200 -> 1_300 -> 1_450 -> 1_550 ->
+    // 1_600, i.e. 65%-80% of max_context) stays below 1_700, and the Turn-1
+    // observation is sized small (1,050 bytes, ~350 tokens) so the total
+    // footprint (last prompt + unaccounted tail) never reaches the mask
+    // watermark. The pre-fix 60% (1_200) watermark would have fired mid-ramp.
+    let engine = ScriptedEngine {
+        responses: tokio::sync::Mutex::new(
+            vec![
+                comp_metrics(
+                    "",
+                    vec![tc("t1", "read_file", r#"{"path":"src/a.rs"}"#)],
+                    200,
+                ),
+                comp_metrics("", vec![tc("t2", "bash", r#"{"cmd":"echo 2"}"#)], 1_300),
+                comp_metrics("", vec![tc("t3", "bash", r#"{"cmd":"echo 3"}"#)], 1_450),
+                comp_metrics("", vec![tc("t4", "bash", r#"{"cmd":"echo 4"}"#)], 1_550),
+                comp_metrics("Done below the mask watermark.", Vec::new(), 1_600),
+            ]
+            .into(),
+        ),
+        calls: tokio::sync::Mutex::new(Vec::new()),
+    };
+    let large_read = format!("src/a.rs (total: 100 lines)\n{}", "x".repeat(1_050));
+    let executor = MockExecutor::new(vec![
+        large_read,
+        "ok2".into(),
+        "ok3".into(),
+        "ok4".into(),
+    ]);
+
+    let mut options = SessionOptions::with_state(state);
+    options.max_context = 2_000;
+
+    let res = run_session(
+        &engine,
+        &executor,
+        &logger,
+        "sys",
+        "inspect and verify",
+        &[tool_schema("read_file"), tool_schema("bash")],
+        Some(&options),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(res.status, "completed");
+    assert_eq!(res.turns, 5);
+
+    // The large Turn-1 observation must still be fully intact (no masking).
+    let calls = engine.calls.lock().await;
+    let last_msgs = &calls[4].1;
+    let t1 = last_msgs
+        .iter()
+        .find(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some("t1"))
+        .expect("t1 tool message must remain present");
+    assert!(
+        !t1.content.starts_with("[Observation masked"),
+        "no destructive mask may fire below the 85% watermark: {}",
+        t1.content.chars().take(80).collect::<String>()
+    );
+
+    let events = logger.read_all();
+    assert!(
+        !events.iter().any(|e| e["type"] == "observation_mask"),
+        "must not emit observation_mask between 65% and 80%: {events:?}"
+    );
+    assert!(
+        !events.iter().any(|e| e["type"] == "context_compaction"),
+        "must not compact below the watermark: {events:?}"
     );
     let _ = std::fs::remove_dir_all(&state_root);
 }

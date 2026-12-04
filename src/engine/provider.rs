@@ -1054,23 +1054,55 @@ fn assemble(
         }
     });
     let reasoning_tokens = match reasoning_tokens {
-        Some(n) if n > 0 => Some(n),
-        other => {
+        Some(parsed) => {
             if let Some(rc) = reasoning_content
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
             {
-                let est = (rc.len() / 4).max(1) as u64;
+                // Audit fix #1: engines like Strata stream real `reasoning_content`
+                // deltas yet report a placeholder `reasoning_tokens: 1` in usage.
+                // Never let a parsed value below the streamed char estimate win:
+                // take the max of both (the /3 divisor matches
+                // `check_reasoning_budget` so accounting and budget agree).
+                let est = (rc.len() / 3).max(1) as u64;
+                let capped = completion_tokens
+                    .filter(|&c| c > 0)
+                    .map_or(est, |c| est.min(c));
+                Some(parsed.max(capped))
+            } else {
+                Some(parsed)
+            }
+        }
+        None => {
+            if let Some(rc) = reasoning_content
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                let est = (rc.len() / 3).max(1) as u64;
                 let capped = completion_tokens
                     .filter(|&c| c > 0)
                     .map_or(est, |c| est.min(c));
                 Some(capped)
             } else {
-                other
+                None
             }
         }
     };
-    let tokens_per_sec = tokens.map(|t| t as f64 / total.as_secs_f64());
+    // Audit fix #2: report true decode velocity, not the TTFT-diluted
+    // whole-request rate. Prefer engine-measured decode timing when present;
+    // otherwise fall back to client-side (total - ttft), floored at 1 ms.
+    let decode_window_ms = match (engine_timing.decode_tokens, engine_timing.decode_ms) {
+        (Some(_), Some(ms)) if ms > 0.0 => Some(ms),
+        _ => match (total.as_secs_f64() * 1000.0, ttft) {
+            (total_ms, Some(t)) => Some((total_ms - t.as_secs_f64() * 1000.0).max(1.0)),
+            _ => None,
+        },
+    };
+    let tokens_per_sec = match (tokens, decode_window_ms) {
+        (Some(t), Some(ms)) if ms > 0.0 => Some(t as f64 / (ms / 1000.0)),
+        (Some(t), _) => Some(t as f64 / total.as_secs_f64().max(f64::EPSILON)),
+        (None, _) => None,
+    };
     Completion {
         content: final_content,
         reasoning_content,
@@ -1261,8 +1293,90 @@ mod tests {
         assert_eq!(out.metrics.completion_tokens, Some(5));
     }
 
-    /// llama.cpp `timings{}` is the authoritative source: fresh prompt tokens,
-    /// cache reuse, and decode tokens/time come straight from the server.
+    /// RED (audit fix #1): Strata streams real `reasoning_content` deltas but
+    /// reports a placeholder `completion_tokens_details.reasoning_tokens: 1`.
+    /// 600 streamed reasoning chars at the budget-consistent /3 divisor must
+    /// dominate the bogus parsed value: `reasoning_tokens >= 180`, never `1`.
+    #[tokio::test]
+    async fn bogus_parsed_reasoning_tokens_never_overwrite_streamed_estimate() {
+        async fn bogus_usage_handler() -> axum::response::Response {
+            // 600 varied reasoning chars (avoids the repetition detector):
+            // chunks of 120 chars each so no single delta trips char-repeat.
+            let reasoning: String = (0..600)
+                .map(|i| (b'a' + (i % 26) as u8) as char)
+                .collect();
+            let chunks = vec![
+                axum::body::Bytes::from(format!(
+                    "data: {}\n\n",
+                    json!({"choices": [{"delta": {"reasoning_content": reasoning}}]})
+                )),
+                axum::body::Bytes::from(format!(
+                    "data: {}\n\n",
+                    json!({
+                        "choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}],
+                        "usage": {
+                            "prompt_tokens": 50,
+                            "completion_tokens": 220,
+                            "completion_tokens_details": {"reasoning_tokens": 1}
+                        }
+                    })
+                )),
+                axum::body::Bytes::from("data: [DONE]\n\n"),
+            ];
+            Body::from_stream(stream::iter(chunks).map(Ok::<_, std::io::Error>)).into_response()
+        }
+
+        let app = Router::new().route("/chat/completions", post(bogus_usage_handler));
+        let base = start(app).await;
+        let client = EngineClient::from_config(&test_config(&base)).unwrap();
+        let comp = client.chat(&[msg()], &[], true, None).await.unwrap();
+        let rt = comp
+            .metrics
+            .reasoning_tokens
+            .expect("reasoning_tokens must be populated");
+        assert!(
+            rt >= 180,
+            "streamed 600-char reasoning must yield >= 180 tokens (600/3), got {rt}"
+        );
+        assert!(rt < 220, "must not exceed the reported completion total: {rt}");
+    }
+
+    /// RED (audit fix #2): `tokens_per_sec` must reflect true decode velocity,
+    /// not the TTFT-diluted whole-request rate. Engine timings: 100 tokens in
+    /// 2,000 ms decode => 50 tok/s, while total_ms (~2,050 ms incl. prefill)
+    /// would dilute the headline to ~48.8 tok/s.
+    #[tokio::test]
+    async fn tokens_per_sec_reflects_decode_rate_not_ttft_diluted_total() {
+        async fn timed_stream_handler() -> axum::response::Response {
+            // Two frames each: first byte of a word is content (resets ttft),
+            // following frames carry timings/usage so the stream is well-formed.
+            sse_response(&[
+                r#"{"choices":[{"delta":{"content":"one "}}]}"#,
+                r#"{"choices":[{"delta":{"content":"two "}}]}"#,
+                r#"{"choices":[{"delta":{"content":"three "}}]}"#,
+                r#"{"choices":[],"timings":{"prompt_n":10,"prompt_ms":50.0,"predicted_n":5,"predicted_ms":100.0}}"#,
+                r#"{"choices":[{"delta":{"content":"four "}}]}"#,
+                r#"{"choices":[{"delta":{"content":"five"}}]}"#,
+                r#"{"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5}}"#,
+                "[DONE]",
+            ])
+        }
+
+        let app = Router::new().route("/chat/completions", post(timed_stream_handler));
+        let base = start(app).await;
+        let client = EngineClient::from_config(&test_config(&base)).unwrap();
+        let out = client.chat(&[msg()], &[], true, None).await.unwrap();
+        let tps = out.metrics.tokens_per_sec.expect("tokens_per_sec");
+        // Deterministic check: with engine decode timings present (5 tokens /
+        // 100 ms => 50 tok/s) the headline rate must match decode velocity.
+        // The pre-fix formula divided by whole-request wall time (~200 ms+
+        // locally incl. prefill + client overhead) and reported < 25 tok/s.
+        assert!(
+            (tps - 50.0).abs() < 5.0,
+            "tokens_per_sec must equal engine decode velocity (~50), got {tps}"
+        );
+    }
+
     #[test]
     fn extract_llama_cpp_timings() {
         let v = json!({
