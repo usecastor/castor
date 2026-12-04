@@ -718,17 +718,20 @@ async fn reasoning_ceiling_salvage_preserves_history_and_writes_report() {
     let calls = recorder.calls.lock().await;
     // calls: 0=turn1(tool), 1=turn2(tool), 2=ceiling turn, 3=salvage.
     let salvage_call = &calls[3];
-    // (3) The salvage call has full tools enabled and runs non-streaming.
+    // (3) The salvage call has full tools enabled and runs streaming.
+    //     Issue #37: salvage streams like a normal dispatch — never blocks on
+    //     a non-streaming request, and never downgrades `reasoning_effort`
+    //     (that would invalidate the KV-cache prefix).
     assert_eq!(
         salvage_call.tools.len(),
         1,
         "salvage must have full tools enabled"
     );
     assert!(
-        !salvage_call.stream,
-        "salvage must run non-streaming (low effort)"
+        salvage_call.stream,
+        "salvage must run streaming (Issue #37: never a blocking non-stream request)"
     );
-    // The normal loop turns ran streaming (contrast).
+    // The normal loop turns ran streaming (consistency).
     assert!(calls[0].stream, "turn 1 must be streaming");
 
     // (1) Conversation history is preserved: the salvage call sees the full
