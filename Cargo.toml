@@ -19,11 +19,8 @@ mcp = []
 # Capability gates. The default build enables `mcp` and `ast` out of the box
 # (opt-out via `--no-default-features`), providing in-memory AST syntax
 # validation guards for file writes and structural AST surgery (ast_search /
-# ast_replace). `paper` adds the OpenAlex `paper_lookup` tool. `full` enables
-# everything.
+# ast_replace).
 ast = ["dep:ast-grep-core", "dep:ast-grep-language"]
-paper = []
-full = ["mcp", "ast", "paper"]
 
 [[bin]]
 name = "castor"

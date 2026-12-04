@@ -186,7 +186,7 @@ Peer Engineering Invariants:\n\
     // Build the tool-routing bullets in a fixed, feature-aware order so the
     // Turn-1 prefix stays byte-for-byte stable for a given build. The default
     // surface is a lean 8-tool set (file I/O, search, shell, web); `ast` adds
-    // structural AST surgery and `paper` adds OpenAlex `paper_lookup`. Git and
+    // structural AST surgery. Git and
     // Python have no dedicated tool anymore and are driven through `bash`.
     let mut routing: Vec<&'static str> = Vec::new();
     routing.push(if cfg!(feature = "ast") {
@@ -203,11 +203,9 @@ Peer Engineering Invariants:\n\
     routing.push(
         "  * Visual & Document Inspection: Use `read_file` directly on local images (`.png`, `.jpg`, `.webp`, `.gif`, `.bmp`) and PDFs.\n",
     );
-    routing.push(if cfg!(feature = "paper") {
-        "  * Research: Use `paper_lookup` (OpenAlex) for peer-reviewed literature, plus `web_search` (SearXNG/Brave) and `web_fetch` (HTML/PDF → Markdown).\n"
-    } else {
-        "  * Research: Use `web_search` (SearXNG/Brave) and `web_fetch` (HTML/PDF → Markdown).\n"
-    });
+    routing.push(
+        "  * Research: Use `web_search` (SearXNG/Brave) and `web_fetch` (HTML/PDF → Markdown).\n",
+    );
     routing.push(
         "  * Shell (`bash`): Also use for builds (`cargo build`), test/lint gates (`cargo test`, `cargo clippy`), and process/CI execution.\n",
     );
@@ -604,8 +602,6 @@ pub async fn run_job_with_engine_budgeted(
         &workspace_root,
         config.searxng_url.clone(),
         config.brave_api_key.clone(),
-        config.openalex_email.clone(),
-        config.openalex_api_key.clone(),
         ext_bridge,
     ) {
         Ok(exec) => {

@@ -131,7 +131,6 @@ fn is_phase1_read(name: &str) -> bool {
             | "ast_search"
             | "web_search"
             | "web_fetch"
-            | "paper_lookup"
     )
 }
 

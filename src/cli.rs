@@ -707,8 +707,6 @@ mod tests {
             tool_prefix: String::new(),
             searxng_url: None,
             brave_api_key: None,
-            openalex_email: None,
-            openalex_api_key: None,
             boot_timeout_secs: 180,
             dgi_reject_margin: 1.5,
             dgi_bypass_warm_session: false,

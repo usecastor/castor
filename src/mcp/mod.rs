@@ -140,27 +140,14 @@ impl CastorMcpServer {
     pub fn tools(&self) -> Vec<Tool> {
         let empty = std::sync::Arc::new(serde_json::Map::new());
         // The coworker description is feature-aware: the default build exposes
-        // the lean 8-tool surface; `ast` adds structural AST surgery and
-        // `paper` adds OpenAlex `paper_lookup`. Git and Python run via `bash`.
-        let coworker_desc = if cfg!(feature = "ast") && cfg!(feature = "paper") {
-            "Autonomous Senior Peer Engineer (Castor Microkernel). Executes single-concern \
-             slices across a sandboxed environment: structural AST search/replace \
-             (ast_search, ast_replace), file I/O with native image & PDF inspection \
-             (read_file, write_file, edit_file, list_dir, search_code), Git & Python via the \
-             isolated shell (bash), academic & web research (paper_lookup, web_search, \
-             web_fetch)."
-        } else if cfg!(feature = "ast") {
+        // the lean 8-tool surface; `ast` adds structural AST surgery. Git and
+        // Python run via `bash`.
+        let coworker_desc = if cfg!(feature = "ast") {
             "Autonomous Senior Peer Engineer (Castor Microkernel). Executes single-concern \
              slices across a sandboxed environment: structural AST search/replace \
              (ast_search, ast_replace), file I/O with native image & PDF inspection \
              (read_file, write_file, edit_file, list_dir, search_code), Git & Python via the \
              isolated shell (bash), and web research (web_search, web_fetch)."
-        } else if cfg!(feature = "paper") {
-            "Autonomous Senior Peer Engineer (Castor Microkernel). Executes single-concern \
-             slices across a sandboxed environment: file I/O with native image & PDF \
-             inspection (read_file, write_file, edit_file, list_dir, search_code), Git & \
-             Python via the isolated shell (bash), and academic & web research \
-             (paper_lookup, web_search, web_fetch)."
         } else {
             "Autonomous Senior Peer Engineer (Castor Microkernel). Executes single-concern \
              slices across a lean 8-tool sandboxed environment: file I/O with native image & \
