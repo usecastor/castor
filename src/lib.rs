@@ -8,7 +8,6 @@ pub mod config;
 pub mod engine;
 pub mod mcp;
 pub mod platform;
-pub mod pruner;
 pub mod runner;
 pub mod skills;
 pub mod state;
@@ -16,4 +15,4 @@ pub mod task;
 pub mod telemetry;
 pub mod tools;
 
-pub use cli::{run_clean, run_install, run_server};
+pub use cli::{run_install, run_server};

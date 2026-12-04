@@ -625,7 +625,7 @@ pub async fn run_job_with_engine_budgeted(
             // Terminal event guarantee: `session_start` was already logged
             // above, so append a `final` / `failed` event here too — the
             // event ledger must never end without a terminal event on an
-            // error exit (the pruner's terminal-set check relies on this).
+            // error exit.
             let _ = logger.append(json!({
                 "type": "final",
                 "status": "failed",
@@ -740,9 +740,8 @@ pub async fn run_job_with_engine_budgeted(
             // Terminal event guarantee: a `run_session` error exit returns
             // before its own `final` event is written, so append a
             // `final` / `failed` event here — the event ledger must never end
-            // without a terminal event (the pruner's terminal-set check
-            // relies on this). Written before `derive_stats` so the stats
-            // rollup sees it.
+            // without a terminal event. Written before `derive_stats` so the
+            // stats rollup sees it.
             let _ = logger.append(json!({
                 "type": "final",
                 "status": "failed",

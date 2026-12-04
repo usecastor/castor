@@ -5,7 +5,6 @@ use clap::{Parser, Subcommand};
 use crate::config;
 use crate::engine;
 use crate::mcp;
-use crate::pruner;
 use crate::state;
 use crate::task;
 use crate::telemetry;
@@ -70,14 +69,6 @@ pub enum Command {
         #[arg(long, default_value = "all")]
         client: String,
     },
-    /// Clean state
-    Clean {
-        /// Actually delete (default: dry run, print the plan only)
-        #[arg(long)]
-        yes: bool,
-    },
-    /// Archive stale state debris (never deletes)
-    Archive,
     /// View telemetry and operational statistics
     Stats {
         /// Print machine-readable JSON
@@ -137,76 +128,6 @@ pub enum Command {
         #[arg(long)]
         boot_timeout_ms: u64,
     },
-}
-
-/// Build a human-readable plan listing what *would* be deleted.
-fn format_plan(plan: &pruner::PrunePlan) -> String {
-    if plan.is_empty() {
-        return "nothing to clean\n".to_string();
-    }
-    let mut out = String::new();
-    for p in &plan.sessions {
-        out.push_str(&format!("session   {}\n", p.display()));
-    }
-    for p in &plan.tasks {
-        out.push_str(&format!("task      {}\n", p.display()));
-    }
-    for p in &plan.telemetry {
-        out.push_str(&format!("telemetry {}\n", p.display()));
-    }
-    for p in &plan.scratch {
-        out.push_str(&format!("scratch   {}\n", p.display()));
-    }
-    for p in &plan.tombstones {
-        out.push_str(&format!("tombstone {}\n", p.display()));
-    }
-    out
-}
-
-/// Run the `clean` subcommand against `state_dir`.
-///
-/// Without `yes`: build a default policy, compute the plan, and return the
-/// plan text (nothing is deleted). With `yes`: apply the plan and return one
-/// line per deletion. Errors are returned as a typed message string.
-pub fn run_clean(state_dir: &std::path::Path, yes: bool) -> Result<String, String> {
-    let policy = pruner::PrunePolicy::default();
-    let mut plan = pruner::plan(state_dir, &policy);
-
-    if !yes {
-        return Ok(format_plan(&plan));
-    }
-
-    let deleted = pruner::apply(state_dir, &mut plan).map_err(|e| e.to_string())?;
-    let _ = pruner::record_last_prune(state_dir, pruner::PrunePolicy::default().max_age_ms);
-
-    let mut out = String::new();
-    for p in &plan.sessions {
-        out.push_str(&format!("deleted session   {}\n", p.display()));
-    }
-    for p in &plan.tasks {
-        out.push_str(&format!("deleted task      {}\n", p.display()));
-    }
-    for p in &plan.telemetry {
-        out.push_str(&format!("deleted telemetry {}\n", p.display()));
-    }
-    for p in &plan.scratch {
-        out.push_str(&format!("deleted scratch   {}\n", p.display()));
-    }
-    for p in &plan.tombstones {
-        out.push_str(&format!("deleted tombstone {}\n", p.display()));
-    }
-    let cwd_scratch = std::path::Path::new(".scratch");
-    if cwd_scratch.is_dir()
-        && let Ok(ws_deleted) =
-            pruner::prune_scratch_dir(cwd_scratch, pruner::DEFAULT_SCRATCH_TTL_MS, None)
-        && ws_deleted > 0
-    {
-        out.push_str(&format!(
-            "deleted {ws_deleted} workspace .scratch item(s)\n"
-        ));
-    }
-    out.push_str(&format!("deleted {deleted} item(s)\n"));
-    Ok(out)
 }
 
 /// Current wall-clock time as epoch milliseconds.
@@ -422,8 +343,6 @@ pub async fn run_with(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let loaded = config::load().map_err(|e| format!("config: {e}"))?;
             let state = state::StateDir::from_config(&loaded.config);
             let _ = state.ensure();
-            // Non-blocking auto-pruning pass on boot if .last_prune is older than 24h.
-            pruner::maybe_auto_prune(state.root());
             // Boot reaper (lock-guarded, runs once): reconcile orphans left by a
             // reboot/crash and reclaim stale slots before anything else serves.
             task::wait::boot_reap(&state).await;
@@ -538,35 +457,6 @@ pub async fn run_with(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 std::process::exit(1);
             }
         },
-        Command::Clean { yes } => {
-            let loaded = config::load().map_err(|e| format!("config: {e}"))?;
-            let state = state::StateDir::from_config(&loaded.config);
-            let _ = state.ensure();
-            match run_clean(state.root(), yes) {
-                Ok(text) => print!("{text}"),
-                Err(msg) => {
-                    eprintln!("castor: {msg}");
-                    std::process::exit(1);
-                }
-            }
-        }
-        Command::Archive => {
-            let loaded = config::load().map_err(|e| format!("config: {e}"))?;
-            let state = state::StateDir::from_config(&loaded.config);
-            let _ = state.ensure();
-            match pruner::archive_state(state.root()) {
-                Ok(lines) if lines.is_empty() => println!("nothing to archive"),
-                Ok(lines) => {
-                    for line in lines {
-                        println!("{line}");
-                    }
-                }
-                Err(msg) => {
-                    eprintln!("castor: {msg}");
-                    std::process::exit(1);
-                }
-            }
-        }
         Command::Stats {
             json,
             since,
@@ -745,7 +635,7 @@ mod tests {
 
     #[test]
     fn all_subcommands_parse() {
-        for name in ["mcp", "status", "server", "config", "install", "clean", "stats"] {
+        for name in ["mcp", "status", "server", "config", "install", "stats"] {
             let args: Vec<&str> = match name {
                 "server" => vec!["castor", "server", "status"],
                 _ => vec!["castor", name],
@@ -766,19 +656,6 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn clean_parses_yes_flag() {
-        let cli = Cli::parse_from(["castor", "clean", "--yes"]);
-        assert!(matches!(cli.command, Some(Command::Clean { yes: true })));
-        let cli = Cli::parse_from(["castor", "clean"]);
-        assert!(matches!(cli.command, Some(Command::Clean { yes: false })));
-    }
-
-    // --- run_clean behavior tests -------------------------------------------
-
-    use std::io::Write;
-    use std::time::{Duration, SystemTime};
-
     static CLEAN_TMP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
     fn clean_tmp_dir() -> std::path::PathBuf {
@@ -787,88 +664,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).unwrap();
         p
-    }
-
-    fn set_mtime(path: &std::path::Path, t: SystemTime) {
-        let times = std::fs::FileTimes::new().set_modified(t);
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-            const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
-            if let Ok(f) = std::fs::OpenOptions::new()
-                .access_mode(FILE_WRITE_ATTRIBUTES)
-                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-                .open(path)
-            {
-                let _ = f.set_times(times);
-            }
-        }
-        #[cfg(not(windows))]
-        {
-            if let Ok(f) = std::fs::File::open(path) {
-                let _ = f.set_times(times);
-            }
-        }
-    }
-
-    /// A session dir with a terminal event, mtime 30 days old (past 14-day
-    /// retention) so the default policy prunes it.
-    fn make_old_session(root: &std::path::Path, id: &str) -> std::path::PathBuf {
-        let dir = root.join("sessions").join(id);
-        std::fs::create_dir_all(&dir).unwrap();
-        let events = dir.join("events.jsonl");
-        let mut f = std::fs::File::create(&events).unwrap();
-        writeln!(f, r#"{{"type":"session_start"}}"#).unwrap();
-        writeln!(f, r#"{{"type":"session_end"}}"#).unwrap();
-        f.flush().unwrap();
-        drop(f);
-        let old = SystemTime::now() - Duration::from_secs(30 * 86_400);
-        set_mtime(&events, old);
-        set_mtime(&dir, old);
-        dir
-    }
-
-    #[test]
-    fn run_clean_dry_run_deletes_nothing() {
-        let root = clean_tmp_dir();
-        let _ = std::fs::create_dir_all(root.join("tasks").join("slots"));
-        let _ = std::fs::create_dir_all(root.join("telemetry"));
-        let _ = std::fs::create_dir_all(root.join("locks"));
-        let session = make_old_session(&root, "s_old");
-
-        let out = run_clean(&root, false).expect("dry run should succeed");
-        // Plan text names the old session.
-        assert!(
-            out.contains("s_old"),
-            "plan should list the old session: {out}"
-        );
-        // Nothing was deleted.
-        assert!(session.exists(), "dry run must not delete the session");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn run_clean_yes_deletes() {
-        let root = clean_tmp_dir();
-        let _ = std::fs::create_dir_all(root.join("tasks").join("slots"));
-        let _ = std::fs::create_dir_all(root.join("telemetry"));
-        let _ = std::fs::create_dir_all(root.join("locks"));
-        let session = make_old_session(&root, "s_old");
-
-        let out = run_clean(&root, true).expect("apply should succeed");
-        // One line per deletion, plus the summary.
-        assert!(
-            out.contains("deleted session"),
-            "should report the deletion: {out}"
-        );
-        assert!(
-            out.contains("s_old"),
-            "deletion line should name the session: {out}"
-        );
-        // The session is actually gone.
-        assert!(!session.exists(), "apply must delete the session");
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     // --- run_server behavior tests ------------------------------------------
