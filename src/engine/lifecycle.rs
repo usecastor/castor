@@ -25,7 +25,6 @@ use tokio::sync::Mutex;
 
 use super::backend::{EngineProfile, api_url};
 use crate::config::Config;
-use crate::platform::{is_wsl, wsl_normalize};
 use crate::state::{AcquireResult, Locks, StateDir, WedgeCounter};
 
 const BOOT_LOCK: &str = "engine_boot";
@@ -278,7 +277,7 @@ impl EngineLifecycle {
             return Ok(());
         }
         // With no `launch_command` there is nothing Castor owns or can boot:
-        // never fall back to a default/WSL launcher. Report the readiness
+        // never fall back to a default launcher. Report the readiness
         // evidence verbatim (HTTP status and body included).
         if self.config.launch_command.is_none() {
             return self.readiness().await;
@@ -476,27 +475,15 @@ impl EngineLifecycle {
     }
 
     pub(crate) fn shell_command(cmd: &str) -> Command {
-        // When running under WSL, bare `cmd`/`taskkill` are resolved through
-        // Windows interop; add the explicit `.exe` so the right binary is found.
-        let normalized = if is_wsl() {
-            wsl_normalize(cmd)
-        } else {
-            cmd.to_string()
-        };
         #[cfg(windows)]
         {
             let mut c = Command::new("cmd");
-            c.raw_arg(format!("/d /s /c \"{normalized}\""));
+            c.raw_arg(format!("/d /s /c \"{cmd}\""));
             c.creation_flags(0x08000000);
             c
         }
         #[cfg(unix)]
         {
-            // On WSL2/Linux, never invoke `sh -c "wsl ..."`: strip any leading
-            // `wsl`/`wsl.exe` interop wrapper so the inner command runs directly
-            // (e.g. `wsl -d Ubuntu -- bash -lc "pkill vllm"` -> `bash -lc "pkill vllm"`).
-            // Also normalize Windows backslashes in paths to prevent exit 127 in sh -c.
-            let cmd = crate::platform::normalize_launch_command(&normalized);
             let mut c = Command::new("sh");
             c.arg("-c").arg(cmd);
             c

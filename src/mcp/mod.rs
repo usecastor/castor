@@ -394,7 +394,7 @@ impl CastorMcpServer {
             }
         }
         let status_port = crate::task::wait::active_status_port(&state, loaded.config.ports.status);
-        let (wait_cmd_win, wait_cmd_wsl) = wait_commands(status_port, &task_id);
+        let wait_cmd = wait_command(status_port, &task_id);
         let status_cmd = format!(
             "{}_task(action: \"status\", task_id: \"{task_id}\")",
             self.prefix
@@ -408,7 +408,7 @@ impl CastorMcpServer {
              > **Castor Engine Status: ACTIVELY EXECUTING**\n\
              > Task `{task_id}` dispatched to background worker.\n\
              - **CLI Wait (Fallback)**: `castor wait {task_id}`\n\
-             - **Wait Command**: `{wait_cmd_win}` (WSL: `{wait_cmd_wsl}`)\n\
+             - **Wait Command**: `{wait_cmd}`\n\
              - **Status Command**: `{status_cmd}`"
         );
 
@@ -526,14 +526,14 @@ impl CastorMcpServer {
                     }
                     crate::task::registry::TaskStatus::Queued
                     | crate::task::registry::TaskStatus::Executing => {
-                        let (wait_win, wait_wsl) = wait_commands(status_port, &rec.id);
+                        let wait = wait_command(status_port, &rec.id);
                         let mut text = format!("[task] id={} status={}", rec.id, rec.status);
                         if let Some(live) = format_live_turn_status(&state, &rec) {
                             text.push('\n');
                             text.push_str(&live);
                         }
                         text.push_str(&format!(
-                            "\nWait (CLI fallback): castor wait {}\nWait (Windows): {wait_win}\nWait (WSL): {wait_wsl}",
+                            "\nWait (CLI fallback): castor wait {}\nWait: {wait}",
                             rec.id
                         ));
                         text
@@ -781,23 +781,21 @@ async fn ensure_daemons_alive(state: &StateDir, config: &crate::config::Config) 
     }
 }
 
-/// Build the user-facing long-poll wait commands (Windows `curl.exe` and
-/// WSL `curl`) for a dispatched task, paired with `castor wait <id>` as the
-/// CLI fallback when HTTP is unreachable.
+/// Build the user-facing long-poll wait command for a dispatched task,
+/// paired with `castor wait <id>` as the CLI fallback when HTTP is
+/// unreachable. The binary is `curl.exe` on Windows and bare `curl` on
+/// POSIX (matched to the host platform, no cross-environment bridging).
 ///
-/// Both embed an explicit `?timeout_s=3600` (1 hour). Without it the status
+/// It embeds an explicit `?timeout_s=3600` (1 hour). Without it the status
 /// server falls back to its 30 s default and returns
 /// `{status:"executing", timed_out:true}` with HTTP 200 (curl exits 0) while
 /// the task is still running — a false "done" signal that makes callers
 /// believe the task finished early.
-pub fn wait_commands(status_port: u16, task_id: &str) -> (String, String) {
-    let win = format!(
-        "curl.exe -fsS --max-time 3600 --retry 10 --retry-delay 2 --retry-connrefused --retry-all-errors --keepalive-time 30 http://127.0.0.1:{status_port}/task/{task_id}/wait?timeout_s=3600"
-    );
-    let wsl = format!(
-        "curl -fsS --max-time 3600 --retry 10 --retry-delay 2 --retry-connrefused --retry-all-errors --keepalive-time 30 http://127.0.0.1:{status_port}/task/{task_id}/wait?timeout_s=3600"
-    );
-    (win, wsl)
+pub fn wait_command(status_port: u16, task_id: &str) -> String {
+    let curl = if cfg!(windows) { "curl.exe" } else { "curl" };
+    format!(
+        "{curl} -fsS --max-time 3600 --retry 10 --retry-delay 2 --retry-connrefused --retry-all-errors --keepalive-time 30 http://127.0.0.1:{status_port}/task/{task_id}/wait?timeout_s=3600"
+    )
 }
 
 /// Build a live status line for an active (queued/executing) task from its
@@ -1008,29 +1006,31 @@ mod tests {
 
     #[test]
     fn wait_command_embeds_explicit_long_poll_timeout() {
-        let (win, wsl) = wait_commands(8788, "task_abc123");
+        let cmd = wait_command(8788, "task_abc123");
 
-        for (name, cmd) in [("win", &win), ("wsl", &wsl)] {
-            assert!(
-                cmd.contains("http://127.0.0.1:8788/task/task_abc123/wait"),
-                "{name} wait command must hit the status wait endpoint: {cmd}"
-            );
-            assert!(
-                cmd.contains("?timeout_s=3600"),
-                "{name} wait command must pass an explicit ?timeout_s=3600 (1 h) so a \
-                 still-running task is not misreported as done via the 30 s default: {cmd}"
-            );
-            assert!(
-                cmd.contains("--retry 10")
-                    && cmd.contains("--retry-connrefused")
-                    && cmd.contains("--retry-all-errors")
-                    && cmd.contains("--keepalive-time 30"),
-                "{name} wait command must retry all errors and send keepalive probes: {cmd}"
-            );
+        assert!(
+            cmd.contains("http://127.0.0.1:8788/task/task_abc123/wait"),
+            "wait command must hit the status wait endpoint: {cmd}"
+        );
+        assert!(
+            cmd.contains("?timeout_s=3600"),
+            "wait command must pass an explicit ?timeout_s=3600 (1 h) so a \
+             still-running task is not misreported as done via the 30 s default: {cmd}"
+        );
+        assert!(
+            cmd.contains("--retry 10")
+                && cmd.contains("--retry-connrefused")
+                && cmd.contains("--retry-all-errors")
+                && cmd.contains("--keepalive-time 30"),
+            "wait command must retry all errors and send keepalive probes: {cmd}"
+        );
+        // The binary matches the host platform: `curl.exe` on Windows,
+        // bare `curl` on POSIX.
+        if cfg!(windows) {
+            assert!(cmd.starts_with("curl.exe"), "{cmd}");
+        } else {
+            assert!(cmd.starts_with("curl "), "{cmd}");
         }
-        // Windows flavor uses the .exe binary; WSL uses the bare curl.
-        assert!(win.starts_with("curl.exe"));
-        assert!(wsl.starts_with("curl "));
     }
 
     // ------------------------------------------------------------------

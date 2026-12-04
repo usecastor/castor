@@ -99,10 +99,10 @@ impl CompositeExecutor {
     /// back to the workspace root — so an omitted `cwd` preserves the prior
     /// behavior exactly.
     ///
-    /// The value is canonicalized so a symlinked cwd (e.g. WSL's
-    /// `/home/apath -> /mnt/c/Users/apath`) and a differently-cased WSL
-    /// `/mnt/[a-z]` mount both compare consistently against the sandbox's
-    /// allowed roots and report a stable, printable path to the model.
+    /// The value is canonicalized so a symlinked cwd (e.g. a user-relocated
+    /// `/home/user -> /data/home`) and a differently-cased volume spelling
+    /// both compare consistently against the sandbox's allowed roots and
+    /// report a stable, printable path to the model.
     pub fn with_cwd(mut self, cwd: PathBuf) -> Self {
         let canonical = dunce::canonicalize(&cwd).unwrap_or_else(|_| cwd.clone());
         self.fs = self.fs.clone().with_base(Some(canonical.clone()));

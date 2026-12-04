@@ -793,37 +793,6 @@ fn test_lifecycle_management_is_launch_command_only() {
     .is_managed);
 }
 
-/// Adversarial verification of WSL path normalization against control character injection.
-#[test]
-fn test_wsl_normalize_adversarial_paths() {
-    use castor::platform::wsl_normalize;
-
-    // A Windows command with \bonsai must not escape \b to ASCII 0x08 (backspace) in WSL sh
-    let cmd = "cmd.exe /c scripts\\bonsai\\start_bonsai_24gb.bat";
-    let norm = wsl_normalize(cmd);
-    if cfg!(target_os = "linux")
-        && std::path::Path::new("/proc/sys/fs/binfmt_misc/WSLInterop").exists()
-    {
-        assert_eq!(norm, "cmd.exe /c scripts/bonsai/start_bonsai_24gb.bat");
-        assert!(
-            !norm.contains("\\b"),
-            "Must not leave literal \\b exposed to shell expansion"
-        );
-    }
-
-    // Windows cmd without .exe prefix
-    let cmd2 = "cmd /c D:\\LLM_Ecosystem\\scripts\\bonsai\\start.bat";
-    let norm2 = wsl_normalize(cmd2);
-    if cfg!(target_os = "linux")
-        && std::path::Path::new("/proc/sys/fs/binfmt_misc/WSLInterop").exists()
-    {
-        assert_eq!(
-            norm2,
-            "cmd.exe /c D:/LLM_Ecosystem/scripts/bonsai/start.bat"
-        );
-    }
-}
-
 /// Adversarial verification that reasoning-only streams populate reasoning_content
 /// and complete successfully without triggering DegenerateFinalError.
 #[tokio::test]

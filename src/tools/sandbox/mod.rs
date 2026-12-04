@@ -177,9 +177,9 @@ impl SandboxPolicy {
     /// canonical paths **once, here, at construction** (via the OS
     /// symlink/junction layer), and the `.scratch/` spill subdirectory is
     /// canonicalized too. Every later membership check therefore compares
-    /// canonical-to-canonical: a `~/.castor` that is a symlink (e.g. WSL's
-    /// `/home/apath/.castor -> /mnt/c/Users/apath/.castor`) and the spill files
-    /// the runner writes under it both resolve to the same canonical location,
+    /// canonical-to-canonical: a `~/.castor` that is a symlink (e.g. a
+    /// user-relocated `/home/user/.castor -> /data/castor-state`) and the spill
+    /// files the runner writes under it both resolve to the same canonical location,
     /// so reads through either spelling succeed unconditionally.
     pub fn for_workspace(root: &Path, state_dir: Option<&Path>) -> Self {
         // Single canonical resolution of the workspace root (and, if supplied,
@@ -298,7 +298,7 @@ impl SandboxPolicy {
         // (5) Canonical membership: resolve the target to its real
         // (symlink/junction-dereferenced) location — through the nearest
         // existing ancestor when the path does not yet exist — so a symlinked
-        // allowed root (e.g. `/home/apath/.castor -> /mnt/c/Users/apath/.castor`)
+        // allowed root (e.g. a user-relocated `~/.castor` symlink)
         // and any file beneath it compare against the canonical roots by their
         // *real* location. `is_within_canonical` canonicalizes each side (path
         // and root) through the OS symlink/junction layer before comparing, so

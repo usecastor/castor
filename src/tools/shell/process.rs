@@ -176,11 +176,11 @@ fn is_unsupported_landlock_fs(path: &Path) -> bool {
         return false;
     }
     // Landlock PathBeneath rules are not supported on network/virtual filesystems:
-    // 0x01021997 = V9FS_MAGIC (9p/drvfs in WSL), 0x53465342 = SMB2/DRVFS,
+    // 0x01021997 = V9FS_MAGIC (9p/virtiofs mounts), 0x53465342 = SMB2/DRVFS,
     // 0xfe534e51 = CIFS_MAGIC_NUMBER, 0x6969 = NFS_SUPER_MAGIC.
     let ft = stat.f_type as u64;
     let fs_name = match ft {
-        0x01021997 => "9p/drvfs (WSL)",
+        0x01021997 => "9p/virtiofs",
         0x53465342 => "SMB2/DRVFS",
         0xfe534e51 => "CIFS/SMB",
         0x6969 => "NFS",
@@ -331,7 +331,7 @@ pub async fn execute(cmd: &str, cwd: &Path, timeout: Duration) -> Result<ShellOu
 
     #[cfg(target_os = "linux")]
     {
-        // When executing under Linux or WSL mounts (such as drvfs 9p mounts), compilers
+        // When executing under 9p/virtiofs mounts, compilers
         // writing temporary files to /tmp (ext4) and atomically renaming to target dirs
         // fail with EXDEV (os error 18, Invalid cross-device link). Scoping TMPDIR to
         // the workspace scratchpad ensures all temporary writes and atomic renames
@@ -364,7 +364,7 @@ pub async fn execute(cmd: &str, cwd: &Path, timeout: Duration) -> Result<ShellOu
             unsafe {
                 cmd_builder.pre_exec(move || {
                     // Best-effort confinement: if the kernel or virtualization layer
-                    // rejects restrict_self (e.g. WSL2 hypervisor FD limitations returning EBADF/EPERM),
+                    // rejects restrict_self (e.g. hypervisor FD limitations returning EBADF/EPERM),
                     // degrade gracefully to in-process SandboxPolicy path validation rather than
                     // crashing child process spawns.
                     if let Some(r) = ruleset_opt.take() {
@@ -661,13 +661,13 @@ mod tests {
 
     #[test]
     fn sanitize_cargo_ld_library_path_strips_cargo_dirs_preserves_user_dirs() {
-        let raw = "/opt/cuda/lib64:/mnt/c/repo/target/debug/build/aws-lc-sys-123/out:/mnt/c/repo/target/debug:/mnt/c/repo/target/debug/deps:/home/user/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/lib:/usr/local/lib";
+        let raw = "/opt/cuda/lib64:/repo/target/debug/build/aws-lc-sys-123/out:/repo/target/debug:/repo/target/debug/deps:/home/user/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/lib:/usr/local/lib";
         assert_eq!(
             sanitize_cargo_ld_library_path(raw).as_deref(),
             Some("/opt/cuda/lib64:/usr/local/lib")
         );
 
-        let cargo_only = "/mnt/c/repo/target/debug/deps:/home/user/.rustup/toolchains/stable/lib";
+        let cargo_only = "/repo/target/debug/deps:/home/user/.rustup/toolchains/stable/lib";
         assert_eq!(sanitize_cargo_ld_library_path(cargo_only), None);
     }
 }

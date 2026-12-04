@@ -76,9 +76,11 @@ const SYSTEM_DIRS: &[&str] = &[
     "/bin",
     "/lib",
     "/opt",
-    "/mnt/c/windows",
-    "/mnt/c/program files",
-    "/mnt/c/program files (x86)",
+    // Native Windows system directories (normalized: `C:` + BS + `Windows`
+    // -> `/c/windows`); any path beneath them is protected.
+    "/c/windows",
+    "/c/program files",
+    "/c/program files (x86)",
 ];
 const MAX_UNWRAP_DEPTH: usize = 4;
 /// Upper bound for group recursion (`(...)`, `{...}`). Group nesting is
@@ -388,16 +390,6 @@ fn to_posix(p: &str, home: &str) -> String {
     if t.is_empty() {
         return home.to_string();
     }
-    if let Some(rest) = t
-        .strip_prefix(r"\\wsl.localhost\")
-        .or_else(|| t.strip_prefix(r"\\wsl$\\"))
-    {
-        let parts: Vec<&str> = rest.split('\\').collect();
-        if parts.len() >= 2 {
-            let sub = parts[1..].join("/");
-            return format!("/{sub}");
-        }
-    }
     if t.len() >= 3 {
         let b0 = t.as_bytes()[0];
         let b1 = t.as_bytes()[1];
@@ -407,15 +399,7 @@ fn to_posix(p: &str, home: &str) -> String {
         {
             let drive = b0 as char;
             let sub = t[3..].replace('\\', "/");
-            return format!("/mnt/{}/{}", drive.to_ascii_lowercase(), sub);
-        }
-    }
-    if t.len() >= 3 && t.starts_with('/') {
-        let b1 = t.as_bytes()[1];
-        if b1.is_ascii_alphabetic() && t.as_bytes()[2] == b'/' {
-            let drive = b1 as char;
-            let sub = t[3..].to_string();
-            return format!("/mnt/{}/{}", drive.to_ascii_lowercase(), sub);
+            return format!("/{}/{}", drive.to_ascii_lowercase(), sub);
         }
     }
     t.replace('\\', "/")
@@ -485,29 +469,29 @@ fn normalize_operand(operand: &str, cwd: &str, home: &str, is_win: bool) -> Stri
 fn protected_roots() -> &'static [String] {
     static ROOTS: OnceLock<Vec<String>> = OnceLock::new();
     ROOTS.get_or_init(|| {
-        let mut v = vec!["/".to_string(), "/root".to_string(), "/home".to_string()];
-        for c in b'a'..=b'z' {
-            v.push(format!("/mnt/{}", c as char));
-        }
-        v.push("/mnt/c/windows".to_string());
-        v.push("/mnt/c/users".to_string());
-        v.push("/mnt/c/program files".to_string());
-        v
+        vec![
+            "/".to_string(),
+            "/root".to_string(),
+            "/home".to_string(),
+            // Native Windows drive roots (the policy runs on Windows too):
+            // `C:` / `D:` normalize to `/c/` / `/d/` and are protected as a
+            // whole root; deeper project subpaths stay allowed.
+            "/c".to_string(),
+            "/d".to_string(),
+        ]
     })
 }
 
 fn is_home_user(p: &str) -> bool {
     let probe = p.strip_suffix("/*").unwrap_or(p);
-    let rest = probe.strip_prefix("/home/").or_else(|| {
-        let after_mnt = probe.strip_prefix("/mnt/")?;
-        let b = after_mnt.as_bytes();
-        if b.len() >= 8 && b[0].is_ascii_alphabetic() && after_mnt[1..].starts_with("/users/") {
-            Some(&after_mnt[8..])
-        } else {
-            None
-        }
-    });
-    matches!(rest, Some(r) if !r.is_empty() && !r.contains('/'))
+    // POSIX: `/home/<user>` account. Windows: `/c/users/<user>` profile root
+    // (normalized from `C:` + BS + `Users` + BS + `<user>`), protected at the
+    // account level; a deeper project subpath under the profile is NOT a
+    // protected root.
+    let posix_home = probe
+        .strip_prefix("/home/")
+        .or_else(|| probe.strip_prefix("/c/users/"));
+    matches!(posix_home, Some(r) if !r.is_empty() && !r.contains('/'))
 }
 
 fn is_dev_target(p: &str) -> bool {
@@ -573,8 +557,8 @@ fn is_protected_system_dir(p: &str) -> bool {
     false
 }
 
-/// Returns true if `p` is a protected root (whole filesystem, `/root`, a
-/// `/home/<user>` account, or a WSL mount) or a critical system directory.
+/// Returns true if `p` is a protected root (whole filesystem, `/root`, or a
+/// `/home/<user>` account) or a critical system directory.
 fn is_protected_root(p: &str) -> bool {
     let p = p.to_ascii_lowercase();
     if is_dev_target(&p) {
@@ -596,7 +580,32 @@ fn is_protected_root(p: &str) -> bool {
             return true;
         }
     }
-    p == "/root" || is_home_user(&p)
+    // Native Windows drive roots are protected exactly and by their direct
+    // wildcard (`/c/*`); a user-account profile root (`/c/users/<account>`)
+    // is likewise protected at the account level. Deeper project subpaths
+    // under a profile stay allowed.
+    p == "/c"
+        || p == "/d"
+        || p == "/c/*"
+        || p == "/d/*"
+        || p == "/c/users"
+        || p == "/c/users/*"
+        || is_win_user_account(&p)
+        || p == "/root"
+        || is_home_user(&p)
+}
+
+/// Returns true if `p` is a native Windows user-profile account root, i.e.
+/// `/c/users/<account>` (the normalized form of `C:` + BS + `Users` + BS +
+/// `<account>`), optionally with a trailing wildcard. Deeper subpaths under
+/// the account are NOT account roots.
+fn is_win_user_account(p: &str) -> bool {
+    let probe = p.strip_suffix("/*").unwrap_or(p);
+    let rest = match probe.strip_prefix("/c/users/") {
+        Some(r) => r,
+        None => return false,
+    };
+    !rest.is_empty() && !rest.contains('/')
 }
 
 // ---------------------------------------------------------------------------

@@ -1166,7 +1166,7 @@ mod tests {
   "pid": null,
   "reason": null,
   "prompt": "Audit and rewrite comments/docstrings in src/task/semaphore.rs...",
-  "cwd": "/mnt/d/LLM_Ecosystem"
+  "cwd": "D:/LLM_Ecosystem"
 }"#;
         let task_file = state.tasks().join(format!("{task_id}.json"));
         std::fs::create_dir_all(state.tasks()).unwrap();
