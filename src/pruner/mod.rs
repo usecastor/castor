@@ -11,9 +11,6 @@
 //!   leases or lockfiles are never candidates.
 //! - **Telemetry**: the single `telemetry/events.jsonl` ledger is a candidate
 //!   when older than the retention age.
-//! - **Evo**: sub-directories under `<state>/evo/` (candidate snapshots) are
-//!   candidates when older than the retention age; `lineage.json` itself is
-//!   never a candidate.
 //!
 //! The dry-run gate is explicit: [`plan`] computes what *would* be deleted
 //! (a [`PrunePlan`]) and [`apply`] is the only function that deletes. `apply`
@@ -95,8 +92,6 @@ pub struct PrunePlan {
     pub tasks: Vec<PathBuf>,
     /// Telemetry files to remove (`remove_file`).
     pub telemetry: Vec<PathBuf>,
-    /// Evo sub-directories to remove (`remove_dir_all`).
-    pub evo: Vec<PathBuf>,
     /// Scratch directories or files to remove.
     pub scratch: Vec<PathBuf>,
     /// Stale or expired lock tombstones to remove.
@@ -111,7 +106,6 @@ impl PrunePlan {
         self.sessions.len()
             + self.tasks.len()
             + self.telemetry.len()
-            + self.evo.len()
             + self.scratch.len()
             + self.tombstones.len()
     }
@@ -152,14 +146,13 @@ impl PartialEq for PruneError {
 /// Compute a [`PrunePlan`] for `state_dir` under `policy`.
 ///
 /// This is a pure read: nothing is deleted. The returned plan lists exactly
-/// the sessions / tasks / telemetry / evo / scratch entries that would be deleted.
+/// the sessions / tasks / telemetry / scratch entries that would be deleted.
 pub fn plan(state_dir: &Path, policy: &PrunePolicy) -> PrunePlan {
     let now = policy.now();
 
     let sessions = cleanup::plan_sessions(state_dir, policy, now);
     let tasks = cleanup::plan_tasks(state_dir, policy, now);
     let telemetry = cleanup::plan_telemetry(state_dir, policy, now);
-    let evo = cleanup::plan_evo(state_dir, policy, now);
     let scratch = cleanup::plan_scratch(&state_dir.join(".scratch"), policy.scratch_ttl_ms, now);
     let tombstones = cleanup::plan_tombstones(state_dir, policy, now);
 
@@ -168,7 +161,6 @@ pub fn plan(state_dir: &Path, policy: &PrunePolicy) -> PrunePlan {
         &sessions,
         &tasks,
         &telemetry,
-        &evo,
         &scratch,
         &tombstones,
     );
@@ -179,7 +171,6 @@ pub fn plan(state_dir: &Path, policy: &PrunePolicy) -> PrunePlan {
         sessions,
         tasks,
         telemetry,
-        evo,
         scratch,
         tombstones,
         applied: false,
@@ -193,7 +184,7 @@ pub fn plan(state_dir: &Path, policy: &PrunePolicy) -> PrunePlan {
 /// - the plan's fingerprint does not match the current state (i.e. the plan
 ///   was not produced by `plan` for this state dir, or the state has drifted).
 ///
-/// Deletion is `remove_dir_all` for sessions/evo and `remove_file` for
+/// Deletion is `remove_dir_all` for sessions and `remove_file` for
 /// tasks/telemetry. For scratch items, directories are recursively deleted
 /// and files are removed. I/O errors are returned verbatim.
 pub fn apply(state_dir: &Path, plan: &mut PrunePlan) -> Result<usize, PruneError> {
@@ -208,7 +199,6 @@ pub fn apply(state_dir: &Path, plan: &mut PrunePlan) -> Result<usize, PruneError
         &plan.sessions,
         &plan.tasks,
         &plan.telemetry,
-        &plan.evo,
         &plan.scratch,
         &plan.tombstones,
     );
@@ -228,10 +218,6 @@ pub fn apply(state_dir: &Path, plan: &mut PrunePlan) -> Result<usize, PruneError
     }
     for p in &plan.telemetry {
         fs::remove_file(p)?;
-        deleted += 1;
-    }
-    for p in &plan.evo {
-        fs::remove_dir_all(p)?;
         deleted += 1;
     }
     for p in &plan.scratch {

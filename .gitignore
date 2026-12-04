@@ -94,3 +94,6 @@ docs/assets/logos/
 *.xlsx
 HYPERQWEN_PR.md
 
+
+# Staged release artifacts
+target-staged/

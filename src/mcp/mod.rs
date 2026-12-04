@@ -719,7 +719,7 @@ impl ServerHandler for CastorMcpServer {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_server_info(
             rmcp::model::Implementation::new("castor", env!("CARGO_PKG_VERSION"))
-                .with_description("Castor: Rust MCP toolchain, proxy, and evo engine"),
+                .with_description("Castor: Rust MCP toolchain and stream proxy"),
         )
     }
 

@@ -15,7 +15,6 @@
 //!     <name>.lock          # {pid, held_at, ttl}
 //!     <name>.lock.tombstone# inert, left in place
 //!     <name>.count         # wedge counter (integer)
-//!   evo/
 //!   logs/
 //!     status_server.log   # daemon stdout/stderr (append)
 //!     proxy.log           # daemon stdout/stderr (append)
@@ -78,10 +77,6 @@ impl StateDir {
         self.root.join("ports")
     }
 
-    pub fn evo(&self) -> PathBuf {
-        self.root.join("evo")
-    }
-
     pub fn logs(&self) -> PathBuf {
         self.root.join("logs")
     }
@@ -95,7 +90,6 @@ impl StateDir {
             self.telemetry(),
             self.locks(),
             self.ports(),
-            self.evo(),
             self.logs(),
         ] {
             fs::create_dir_all(&p)?;
@@ -517,7 +511,6 @@ mod tests {
         assert!(s.telemetry().is_dir());
         assert!(s.locks().is_dir());
         assert!(s.ports().is_dir());
-        assert!(s.evo().is_dir());
         assert!(s.logs().is_dir());
         assert_eq!(s.task_slots(), root.join("tasks").join("slots"));
     }

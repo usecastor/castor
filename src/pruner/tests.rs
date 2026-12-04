@@ -18,7 +18,6 @@ fn make_state(root: &Path) {
     fs::create_dir_all(root.join("sessions")).unwrap();
     fs::create_dir_all(root.join("telemetry")).unwrap();
     fs::create_dir_all(root.join("locks")).unwrap();
-    fs::create_dir_all(root.join("evo")).unwrap();
 }
 
 fn set_mtime(path: &Path, t: SystemTime) {
@@ -194,7 +193,6 @@ fn empty_state_gives_empty_plan() {
     assert_eq!(p.sessions.len(), 0);
     assert_eq!(p.tasks.len(), 0);
     assert_eq!(p.telemetry.len(), 0);
-    assert_eq!(p.evo.len(), 0);
     assert_eq!(p.scratch.len(), 0);
 
     let n = apply(&root, &mut p).unwrap();
@@ -379,36 +377,6 @@ fn size_gate_evicts_oldest() {
         p.sessions
     );
     assert!(p.sessions.contains(&paths[0]));
-
-    let _ = fs::remove_dir_all(&root);
-}
-
-#[test]
-fn evo_old_dir_pruned() {
-    let root = tmp_dir();
-    make_state(&root);
-
-    let now = 100 * 86_400_000;
-    let old = old_time(now);
-    let new = new_time(now);
-
-    let old_evo = root.join("evo").join("cand_old");
-    fs::create_dir_all(&old_evo).unwrap();
-    set_mtime(&old_evo, old);
-
-    let new_evo = root.join("evo").join("cand_new");
-    fs::create_dir_all(&new_evo).unwrap();
-    set_mtime(&new_evo, new);
-
-    let mut p = plan(&root, &policy_now(now));
-    assert_eq!(p.evo.len(), 1);
-    assert!(p.evo.contains(&old_evo));
-    assert!(!p.evo.contains(&new_evo));
-
-    let n = apply(&root, &mut p).unwrap();
-    assert_eq!(n, 1);
-    assert!(!old_evo.exists());
-    assert!(new_evo.exists());
 
     let _ = fs::remove_dir_all(&root);
 }

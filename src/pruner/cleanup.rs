@@ -366,33 +366,6 @@ pub fn plan_telemetry(state_dir: &Path, policy: &PrunePolicy, now: u64) -> Vec<P
 }
 
 // ---------------------------------------------------------------------------
-// Evo planning
-// ---------------------------------------------------------------------------
-
-pub fn plan_evo(state_dir: &Path, policy: &PrunePolicy, now: u64) -> Vec<PathBuf> {
-    let evo_dir = state_dir.join("evo");
-    if !evo_dir.is_dir() {
-        return Vec::new();
-    }
-    let entries = match fs::read_dir(&evo_dir) {
-        Ok(e) => e,
-        Err(_) => return Vec::new(),
-    };
-    let mut out = Vec::new();
-    for entry in entries.flatten() {
-        if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-            continue;
-        }
-        let dir = entry.path();
-        let mtime = mtime_of(&dir);
-        if now.saturating_sub(mtime) > policy.max_age_ms {
-            out.push(dir);
-        }
-    }
-    out
-}
-
-// ---------------------------------------------------------------------------
 // Scratch planning & pruning
 // ---------------------------------------------------------------------------
 
@@ -456,7 +429,6 @@ pub fn compute_fingerprint(
     sessions: &[PathBuf],
     tasks: &[PathBuf],
     telemetry: &[PathBuf],
-    evo: &[PathBuf],
     scratch: &[PathBuf],
     tombstones: &[PathBuf],
 ) -> u64 {
@@ -474,7 +446,7 @@ pub fn compute_fingerprint(
 
     // Layout snapshot: for each managed sub-directory, hash the sorted
     // (name, mtime) pairs of its entries.
-    for sub in ["sessions", "tasks", "telemetry", "evo", ".scratch"] {
+    for sub in ["sessions", "tasks", "telemetry", ".scratch"] {
         let dir = state_dir.join(sub);
         let mut entries: Vec<(String, u64)> = match fs::read_dir(&dir) {
             Ok(rd) => rd
@@ -502,9 +474,6 @@ pub fn compute_fingerprint(
         hash_bytes(p.to_string_lossy().as_bytes());
     }
     for p in telemetry {
-        hash_bytes(p.to_string_lossy().as_bytes());
-    }
-    for p in evo {
         hash_bytes(p.to_string_lossy().as_bytes());
     }
     for p in scratch {
@@ -592,7 +561,7 @@ pub fn record_last_prune(state_dir: &Path, now_ms: u64) -> std::io::Result<()> {
 /// Spawns an automatic, non-blocking background pass on boot if `.last_prune`
 /// is older than 24 hours.
 /// Only prunes `.scratch` artifacts and stale lock tombstones — never deletes
-/// `sessions/`, `tasks/`, `telemetry/`, or `evo/` ledgers.
+/// `sessions/`, `tasks/`, or `telemetry/` ledgers.
 /// Returns a `JoinHandle` if a thread was spawned, or `None` if pruning was not needed.
 pub fn maybe_auto_prune(state_dir: &Path) -> Option<std::thread::JoinHandle<()>> {
     let now = now_millis();
@@ -610,17 +579,15 @@ pub fn maybe_auto_prune(state_dir: &Path) -> Option<std::thread::JoinHandle<()>>
                 if needs_auto_prune(&state_dir_buf, now_inner) {
                     let policy = super::PrunePolicy::default();
                     let mut p = super::plan(&state_dir_buf, &policy);
-                    // Preserve session, task, telemetry, and evo ledgers on auto-prune.
+                    // Preserve session, task, and telemetry ledgers on auto-prune.
                     p.sessions.clear();
                     p.tasks.clear();
                     p.telemetry.clear();
-                    p.evo.clear();
                     p.fingerprint = compute_fingerprint(
                         &state_dir_buf,
                         &p.sessions,
                         &p.tasks,
                         &p.telemetry,
-                        &p.evo,
                         &p.scratch,
                         &p.tombstones,
                     );
