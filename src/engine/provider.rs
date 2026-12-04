@@ -275,8 +275,6 @@ pub struct EngineClient {
     model: String,
     api_key: Option<String>,
     max_turn_reasoning_tokens: u32,
-    pub backend: super::backend::Backend,
-    pub capabilities: super::backend::EngineCapabilities,
 }
 
 impl EngineClient {
@@ -296,22 +294,19 @@ impl EngineClient {
                 url: base_url.clone(),
                 source: e,
             })?;
-        let backend = super::backend::Backend::from_config(cfg);
-        let capabilities = backend.capabilities();
         Ok(Self {
             http,
             base_url,
             model,
             api_key: cfg.api_key.clone(),
             max_turn_reasoning_tokens: cfg.max_turn_reasoning_tokens,
-            backend,
-            capabilities,
         })
     }
 
     /// Send one chat-completion request, consuming the response.
     ///
-    /// Reasoning effort uses the selected engine's request format.
+    /// `reasoning_effort` is serialized as the standard top-level OpenAI
+    /// `reasoning_effort` field and omitted entirely when unset.
     pub async fn chat(
         &self,
         messages: &[Message],
@@ -355,27 +350,8 @@ impl EngineClient {
         if stream {
             body["stream_options"] = json!({ "include_usage": true });
         }
-        if let Some(effort) = reasoning_effort {
-            match self.backend.effort_serializer() {
-                super::backend::EffortSerializer::TopLevel => {
-                    let is_strata = self.backend == super::backend::Backend::Strata;
-                    let normalized = match effort.trim().to_ascii_lowercase().as_str() {
-                        "high" => Some(if is_strata { "high" } else { "xhigh" }),
-                        "xhigh" => Some("xhigh"),
-                        "medium" | "med" => Some(if is_strata { "high" } else { "medium" }),
-                        "low" => Some("low"),
-                        "none" | "off" | "false" | "0" => Some("none"),
-                        "" => None,
-                        _ => Some("xhigh"),
-                    };
-                    if let Some(tier) = normalized {
-                        body["reasoning_effort"] = json!(tier);
-                    }
-                }
-                super::backend::EffortSerializer::ChatTemplateKwargs => {
-                    body["chat_template_kwargs"] = json!({ "reasoning_effort": effort });
-                }
-            }
+        if let Some(effort) = reasoning_effort.filter(|e| !e.trim().is_empty()) {
+            body["reasoning_effort"] = json!(effort.trim());
         }
         let mut req = self.http.post(&url).json(&body);
         if let Some(key) = &self.api_key {
@@ -402,12 +378,10 @@ impl EngineClient {
     }
 
     /// Query the serving engine's `/tokenize` endpoint for an exact prompt token
-    /// count (including chat template and tool schemas) when supported by the
-    /// backend (vLLM / Legacy). Returns `None` on unsupported backends or errors.
+    /// count (including chat template and tool schemas). Engines that do not
+    /// publish `/tokenize` answer 404/405 or an error, yielding `None`; the
+    /// caller falls back to the local tokenizer.
     pub async fn count_tokens(&self, messages: &[Message], tools: &[ToolSchema]) -> Option<usize> {
-        if !self.backend.is_vllm() {
-            return None;
-        }
         let root = super::backend::server_root(&self.base_url)?;
         let url = format!("{}/tokenize", root.trim_end_matches('/'));
         let mut body = json!({
@@ -590,9 +564,13 @@ impl EngineClient {
                 }
             }
         }
-        if self.capabilities.stream_sentinel == super::backend::StreamSentinel::RequiresDone {
+        // Clean HTTP EOF is the universal termination contract: accept it
+        // once a chunk delivered `finish_reason`. A stream that EOFs before
+        // emitting any finish signal is treated as a truncation error, the
+        // same contract that engines honoring `data: [DONE]` rely on.
+        if finish_reason.is_none() {
             return Err(EngineError::Sse(
-                "stream ended without [DONE] sentinel".into(),
+                "stream ended before any finish_reason".into(),
             ));
         }
         let rc = if reasoning_content.trim().is_empty() {
@@ -1431,28 +1409,24 @@ mod tests {
     // ------------------------------------------------------------------
     // reasoning_effort payload shape. A capturing handler records the
     // received request body; the test asserts on exactly what was
-    // serialized.
+    // serialized. The OpenAI-compatible contract sends `reasoning_effort`
+    // as a top-level string and omits it entirely when unset.
     // ------------------------------------------------------------------
 
     fn assert_effort_fields(body: &Value, effort: Option<&str>) {
-        let ct = body.get("chat_template_kwargs");
         let tl = body.get("reasoning_effort");
         match effort {
             Some(e) => {
                 assert_eq!(
-                    ct,
-                    Some(&json!({ "reasoning_effort": e })),
-                    "chat_template_kwargs must contain reasoning_effort: {body}"
-                );
-                assert!(
-                    tl.is_none(),
-                    "top-level reasoning_effort should not be sent: {body}"
+                    tl,
+                    Some(&json!(e)),
+                    "top-level reasoning_effort must be sent verbatim: {body}"
                 );
             }
             None => {
                 assert!(
-                    ct.is_none() && tl.is_none(),
-                    "absent effort must serialize no reasoning fields: {body}"
+                    tl.is_none(),
+                    "absent effort must omit reasoning_effort: {body}"
                 );
             }
         }
@@ -1482,7 +1456,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn effort_serialized_as_chat_template_kwargs() {
+    async fn effort_serialized_as_top_level_reasoning_effort() {
         let base = start_echo_server().await;
         let client = EngineClient::from_config(&test_config(&base)).unwrap();
         let out = client
@@ -1762,11 +1736,11 @@ I will list the directory:
             axum::serve(listener, app).await.unwrap();
         });
 
-        let mut cfg = Config {
+        let cfg = Config {
             model: Some("qwen3.8-27b".into()),
             base_url: Some(format!("http://{addr}/v1")),
             api_key: None,
-            engine_type: Some("vllm".into()),
+            engine_type: None,
             launch_command: None,
             stop_command: None,
             max_context: None,
@@ -1800,10 +1774,36 @@ I will list the directory:
         }];
         assert_eq!(client.count_tokens(&msgs, &tools).await, Some(321));
 
-        // Non-vLLM backends skip vLLM's chat-message /tokenize endpoint.
-        cfg.engine_type = Some("llama.cpp".into());
-        let llama_client = EngineClient::from_config(&cfg).unwrap();
-        assert_eq!(llama_client.count_tokens(&msgs, &tools).await, None);
+        // The same probe degrades gracefully to `None` when `/tokenize` is
+        // absent (404/405) — engines that publish it answer, others do not.
+        let app_missing = Router::new();
+        let base_missing = start(app_missing).await;
+        let cfg_missing = Config {
+            model: Some("qwen3.8-27b".into()),
+            base_url: Some(base_missing),
+            api_key: None,
+            engine_type: None,
+            launch_command: None,
+            stop_command: None,
+            max_context: None,
+            ports: crate::config::Ports::default(),
+            max_concurrent_tasks: 1,
+            tool_prefix: "castor".into(),
+            searxng_url: None,
+            brave_api_key: None,
+            boot_timeout_secs: 10,
+            dgi_reject_margin: 1.5,
+            dgi_bypass_warm_session: true,
+            reasoning_open_tag: concat!("<th", "ink>").into(),
+            reasoning_close_tag: concat!("</th", "ink>").into(),
+            turn_timeout_secs: 0,
+            max_turn_reasoning_tokens: 0,
+            tool_spill_bytes: 16384,
+            workspace_skeleton_prefix: true,
+            state_dir: std::env::temp_dir(),
+        };
+        let missing_client = EngineClient::from_config(&cfg_missing).unwrap();
+        assert_eq!(missing_client.count_tokens(&msgs, &tools).await, None);
     }
 
     #[tokio::test]
@@ -1883,6 +1883,10 @@ I will list the directory:
                     .to_string(),
                 );
             }
+            frames.push(
+                json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]})
+                    .to_string(),
+            );
             frames.push("[DONE]".to_string());
             let chunks: Vec<axum::body::Bytes> = frames
                 .into_iter()
@@ -1963,25 +1967,59 @@ I will list the directory:
     }
 
     #[tokio::test]
-    async fn strata_effort_maps_medium_to_high_and_preserves_none() {
-        let base = start_echo_server().await;
-        let mut cfg = test_config(&base);
-        cfg.engine_type = Some("strata".into());
-        let client = EngineClient::from_config(&cfg).unwrap();
+    async fn stream_eof_without_finish_reason_is_truncation_error() {
+        // A stream that delivers content then EOFs without ever sending
+        // `finish_reason` (and without `data: [DONE]`) is a truncation.
+        async fn truncate_handler() -> axum::response::Response {
+            let chunks = vec![
+                axum::body::Bytes::from(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n",
+                ),
+            ];
+            Body::from_stream(stream::iter(chunks).map(Ok::<_, std::io::Error>)).into_response()
+        }
 
-        for (input, expected) in [
-            ("medium", "high"),
-            ("high", "high"),
-            ("xhigh", "xhigh"),
-            ("low", "low"),
-            ("none", "none"),
-            ("off", "none"),
-        ] {
+        let app = Router::new().route("/chat/completions", post(truncate_handler));
+        let base = start(app).await;
+        let client = EngineClient::from_config(&test_config(&base)).unwrap();
+        let err = client.chat(&[msg()], &[], true, None).await.unwrap_err();
+        assert!(
+            matches!(err, EngineError::Sse(ref m) if m.contains("finish_reason")),
+            "expected truncation error, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_terminates_on_clean_eof_without_done_sentinel() {
+        // Engines that never send `data: [DONE]` terminate cleanly on HTTP
+        // EOF once a chunk delivered `finish_reason`.
+        async fn no_done_handler() -> axum::response::Response {
+            let chunks = vec![axum::body::Bytes::from(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+            )];
+            Body::from_stream(stream::iter(chunks).map(Ok::<_, std::io::Error>)).into_response()
+        }
+
+        let app = Router::new().route("/chat/completions", post(no_done_handler));
+        let base = start(app).await;
+        let client = EngineClient::from_config(&test_config(&base)).unwrap();
+        let comp = client.chat(&[msg()], &[], true, None).await.unwrap();
+        assert_eq!(comp.content, "ok");
+    }
+
+    #[tokio::test]
+    async fn effort_passthrough_is_verbatim_for_any_tier() {
+        // The OpenAI-compatible contract forwards the caller's effort tier
+        // verbatim — there is no per-engine tier mapping.
+        let base = start_echo_server().await;
+        let client = EngineClient::from_config(&test_config(&base)).unwrap();
+
+        for input in ["medium", "high", "xhigh", "low", "none"] {
             let out = client.chat(&[msg()], &[], false, Some(input)).await.unwrap();
             let sent = sent_body(&out);
             assert_eq!(
                 sent.get("reasoning_effort").and_then(Value::as_str),
-                Some(expected),
+                Some(input),
                 "input={input}"
             );
             assert!(sent.get("chat_template_kwargs").is_none());

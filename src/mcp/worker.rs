@@ -287,9 +287,9 @@ pub async fn run_job(spec: &JobSpec, state: &StateDir, config: &Config) -> Resul
         return Err(err_msg);
     }
 
-    // Resolve the effective configuration dynamically: when `model`,
-    // `max_context`, or `engine_type` are not pinned, adopt the values
-    // discovered from the live engine profile.
+    // Resolve the effective configuration dynamically: when `model` or
+    // `max_context` are not pinned, adopt the values discovered from the live
+    // engine profile.
     let mut effective_config = config.clone();
     let budget = if let Ok(profile) = lc.profile().await {
         if effective_config.model.is_none() {
@@ -297,13 +297,6 @@ pub async fn run_job(spec: &JobSpec, state: &StateDir, config: &Config) -> Resul
         }
         if effective_config.max_context.is_none() {
             effective_config.max_context = profile.max_context;
-        }
-        if effective_config.engine_type.is_none()
-            || (profile.backend == crate::engine::backend::Backend::Strata
-                && crate::engine::backend::Backend::from_config(&effective_config)
-                    == crate::engine::backend::Backend::LlamaCpp)
-        {
-            effective_config.engine_type = Some(profile.backend.as_str().to_string());
         }
         let budget = profile.kv_pool_budget(&effective_config);
         if budget.pool_capacity_tokens > 0
@@ -555,16 +548,32 @@ pub async fn run_job_with_engine_budgeted(
     let lease = sem.acquire_with_tokens(&spec.task_id, initial_tokens).await;
     let shared_lease = std::sync::Arc::new(std::sync::Mutex::new(lease));
 
-    // 4. Transition status to Executing and stamp worker PID.
-    let now = now_epoch_ms();
-    let _ = registry
-        .update(&spec.task_id, |r| {
-            r.status = TaskStatus::Executing;
-            r.pid = Some(std::process::id());
-            r.started_at = Some(now);
-            r.heartbeat = now;
-        })
-        .await;
+    // 4. Transition status to Executing and stamp worker PID — but never
+    //    resurrect a cancelled task: a cancel that lands while this worker
+    //    waits for its slot (or during boot) must stay terminal. If the
+    //    on-disk record is already `cancelled`, release the slot just
+    //    claimed and exit without touching the record.
+    {
+        let now = now_epoch_ms();
+        let cancelled = registry
+            .update(&spec.task_id, |r| {
+                if r.status != TaskStatus::Cancelled {
+                    r.status = TaskStatus::Executing;
+                    r.pid = Some(std::process::id());
+                    r.started_at = Some(now);
+                    r.heartbeat = now;
+                }
+            })
+            .await
+            .map(|r| r.status == TaskStatus::Cancelled)
+            .unwrap_or(false);
+        if cancelled {
+            let guard = shared_lease.lock().unwrap();
+            let _ = sem.release(&guard);
+            sem.clear_reclaimable();
+            return Err("Task was cancelled before the worker started.".to_string());
+        }
+    }
 
     // 5. Initialize EventLogger and record session start (with git provenance).
     let logger = EventLogger::new(state, &spec.session_id);
@@ -891,6 +900,71 @@ mod tests {
             "session_start must carry reasoning_effort=null when unset: {session_start}"
         );
         assert!(events.iter().any(|e| e["type"] == "final"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression: a task cancelled while its worker is still booting (before
+    /// the Executing stamp) must NOT be resurrected to `executing` by the
+    /// worker. The worker must observe the terminal `cancelled` record, release
+    /// its slot, and exit — leaving the record terminal so the Trace UI never
+    /// shows it as a live QUEUED/executing session again.
+    #[tokio::test]
+    async fn run_job_never_resurrects_a_cancelled_task() {
+        let (state, dir) = tmp_state();
+        let registry = TaskRegistry::new(&state);
+
+        let task_id = registry
+            .create("cancel race", dir.to_str().unwrap(), "sess_cancel_race")
+            .await
+            .unwrap();
+
+        // Cancel before the worker ever starts (simulating a cancel that lands
+        // during boot / slot wait).
+        let rec = registry
+            .cancel(&task_id, Some("Cancelled by request.".into()))
+            .await
+            .unwrap();
+        assert_eq!(rec.status, TaskStatus::Cancelled);
+
+        let spec = JobSpec {
+            task_id: task_id.clone(),
+            prompt: "cancel race".to_string(),
+            cwd: dir.to_str().unwrap().to_string(),
+            session_id: "sess_cancel_race".to_string(),
+            reasoning_effort: None,
+            extensions: None,
+            skills: None,
+            test_command: None,
+            turns_budget: Some(10),
+            timeout_ms: None,
+        };
+
+        // A session that would complete instantly if the worker ran at all.
+        let engine = ScriptedEngine {
+            responses: tokio::sync::Mutex::new(VecDeque::from(vec![finish_completion(
+                "should never run",
+            )])),
+        };
+
+        let loaded = crate::config::load().expect("load default config");
+        let mut config = loaded.config;
+        config.state_dir = dir.clone();
+
+        let err = run_job_with_engine(&spec, &state, &config, &engine)
+            .await
+            .expect_err("a cancelled task must not execute");
+        assert!(
+            err.contains("cancelled"),
+            "worker must exit with a cancel explanation, got: {err}"
+        );
+
+        // The record must still be terminal `cancelled` with `ended_at` — never
+        // resurrected to executing/completed.
+        let rec = registry.get(&task_id).await.unwrap();
+        assert_eq!(rec.status, TaskStatus::Cancelled);
+        assert!(rec.ended_at.is_some());
+        assert_eq!(rec.reason.as_deref(), Some("Cancelled by request."));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1309,7 +1383,6 @@ mod tests {
         config.state_dir = dir.clone();
         config.base_url = Some(format!("http://127.0.0.1:{closed_port}/v1"));
         config.model = Some("test-model".to_string());
-        config.engine_type = Some("vllm".to_string());
 
         let engine = ScriptedEngine {
             responses: tokio::sync::Mutex::new(VecDeque::new()),

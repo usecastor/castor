@@ -5,12 +5,12 @@
 //! single-concern spec or fails fast on a monolithic multi-subsystem
 //! dispatch. It never injects advisory text into the worker prompt.
 //!
-//! The probe comes in two shapes, and they are intentionally not comparable in
-//! latency: the vLLM path is a single-token guided_choice completion pass,
-//! while the llama.cpp path is a schema-constrained JSON chat decode, whose
-//! duration scales with decode speed on CPU models. Both shapes share one
-//! request-builder / verdict-decoder core ([`probe_request`],
-//! [`decode_verdict`]) so the decision rule stays DRY and engine-agnostic.
+//! The probe is one universal OpenAI-standard shape on
+//! `/v1/chat/completions`: a strict `response_format: { type: "json_schema",
+//! json_schema: { ... } }` schema-constrained decode with `max_tokens: 128`,
+//! `reasoning_effort: "none"`, `logprobs: true`, and `top_logprobs: 20`. The
+//! verdict is decoded from the JSON `verdict` field; the calibrated log-odds
+//! margin is scored from the verdict token's `top_logprobs` when present.
 
 use serde_json::json;
 
@@ -77,33 +77,11 @@ impl DgiVerdict {
     }
 }
 
-/// Turn the probe's first decoded token into a verdict (used only when an
-/// endpoint does not return `top_logprobs`). Rejects empty or unrecognized
-/// text rather than silently admitting.
-fn verdict_from_text(token: &str) -> Result<DgiVerdict, String> {
-    let trimmed = token.trim();
-    if trimmed.is_empty() {
-        return Err("DGI probe returned empty completion text".into());
-    }
-    if is_choice_prefix(trimmed, VERDICT_ADMIT, 2) {
-        Ok(DgiVerdict::Admit)
-    } else if is_choice_prefix(trimmed, VERDICT_OVERLOADED, 2) {
-        Ok(DgiVerdict::Reject(vec![
-            "Model-classified monolithic multi-subsystem dispatch (OVERLOADED)".to_string(),
-        ]))
-    } else {
-        Err(format!("unexpected DGI probe completion text: {trimmed:?}"))
-    }
-}
-
-/// Returns `true` when `token` is a non-empty case-normalized prefix of `target`
-/// of at least `min_len` characters (ignoring leading/trailing whitespace and quotes).
-fn is_choice_prefix(token: &str, target: &str, min_len: usize) -> bool {
+/// Returns `true` when `token` is a non-empty case-normalized prefix of
+/// `target` (ignoring leading/trailing whitespace and quotes).
+fn is_choice_prefix(token: &str, target: &str) -> bool {
     let t = token.trim().trim_matches('"');
-    if t.len() >= min_len && target.len() >= t.len() && target[..t.len()].eq_ignore_ascii_case(t) {
-        return true;
-    }
-    t.eq_ignore_ascii_case(target)
+    !t.is_empty() && target.len() >= t.len() && target[..t.len()].eq_ignore_ascii_case(t)
 }
 
 fn logsumexp(a: Option<f64>, b: f64) -> f64 {
@@ -116,43 +94,30 @@ fn logsumexp(a: Option<f64>, b: f64) -> f64 {
     }
 }
 
-/// Extract `(token, logprob)` pairs from either `/v1/completions` map format
-/// (`{"AD": -0.01, "OVER": -5.3, ...}`) or Chat Completions array format
-/// (`[{"token": " ADMIT", "logprob": -0.01}, ...]`).
-fn extract_top_logprobs(top_logprobs: &serde_json::Value) -> Option<Vec<(String, f64)>> {
-    if let Some(obj) = top_logprobs.as_object() {
-        let pairs: Vec<(String, f64)> = obj
-            .iter()
-            .filter_map(|(k, v)| v.as_f64().map(|lp| (k.clone(), lp)))
-            .collect();
-        return if pairs.is_empty() { None } else { Some(pairs) };
-    }
-    if let Some(arr) = top_logprobs.as_array() {
-        let pairs: Vec<(String, f64)> = arr
-            .iter()
-            .filter_map(|e| {
-                let tok = e.get("token")?.as_str()?.to_string();
-                let lp = e.get("logprob")?.as_f64()?;
-                Some((tok, lp))
-            })
-            .collect();
-        return if pairs.is_empty() { None } else { Some(pairs) };
-    }
-    None
-}
-
 /// Binary log-odds decision rule: `delta_z = logP(OVERLOADED) - logP(ADMIT)`
-/// measured on the probe's first token. Reject when `delta_z > reject_margin`;
-/// otherwise admit. Supports multi-token BPE first-token prefixes
-/// (`AD`/`OVER`) via `logsumexp`, and handles one-sided top-K truncation using
-/// `min(top_logprobs)` as a strict upper bound when the losing choice falls
-/// outside top-K.
-fn verdict_and_margin_from_logprobs(
+/// measured on the verdict token's `top_logprobs`. Reject when
+/// `delta_z > reject_margin`; otherwise admit. Supports multi-token BPE
+/// prefixes (`AD`/`OVER`) via `logsumexp`, and handles one-sided top-K
+/// truncation using `min(top_logprobs)` as a strict upper bound when the
+/// losing choice falls outside top-K.
+fn verdict_and_margin_from_top_logprobs(
     top_logprobs: &serde_json::Value,
     reject_margin: f64,
 ) -> Result<(DgiVerdict, f64), String> {
-    let pairs = extract_top_logprobs(top_logprobs)
-        .ok_or_else(|| "top_logprobs empty or unrecognized format".to_string())?;
+    let Some(arr) = top_logprobs.as_array() else {
+        return Err("top_logprobs empty or unrecognized format".to_string());
+    };
+    let pairs: Vec<(String, f64)> = arr
+        .iter()
+        .filter_map(|e| {
+            let tok = e.get("token")?.as_str()?.to_string();
+            let lp = e.get("logprob")?.as_f64()?;
+            Some((tok, lp))
+        })
+        .collect();
+    if pairs.is_empty() {
+        return Err("top_logprobs empty".to_string());
+    }
 
     let mut p_admit: Option<f64> = None;
     let mut p_over: Option<f64> = None;
@@ -160,9 +125,6 @@ fn verdict_and_margin_from_logprobs(
 
     for (tok, lp) in &pairs {
         floor_lp = floor_lp.min(*lp);
-        // Restrict prefix pooling to canonical uppercase BPE prefixes (`AD`/`ADM`/`ADMIT`,
-        // `OVER`/`OVERLOADED`) so stray lowercase/partial tokens don't skew logsumexp; fall
-        // back to case-insensitive match only if exact-case yielded nothing.
         let t = tok.trim().trim_matches('"');
         if t.len() >= 2 && VERDICT_ADMIT.starts_with(t) {
             p_admit = Some(logsumexp(p_admit, *lp));
@@ -173,9 +135,9 @@ fn verdict_and_margin_from_logprobs(
 
     if p_admit.is_none() || p_over.is_none() {
         for (tok, lp) in &pairs {
-            if p_admit.is_none() && is_choice_prefix(tok, VERDICT_ADMIT, 2) {
+            if p_admit.is_none() && is_choice_prefix(tok, VERDICT_ADMIT) {
                 p_admit = Some(logsumexp(p_admit, *lp));
-            } else if p_over.is_none() && is_choice_prefix(tok, VERDICT_OVERLOADED, 2) {
+            } else if p_over.is_none() && is_choice_prefix(tok, VERDICT_OVERLOADED) {
                 p_over = Some(logsumexp(p_over, *lp));
             }
         }
@@ -228,98 +190,13 @@ fn verdict_from_logprobs(
     top_logprobs: &serde_json::Value,
     reject_margin: f64,
 ) -> Result<DgiVerdict, String> {
-    verdict_and_margin_from_logprobs(top_logprobs, reject_margin).map(|(v, _)| v)
-}
-
-/// Parse the probe response: log-odds margin when `top_logprobs` is present,
-/// decoded text otherwise.
-fn decode_verdict_with_margin(
-    val: &serde_json::Value,
-    reject_margin: f64,
-) -> Result<(DgiVerdict, Option<f64>), String> {
-    let choice = &val["choices"][0];
-    if let Some(lps) = choice["logprobs"]["top_logprobs"].as_array() {
-        let first = lps.first().ok_or("empty top_logprobs")?;
-        verdict_and_margin_from_logprobs(first, reject_margin).map(|(v, m)| (v, Some(m)))
-    } else {
-        let text = choice["text"].as_str().unwrap_or("");
-        verdict_from_text(text).map(|v| (v, None))
-    }
-}
-
-#[cfg(test)]
-fn decode_verdict(val: &serde_json::Value, reject_margin: f64) -> Result<DgiVerdict, String> {
-    decode_verdict_with_margin(val, reject_margin).map(|(v, _)| v)
-}
-
-/// The one request builder for both probe shapes (the only DRY seam):
-/// the guided-choice completion body or the schema-constrained chat body.
-fn probe_request(
-    probe_shape: crate::engine::backend::ProbeShape,
-    model: &str,
-    prompt: &str,
-) -> serde_json::Value {
-    match probe_shape {
-        crate::engine::backend::ProbeShape::GuidedChoiceCompletion => json!({
-            "model": model,
-            "prompt": format!(
-                "\u{3c}|im_start|\u{3e}system\n{CLASSIFY_RUBRIC}Answer with only ADMIT or OVERLOADED.\u{3c}|im_end|\u{3e}\n\u{3c}|im_start|\u{3e}user\n{prompt}\u{3c}|im_end|\u{3e}\n\u{3c}|im_start|\u{3e}assistant\n\u{3c}think\u{3e}\n\u{3c}/think\u{3e}\n"
-            ),
-            "max_tokens": 1,
-            "temperature": 0.0,
-            "logprobs": 20,
-            "guided_choice": [VERDICT_ADMIT, VERDICT_OVERLOADED],
-        }),
-        crate::engine::backend::ProbeShape::JsonSchemaChat => json!({
-            "model": model,
-            "messages": [
-                {"role": "system", "content": format!("{CLASSIFY_RUBRIC}Return only JSON with a verdict field.")},
-                {"role": "user", "content": prompt}
-            ],
-            "stream": false,
-            "temperature": 0.0,
-            "max_tokens": 128,
-            "reasoning_effort": "none",
-            "logprobs": true,
-            "top_logprobs": 20,
-            "response_format": {"type": "json_object", "schema": {
-                "type": "object", "properties": {"verdict": {"type": "string", "enum": [VERDICT_ADMIT, VERDICT_OVERLOADED]}},
-                "required": ["verdict"], "additionalProperties": false
-            }}
-        }),
-        crate::engine::backend::ProbeShape::OpenAiJsonSchemaChat => json!({
-            "model": model,
-            "messages": [
-                {"role": "system", "content": format!("{CLASSIFY_RUBRIC}Return only JSON with a verdict field.")},
-                {"role": "user", "content": prompt}
-            ],
-            "stream": false,
-            "temperature": 0.0,
-            "max_tokens": 128,
-            "reasoning_effort": "none",
-            "logprobs": true,
-            "top_logprobs": 20,
-            "response_format": {
-                "type": "json_schema",
-                "json_schema": {
-                    "name": "dgi_verdict",
-                    "strict": true,
-                    "schema": {
-                        "type": "object",
-                        "properties": {"verdict": {"type": "string", "enum": [VERDICT_ADMIT, VERDICT_OVERLOADED]}},
-                        "required": ["verdict"],
-                        "additionalProperties": false
-                    }
-                }
-            }
-        }),
-    }
+    verdict_and_margin_from_top_logprobs(top_logprobs, reject_margin).map(|(v, _)| v)
 }
 
 /// Extract a calibrated log-odds verdict from `choices[0].logprobs.content`
-/// on Chat Completions (`JsonSchemaChat`) responses. Locates the token step
-/// where the verdict value (`ADMIT` / `OVERLOADED`) begins and feeds its
-/// quote-trimmed `top_logprobs` array into [`verdict_from_logprobs`].
+/// on Chat Completions responses. Locates the token step where the verdict
+/// value (`ADMIT` / `OVERLOADED`) begins and feeds its quote-trimmed
+/// `top_logprobs` array into [`verdict_and_margin_from_top_logprobs`].
 fn decode_chat_logprobs_with_margin(
     choice: &serde_json::Value,
     reject_margin: f64,
@@ -336,7 +213,7 @@ fn decode_chat_logprobs_with_margin(
                 return false;
             };
             let t = normalize(tok);
-            is_choice_prefix(t, VERDICT_ADMIT, 2) || is_choice_prefix(t, VERDICT_OVERLOADED, 2)
+            is_choice_prefix(t, VERDICT_ADMIT) || is_choice_prefix(t, VERDICT_OVERLOADED)
         })
         .or_else(|| {
             steps.iter().find(|step| {
@@ -348,80 +225,95 @@ fn decode_chat_logprobs_with_margin(
         })?;
 
     let top_lps = verdict_step.get("top_logprobs")?.as_array()?;
-    let normalized_lps: Vec<serde_json::Value> = top_lps
-        .iter()
-        .filter_map(|entry| {
-            let tok = entry.get("token")?.as_str()?;
-            let lp = entry.get("logprob")?.as_f64()?;
-            Some(json!({
-                "token": normalize(tok),
-                "logprob": lp,
-            }))
-        })
-        .collect();
-    if normalized_lps.is_empty() {
+    if top_lps.is_empty() {
         return None;
     }
-    verdict_and_margin_from_logprobs(&serde_json::Value::Array(normalized_lps), reject_margin).ok()
+    verdict_and_margin_from_top_logprobs(
+        &serde_json::Value::Array(top_lps.clone()),
+        reject_margin,
+    )
+    .ok()
 }
 
-/// Decode the probe response for either shape: the guided-choice shape reads
-/// the first decoded token (with a logprobs margin when available); the chat
-/// shape validates the JSON verdict field and scores `choices[0].logprobs.content`
-/// when present, falling back to the discrete JSON verdict when omitted.
+/// The one universal probe request builder: an OpenAI-standard chat
+/// completion with a strict `json_schema` response format.
+fn probe_request(model: &str, prompt: &str) -> serde_json::Value {
+    json!({
+        "model": model,
+        "messages": [
+            {"role": "system", "content": format!("{CLASSIFY_RUBRIC}Return only JSON with a verdict field.")},
+            {"role": "user", "content": prompt}
+        ],
+        "stream": false,
+        "temperature": 0.0,
+        "max_tokens": 128,
+        "reasoning_effort": "none",
+        "logprobs": true,
+        "top_logprobs": 20,
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "dgi_verdict",
+                "strict": true,
+                "schema": {
+                    "type": "object",
+                    "properties": {"verdict": {"type": "string", "enum": [VERDICT_ADMIT, VERDICT_OVERLOADED]}},
+                    "required": ["verdict"],
+                    "additionalProperties": false
+                }
+            }
+        }
+    })
+}
+
+/// Decode the probe response: validate the schema-constrained JSON verdict
+/// field and score `choices[0].logprobs.content` when present, falling back
+/// to the discrete JSON verdict when the margin cannot be computed.
 fn decode_probe_response_with_margin(
-    probe_shape: crate::engine::backend::ProbeShape,
     val: &serde_json::Value,
     reject_margin: f64,
 ) -> Result<(DgiVerdict, Option<f64>), String> {
-    match probe_shape {
-        crate::engine::backend::ProbeShape::GuidedChoiceCompletion => {
-            decode_verdict_with_margin(val, reject_margin)
-        }
-        crate::engine::backend::ProbeShape::JsonSchemaChat
-        | crate::engine::backend::ProbeShape::OpenAiJsonSchemaChat => {
-            let choice = &val["choices"][0];
-            if choice["finish_reason"] == "length" {
-                return Err("dispatch gate response exceeded its token limit".into());
-            }
-            let content = choice["message"]["content"]
-                .as_str()
-                .ok_or("missing dispatch gate content")?;
-            #[derive(serde::Deserialize)]
-            struct ProbeVerdict {
-                verdict: String,
-            }
-            let verdict: ProbeVerdict = serde_json::from_str(content)
-                .map_err(|e| format!("malformed dispatch gate verdict: {e}"))?;
-            let discrete = match verdict.verdict.as_str() {
-                "ADMIT" => DgiVerdict::Admit,
-                "OVERLOADED" => DgiVerdict::Reject(vec![
-                    "Model-classified monolithic multi-subsystem dispatch (OVERLOADED)".into(),
-                ]),
-                _ => return Err("dispatch gate verdict must be ADMIT or OVERLOADED".into()),
-            };
-            Ok(
-                match decode_chat_logprobs_with_margin(choice, reject_margin) {
-                    Some((v, m)) => (v, Some(m)),
-                    None => (discrete, None),
-                },
-            )
-        }
+    let choice = &val["choices"][0];
+    if choice["finish_reason"] == "length" {
+        return Err("dispatch gate response exceeded its token limit".into());
     }
+    let content = choice["message"]["content"]
+        .as_str()
+        .ok_or("missing dispatch gate content")?;
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ProbeVerdict {
+        verdict: String,
+    }
+    let verdict: ProbeVerdict = serde_json::from_str(content)
+        .map_err(|e| format!("malformed dispatch gate verdict: {e}"))?;
+    let discrete = match verdict.verdict.as_str() {
+        "ADMIT" => DgiVerdict::Admit,
+        "OVERLOADED" => DgiVerdict::Reject(vec![
+            "Model-classified monolithic multi-subsystem dispatch (OVERLOADED)".into(),
+        ]),
+        _ => return Err("dispatch gate verdict must be ADMIT or OVERLOADED".into()),
+    };
+    Ok(
+        match decode_chat_logprobs_with_margin(choice, reject_margin) {
+            Some((v, m)) => (v, Some(m)),
+            None => (discrete, None),
+        },
+    )
 }
 
 fn decode_probe_response(
-    probe_shape: crate::engine::backend::ProbeShape,
     val: &serde_json::Value,
     reject_margin: f64,
 ) -> Result<DgiVerdict, String> {
-    decode_probe_response_with_margin(probe_shape, val, reject_margin).map(|(v, _)| v)
+    decode_probe_response_with_margin(val, reject_margin).map(|(v, _)| v)
 }
 
-/// Query the serving engine for a single-token logit probe.
+/// Query the serving engine for a schema-constrained chat verdict probe.
 ///
-/// Uses the vLLM guided_choice completion format with a one-token output
-/// budget and `logprobs: 2` so the verdict is a calibrated log-odds margin.
+/// Uses the universal OpenAI `/v1/chat/completions` shape with a strict
+/// `json_schema` response format so the verdict is a calibrated log-odds
+/// margin when the endpoint returns `top_logprobs`.
 pub async fn evaluate_model_probe(
     base_url: &str,
     model: &str,
@@ -429,12 +321,8 @@ pub async fn evaluate_model_probe(
     reject_margin: f64,
     http: &reqwest::Client,
 ) -> Result<DgiVerdict, String> {
-    let url = format!("{}/completions", base_url.trim_end_matches('/'));
-    let req_body = probe_request(
-        crate::engine::backend::ProbeShape::GuidedChoiceCompletion,
-        model,
-        prompt,
-    );
+    let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+    let req_body = probe_request(model, prompt);
     let resp = http
         .post(&url)
         .json(&req_body)
@@ -451,30 +339,20 @@ pub async fn evaluate_model_probe(
         .json()
         .await
         .map_err(|e| format!("malformed JSON response from {url}: {e}"))?;
-    decode_probe_response(
-        crate::engine::backend::ProbeShape::GuidedChoiceCompletion,
-        &val,
-        reject_margin,
-    )
+    decode_probe_response(&val, reject_margin)
 }
 
-/// Query the configured serving engine using its capability-selected probe
-/// format, returning both the binary verdict and raw log-odds margin for telemetry.
+/// Query the configured serving engine with the universal OpenAI-standard
+/// probe, returning both the binary verdict and raw log-odds margin for telemetry.
 pub async fn evaluate_configured_model_probe_with_metrics(
     config: &crate::config::Config,
     prompt: &str,
     http: &reqwest::Client,
 ) -> Result<DgiEvaluation, String> {
-    use crate::engine::backend::{Backend, ProbeShape, api_url};
+    use crate::engine::backend::api_url;
     let model = config.model.as_deref().ok_or("missing model in config")?;
-    let shape = Backend::from_config(config).probe_shape();
-    let url = match shape {
-        ProbeShape::GuidedChoiceCompletion => api_url(config, "completions")?,
-        ProbeShape::JsonSchemaChat | ProbeShape::OpenAiJsonSchemaChat => {
-            api_url(config, "chat/completions")?
-        }
-    };
-    let payload = probe_request(shape, model, prompt);
+    let url = api_url(config, "chat/completions")?;
+    let payload = probe_request(model, prompt);
 
     let mut attempt = 0;
     loop {
@@ -502,7 +380,7 @@ pub async fn evaluate_configured_model_probe_with_metrics(
                 let val: serde_json::Value = serde_json::from_str(&body)
                     .map_err(|e| format!("malformed probe response: {e}"))?;
                 let (verdict, margin) =
-                    decode_probe_response_with_margin(shape, &val, config.dgi_reject_margin)?;
+                    decode_probe_response_with_margin(&val, config.dgi_reject_margin)?;
                 return Ok(DgiEvaluation {
                     verdict,
                     margin,
@@ -519,8 +397,8 @@ pub async fn evaluate_configured_model_probe_with_metrics(
     }
 }
 
-/// Query the configured serving engine using its capability-selected probe
-/// format, retrying once on transient socket/5xx blips before failing fast.
+/// Query the configured serving engine with the universal OpenAI-standard
+/// probe, retrying once on transient socket/5xx blips before failing fast.
 pub async fn evaluate_configured_model_probe(
     config: &crate::config::Config,
     prompt: &str,
@@ -559,52 +437,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn vllm_completions_map_top_logprobs_decodes_bpe_prefixes() {
-        let top = json!({
-            "AD": -0.0081,
-            "ADM": -5.88,
-            "ad": -6.38,
-            "OVER": -5.3831
-        });
+    fn top_logprobs_decodes_bpe_prefixes() {
+        let top = json!([
+            {"token": "AD", "logprob": -0.0081},
+            {"token": "ADM", "logprob": -5.88},
+            {"token": "ad", "logprob": -6.38},
+            {"token": "OVER", "logprob": -5.3831}
+        ]);
         assert_eq!(verdict_from_logprobs(&top, 1.5).unwrap(), DgiVerdict::Admit);
 
-        let top_mon = json!({
-            "OVER": -0.1,
-            "AD": -2.5
-        });
+        let top_mon = json!([
+            {"token": "OVER", "logprob": -0.1},
+            {"token": "AD", "logprob": -2.5}
+        ]);
         assert!(verdict_from_logprobs(&top_mon, 1.5).unwrap().is_reject());
     }
 
     #[test]
-    fn vllm_completions_one_sided_top_logprobs_bounds_missing_choice() {
+    fn one_sided_top_logprobs_bounds_missing_choice() {
         // Only AD appeared in top-20; floor is -7.13 -> margin <= -7.12 < -1.5 -> Admit.
-        let top = json!({
-            "AD": -0.0075,
-            "ADM": -5.88,
-            "The": -7.13
-        });
+        let top = json!([
+            {"token": "AD", "logprob": -0.0075},
+            {"token": "ADM", "logprob": -5.88},
+            {"token": "The", "logprob": -7.13}
+        ]);
         assert_eq!(verdict_from_logprobs(&top, 1.5).unwrap(), DgiVerdict::Admit);
 
         // Only OVER appeared in top-20; floor is -6.0 -> margin >= 5.9 > 1.5 -> Reject.
-        let top_over = json!({
-            "OVER": -0.1,
-            "The": -6.0
-        });
+        let top_over = json!([
+            {"token": "OVER", "logprob": -0.1},
+            {"token": "The", "logprob": -6.0}
+        ]);
         assert!(verdict_from_logprobs(&top_over, 1.5).unwrap().is_reject());
-    }
-
-    #[test]
-    fn text_fallback_rejects_empty_or_garbage_output() {
-        assert!(verdict_from_text("").is_err());
-        assert!(verdict_from_text("hello world").is_err());
-        assert_eq!(verdict_from_text("AD").unwrap(), DgiVerdict::Admit);
-        assert!(verdict_from_text("OVER").unwrap().is_reject());
     }
 
     #[test]
     fn logprob_margin_rejects_overloaded() {
         // OVERLOADED logprob -0.2 is less negative (more probable) than ADMIT -3.0.
-        // delta_z = logP(OVERLOADED) - logP(ADMIT) = -0.2 - (-3.0) = 2.8 > 1.5 → REJECT.
+        // delta_z = logP(OVERLOADED) - logP(ADMIT) = -0.2 - (-3.0) = 2.8 > 1.5 -> REJECT.
         let top = json!([
             {"token": " ADMIT", "logprob": -3.0},
             {"token": " OVERLOADED", "logprob": -0.2}
@@ -615,7 +485,7 @@ mod tests {
     #[test]
     fn logprob_margin_admits_when_admit_dominant() {
         // ADMIT logprob -0.1 is more probable than OVERLOADED -2.0.
-        // delta_z = -2.0 - (-0.1) = -1.9. Not > 1.5, |−1.9| > 1.5 → Admit.
+        // delta_z = -2.0 - (-0.1) = -1.9. Not > 1.5 -> Admit.
         let top = json!([
             {"token": " ADMIT", "logprob": -0.1},
             {"token": " OVERLOADED", "logprob": -2.0}
@@ -625,25 +495,25 @@ mod tests {
 
     #[test]
     fn logprob_margin_is_binary() {
-        // Near-tie: delta_z = -0.7 - (-0.5) = -0.2 < 1.5 → Admit (binary rule).
+        // Near-tie: delta_z = -0.7 - (-0.5) = -0.2 < 1.5 -> Admit (binary rule).
         let top = json!([
             {"token": " ADMIT", "logprob": -0.5},
             {"token": " OVERLOADED", "logprob": -0.7}
         ]);
         assert_eq!(verdict_from_logprobs(&top, 1.5).unwrap(), DgiVerdict::Admit);
-        // Strong ADMIT: delta_z = -1.5 - 0.0 = -1.5 < 1.5 → Admit.
+        // Strong ADMIT: delta_z = -1.5 - 0.0 = -1.5 < 1.5 -> Admit.
         let top = json!([
             {"token": " ADMIT", "logprob": 0.0},
             {"token": " OVERLOADED", "logprob": -1.5}
         ]);
         assert_eq!(verdict_from_logprobs(&top, 1.5).unwrap(), DgiVerdict::Admit);
-        // Mildly overloaded below reject_margin: delta_z = -0.2 - (-1.0) = 0.8 <= 1.5 → Admit.
+        // Mildly overloaded below reject_margin: delta_z = -0.2 - (-1.0) = 0.8 <= 1.5 -> Admit.
         let top = json!([
             {"token": " ADMIT", "logprob": -1.0},
             {"token": " OVERLOADED", "logprob": -0.2}
         ]);
         assert_eq!(verdict_from_logprobs(&top, 1.5).unwrap(), DgiVerdict::Admit);
-        // Just past: delta_z = 1.6 - 0.0 = 1.6 > 1.5 → Reject.
+        // Just past: delta_z = 1.6 - 0.0 = 1.6 > 1.5 -> Reject.
         let top = json!([
             {"token": " ADMIT", "logprob": -1.6},
             {"token": " OVERLOADED", "logprob": 0.0}
@@ -655,14 +525,6 @@ mod tests {
     fn logprobs_missing_both_choices_errors() {
         let top = json!([{"token": " FOO", "logprob": -0.5}]);
         assert!(verdict_from_logprobs(&top, 1.5).is_err());
-    }
-
-    #[test]
-    fn decode_verdict_falls_back_to_text_without_logprobs() {
-        let val = json!({"choices": [{"text": "ADMIT", "finish_reason": "stop"}]});
-        assert_eq!(decode_verdict(&val, 1.5).unwrap(), DgiVerdict::Admit);
-        let val = json!({"choices": [{"text": "OVERLOADED", "finish_reason": "stop"}]});
-        assert!(decode_verdict(&val, 1.5).unwrap().is_reject());
     }
 
     #[test]
@@ -722,11 +584,11 @@ mod tests {
 
     #[test]
     fn zero_margin_rejects_whenever_overloaded_beats_admit() {
-        let top = json!({
-            "OVER": -0.2882,
-            "AD": -1.5382,
-            "ADM": -3.5382
-        });
+        let top = json!([
+            {"token": "OVER", "logprob": -0.2882},
+            {"token": "AD", "logprob": -1.5382},
+            {"token": "ADM", "logprob": -3.5382}
+        ]);
         assert!(verdict_from_logprobs(&top, 0.0).unwrap().is_reject());
         assert_eq!(verdict_from_logprobs(&top, 1.2).unwrap(), DgiVerdict::Admit);
     }
@@ -737,7 +599,7 @@ mod tests {
         use axum::routing::post;
 
         let app = Router::new().route(
-            "/completions",
+            "/v1/chat/completions",
             post(move |_body: Json<serde_json::Value>| {
                 let r = response.clone();
                 async move { Json(r) }
@@ -748,13 +610,16 @@ mod tests {
         tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
-        (format!("http://{addr}"), reqwest::Client::new())
+        (format!("http://{addr}/v1"), reqwest::Client::new())
     }
 
     #[tokio::test]
     async fn model_probe_rejects_on_overloaded() {
         let (base_url, http) = probe_server(json!({
-            "choices": [{"text": "OVERLOADED", "finish_reason": "stop"}]
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {"content": "{\"verdict\":\"OVERLOADED\"}"}
+            }]
         }))
         .await;
         let verdict = evaluate_model_probe(&base_url, "test-model", "mega task", 1.5, &http)
@@ -766,7 +631,10 @@ mod tests {
     #[tokio::test]
     async fn model_probe_admits_on_admissible() {
         let (base_url, http) = probe_server(json!({
-            "choices": [{"text": "ADMIT", "finish_reason": "stop"}]
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {"content": "{\"verdict\":\"ADMIT\"}"}
+            }]
         }))
         .await;
         let verdict = evaluate_model_probe(&base_url, "test-model", "single slice", 1.5, &http)
@@ -777,16 +645,17 @@ mod tests {
 
     #[tokio::test]
     async fn model_probe_requests_logprobs_and_decodes_margin() {
-        // logprobs present: the decoded text says ADMIT and the margin
-        // delta_z = -0.6 - (-0.5) = -0.1 < 1.5 → Admit.
+        // logprobs present: the margin delta_z = -0.6 - (-0.5) = -0.1 < 1.5 -> Admit.
         let (base_url, http) = probe_server(json!({
             "choices": [{
-                "text": "ADMIT",
                 "finish_reason": "stop",
-                "logprobs": {"top_logprobs": [[
-                    {"token": " ADMIT", "logprob": -0.5},
-                    {"token": " OVERLOADED", "logprob": -0.6}
-                ]]}
+                "message": {"content": "{\"verdict\":\"ADMIT\"}"},
+                "logprobs": {"content": [
+                    {"token": "ADMIT", "logprob": -0.5, "top_logprobs": [
+                        {"token": "ADMIT", "logprob": -0.5},
+                        {"token": "OVERLOADED", "logprob": -0.6}
+                    ]}
+                ]}
             }]
         }))
         .await;
@@ -797,18 +666,19 @@ mod tests {
     }
 
     #[test]
-    fn guided_choice_probe_request_uses_integer_logprobs_without_chat_top_logprobs() {
-        let req = probe_request(
-            crate::engine::backend::ProbeShape::GuidedChoiceCompletion,
-            "qwen3.8-27b",
-            "fix bug",
+    fn probe_request_uses_openai_standard_json_schema_contract() {
+        let req = probe_request("qwen3.8-27b", "fix bug");
+        assert_eq!(req["response_format"]["type"], json!("json_schema"));
+        assert_eq!(req["response_format"]["json_schema"]["name"], json!("dgi_verdict"));
+        assert_eq!(req["response_format"]["json_schema"]["strict"], json!(true));
+        assert_eq!(req["max_tokens"], json!(128));
+        assert_eq!(req["reasoning_effort"], json!("none"));
+        assert_eq!(req["logprobs"], json!(true));
+        assert_eq!(req["top_logprobs"], json!(20));
+        assert_eq!(
+            req["response_format"]["json_schema"]["schema"]["properties"]["verdict"]["enum"],
+            json!(["ADMIT", "OVERLOADED"])
         );
-        assert_eq!(req["logprobs"].as_u64(), Some(20));
-        assert!(
-            req.get("top_logprobs").is_none(),
-            "completions endpoint must not receive chat-only top_logprobs field"
-        );
-        assert_eq!(req["guided_choice"], json!(["ADMIT", "OVERLOADED"]));
     }
 
     /// Fixture-integrity test for the DGI calibration anchors in
@@ -881,10 +751,10 @@ mod tests {
 
     #[test]
     fn single_char_first_token_fallback_decodes_when_no_multi_char_match() {
-        let top = json!({
-            "A": -0.05,
-            "O": -4.0
-        });
+        let top = json!([
+            {"token": "A", "logprob": -0.05},
+            {"token": "O", "logprob": -4.0}
+        ]);
         assert_eq!(verdict_from_logprobs(&top, 1.5).unwrap(), DgiVerdict::Admit);
     }
 
@@ -901,7 +771,7 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_ref = calls.clone();
         let app = Router::new().route(
-            "/v1/completions",
+            "/v1/chat/completions",
             post(move || {
                 let c = calls_ref.fetch_add(1, Ordering::SeqCst);
                 async move {
@@ -910,9 +780,8 @@ mod tests {
                     } else {
                         Json(json!({
                             "choices": [{
-                                "text": "AD",
-                                "finish_reason": "length",
-                                "logprobs": {"top_logprobs": [{"AD": -0.01, "OVER": -4.5}]}
+                                "finish_reason": "stop",
+                                "message": {"content": "{\"verdict\":\"ADMIT\"}"}
                             }]
                         }))
                         .into_response()
@@ -930,7 +799,6 @@ mod tests {
         let mut cfg = loaded.config;
         cfg.base_url = Some(format!("http://{addr}/v1"));
         cfg.model = Some("qwen3.8-27b".into());
-        cfg.engine_type = Some("vllm".into());
 
         let verdict = evaluate_configured_model_probe(&cfg, "fix bug", &reqwest::Client::new())
             .await
@@ -940,15 +808,38 @@ mod tests {
     }
 
     #[test]
-    fn json_schema_chat_probe_requests_logprobs_and_decodes_binary() {
-        let req = probe_request(
-            crate::engine::backend::ProbeShape::JsonSchemaChat,
-            "Ternary-Bonsai-2-9B-Q2_0",
-            "refactor subsystem",
-        );
-        assert_eq!(req["logprobs"], json!(true));
-        assert_eq!(req["top_logprobs"], json!(20));
+    fn probe_decodes_binary_verdict_and_rejects_extra_fields() {
+        // The strict `json_schema` contract allows no extra fields: a verdict
+        // payload carrying them is a protocol violation and must error.
+        let chat_extra = json!({
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {"content": r#"{"verdict":"ADMIT","reason":"bounded"}"#}
+            }]
+        });
+        assert!(decode_probe_response(&chat_extra, 0.75).is_err());
 
+        // Discrete JSON verdict when logprobs are omitted.
+        let chat_no_lps = json!({
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {"content": r#"{"verdict":"ADMIT"}"#}
+            }]
+        });
+        assert_eq!(decode_probe_response(&chat_no_lps, 1.2).unwrap(), DgiVerdict::Admit);
+
+        // A length-truncated completion is a hard error.
+        let truncated = json!({
+            "choices": [{
+                "finish_reason": "length",
+                "message": {"content": r#"{"verdict":"AD"#}
+            }]
+        });
+        assert!(decode_probe_response(&truncated, 1.2).is_err());
+    }
+
+    #[test]
+    fn probe_logprob_margin_overrides_discrete_verdict() {
         // Near-tie in choices[0].logprobs.content (delta_z = -0.25 - (-0.50) = +0.25 <= 1.2) -> Admit.
         let chat_admit = json!({
             "choices": [{
@@ -969,15 +860,7 @@ mod tests {
             }]
         });
         // The logprob margin (0.25 <= 1.2) overrides the discrete JSON token -> Admit.
-        assert_eq!(
-            decode_probe_response(
-                crate::engine::backend::ProbeShape::JsonSchemaChat,
-                &chat_admit,
-                1.2,
-            )
-            .unwrap(),
-            DgiVerdict::Admit
-        );
+        assert_eq!(decode_probe_response(&chat_admit, 1.2).unwrap(), DgiVerdict::Admit);
 
         // Strong OVERLOADED margin (delta_z = -0.25 - (-1.583) = 1.333 > 1.2) -> Reject.
         let chat_reject = json!({
@@ -995,67 +878,6 @@ mod tests {
                 }
             }]
         });
-        assert!(
-            decode_probe_response(
-                crate::engine::backend::ProbeShape::JsonSchemaChat,
-                &chat_reject,
-                1.2,
-            )
-            .unwrap()
-            .is_reject()
-        );
-
-        // When logprobs are omitted, discrete JSON verdict fallback applies.
-        let chat_no_lps = json!({
-            "choices": [{
-                "finish_reason": "stop",
-                "message": {"content": r#"{"verdict":"ADMIT"}"#}
-            }]
-        });
-        assert_eq!(
-            decode_probe_response(
-                crate::engine::backend::ProbeShape::JsonSchemaChat,
-                &chat_no_lps,
-                1.2,
-            )
-            .unwrap(),
-            DgiVerdict::Admit
-        );
-    }
-
-    #[test]
-    fn openai_json_schema_chat_probe_uses_standard_schema_and_tolerates_extra_fields() {
-        let req = probe_request(
-            crate::engine::backend::ProbeShape::OpenAiJsonSchemaChat,
-            "qwen4-35b-a3b",
-            "audit logs",
-        );
-        assert_eq!(req["response_format"]["type"], json!("json_schema"));
-        assert_eq!(
-            req["response_format"]["json_schema"]["name"],
-            json!("dgi_verdict")
-        );
-        assert_eq!(
-            req["response_format"]["json_schema"]["strict"],
-            json!(true)
-        );
-        assert_eq!(req["max_tokens"], json!(128));
-        assert_eq!(req["reasoning_effort"], json!("none"));
-
-        let chat_extra = json!({
-            "choices": [{
-                "finish_reason": "stop",
-                "message": {"content": r#"{"verdict":"ADMIT","reason":"bounded"}"#}
-            }]
-        });
-        assert_eq!(
-            decode_probe_response(
-                crate::engine::backend::ProbeShape::OpenAiJsonSchemaChat,
-                &chat_extra,
-                0.75,
-            )
-            .unwrap(),
-            DgiVerdict::Admit
-        );
+        assert!(decode_probe_response(&chat_reject, 1.2).unwrap().is_reject());
     }
 }

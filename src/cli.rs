@@ -114,20 +114,6 @@ pub enum Command {
         /// Path to the JSON JobSpec file
         spec_path: String,
     },
-    /// (internal) persistent owner of a managed llama.cpp server
-    #[command(name = "__engine_supervisor", hide = true)]
-    __EngineSupervisor {
-        #[arg(long)]
-        state_dir: String,
-        #[arg(long)]
-        endpoint: String,
-        #[arg(long)]
-        model: String,
-        #[arg(long)]
-        launch_command: String,
-        #[arg(long)]
-        boot_timeout_ms: u64,
-    },
 }
 
 /// Current wall-clock time as epoch milliseconds.
@@ -155,17 +141,6 @@ pub async fn run_server(
     let lc = engine::EngineLifecycle::new(config, state);
     match action {
         "status" => {
-            if engine::backend::Backend::from_config(config) == engine::backend::Backend::LlamaCpp {
-                return match lc.readiness().await {
-                    Ok(()) => {
-                        let detected = lc.canary_model().await.unwrap_or_else(|| {
-                            config.model.clone().unwrap_or_else(|| "auto".into())
-                        });
-                        Ok((format!("healthy: model {detected} listed"), true))
-                    }
-                    Err(e) => Ok((format!("unhealthy: {e}"), false)),
-                };
-            }
             // Adaptive model resolution: `None` / `"auto"` binds to the
             // engine's single served model; an explicit value is validated
             // against `/v1/models`. `canary_model` returns the *same* detected
@@ -559,24 +534,6 @@ pub async fn run_with(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             println!("HELD");
             tokio::time::sleep(std::time::Duration::from_secs(hold_secs)).await;
             let _ = sem.release(&lease);
-        }
-        Command::__EngineSupervisor {
-            state_dir,
-            endpoint,
-            model,
-            launch_command,
-            boot_timeout_ms,
-        } => {
-            engine::supervisor::run(
-                state::StateDir::new(state_dir),
-                endpoint,
-                model,
-                launch_command,
-                std::env::var("CASTOR_SUPERVISOR_TOKEN")
-                    .map_err(|e| format!("missing supervisor control token: {e}"))?,
-                boot_timeout_ms,
-            )
-            .await?;
         }
         Command::__Worker { spec_path } => {
             let _ = tracing_subscriber::fmt()

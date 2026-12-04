@@ -55,7 +55,6 @@ dunce = "1.0"
 # Atomic persistence: `NamedTempFile::new_in` + fsync + rename for `atomic_write`.
 tempfile = "3"
 base64 = "0.23"
-getrandom = { version = "0.2", features = ["std"] }
 unicode-normalization = "0.1"
 infer = "0.16"
 content_inspector = "0.2.4"
@@ -72,7 +71,7 @@ mimalloc = { version = "0.1", default-features = false }
 landlock = "0.4"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_System_Threading", "Win32_Foundation", "Win32_System_JobObjects"] }
+windows-sys = { version = "0.61", features = ["Win32_System_Threading", "Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Console"] }
 
 [profile.release]
 opt-level = 3
