@@ -275,6 +275,7 @@ pub struct EngineClient {
     model: String,
     api_key: Option<String>,
     max_turn_reasoning_tokens: u32,
+    extra_body: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 impl EngineClient {
@@ -300,6 +301,7 @@ impl EngineClient {
             model,
             api_key: cfg.api_key.clone(),
             max_turn_reasoning_tokens: cfg.max_turn_reasoning_tokens,
+            extra_body: cfg.extra_body.clone(),
         })
     }
 
@@ -340,6 +342,15 @@ impl EngineClient {
             "messages": messages.iter().map(|m| m.to_json()).collect::<Vec<_>>(),
             "stream": stream,
         });
+        // Declarative pass-through: `extra_body` keys are merged at the top
+        // level without clobbering core `model` / `messages` / `stream`.
+        if let Some(extra) = self.extra_body.as_ref() {
+            for (key, value) in extra {
+                if !matches!(key.as_str(), "model" | "messages" | "stream") {
+                    body[key.as_str()] = value.clone();
+                }
+            }
+        }
         if let Some(max_tokens) = options.max_tokens.filter(|&n| n > 0) {
             body["max_tokens"] = json!(max_tokens);
         }
@@ -1096,7 +1107,6 @@ mod tests {
             model: Some("test-model".into()),
             base_url: Some(base_url.into()),
             api_key: Some("sk-test".into()),
-            engine_type: None,
             launch_command: None,
             stop_command: None,
             max_context: None,
@@ -1114,6 +1124,7 @@ mod tests {
             max_turn_reasoning_tokens: 16384,
             tool_spill_bytes: 16384,
             workspace_skeleton_prefix: true,
+            extra_body: None,
             state_dir: PathBuf::from("/tmp/castor-test"),
         }
     }
@@ -1476,6 +1487,40 @@ mod tests {
         assert_effort_fields(&sent, None);
     }
 
+    #[tokio::test]
+    async fn extra_body_merges_without_clobbering_core_fields() {
+        let base = start_echo_server().await;
+        let mut cfg = test_config(&base);
+        let mut extra = serde_json::Map::new();
+        extra.insert(
+            "chat_template_kwargs".into(),
+            json!({ "enable_thinking": true }),
+        );
+        // Hostile collision: core fields must survive untouched.
+        extra.insert("model".into(), json!("clobber-attempt"));
+        extra.insert("stream".into(), json!("clobber-attempt"));
+        cfg.extra_body = Some(extra);
+        let client = EngineClient::from_config(&cfg).unwrap();
+        let out = client.chat(&[msg()], &[], false, None).await.unwrap();
+        let sent = sent_body(&out);
+        assert_eq!(
+            sent.get("chat_template_kwargs"),
+            Some(&json!({ "enable_thinking": true })),
+            "extra_body keys must pass through: {sent}"
+        );
+        assert_eq!(
+            sent.get("model"),
+            Some(&json!("test-model")),
+            "core `model` must not be clobbered: {sent}"
+        );
+        assert_eq!(
+            sent.get("stream"),
+            Some(&json!(false)),
+            "core `stream` must not be clobbered: {sent}"
+        );
+        assert!(sent.get("messages").is_some(), "core `messages` must survive: {sent}");
+    }
+
     #[test]
     fn multimodal_visual_inspection_serializes_image_url() {
         let m = Message {
@@ -1740,7 +1785,6 @@ I will list the directory:
             model: Some("qwen3.8-27b".into()),
             base_url: Some(format!("http://{addr}/v1")),
             api_key: None,
-            engine_type: None,
             launch_command: None,
             stop_command: None,
             max_context: None,
@@ -1758,7 +1802,7 @@ I will list the directory:
             max_turn_reasoning_tokens: 0,
             tool_spill_bytes: 16384,
             workspace_skeleton_prefix: true,
-            state_dir: std::env::temp_dir(),
+            extra_body: None,            state_dir: std::env::temp_dir(),
         };
         let client = EngineClient::from_config(&cfg).unwrap();
         let msgs = vec![Message {
@@ -1782,7 +1826,6 @@ I will list the directory:
             model: Some("qwen3.8-27b".into()),
             base_url: Some(base_missing),
             api_key: None,
-            engine_type: None,
             launch_command: None,
             stop_command: None,
             max_context: None,
@@ -1800,7 +1843,7 @@ I will list the directory:
             max_turn_reasoning_tokens: 0,
             tool_spill_bytes: 16384,
             workspace_skeleton_prefix: true,
-            state_dir: std::env::temp_dir(),
+            extra_body: None,            state_dir: std::env::temp_dir(),
         };
         let missing_client = EngineClient::from_config(&cfg_missing).unwrap();
         assert_eq!(missing_client.count_tokens(&msgs, &tools).await, None);

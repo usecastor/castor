@@ -813,6 +813,16 @@ mod tests {
         (state, dir)
     }
 
+    /// Built-in defaults with the state dir pinned to the test's temp dir —
+    /// never the live user config, so tests stay hermetic regardless of what
+    /// `~/.castor/config.json` contains.
+    fn default_test_config(dir: &std::path::Path) -> crate::config::Config {
+        crate::config::load_isolated_defaults()
+            .expect("builtin default config must load")
+            .config
+            .with_state_dir(dir.to_path_buf())
+    }
+
     /// A scripted completion that ends the session via the explicit `finish`
     /// control-flow tool: the `summary` argument becomes the final report and
     /// the session lands in a single turn (no plain-text turn, which would
@@ -870,9 +880,7 @@ mod tests {
             )])),
         };
 
-        let loaded = crate::config::load().expect("load default config");
-        let mut config = loaded.config;
-        config.state_dir = dir.clone();
+        let config = default_test_config(&dir);
 
         let res = run_job_with_engine(&spec, &state, &config, &engine)
             .await
@@ -947,9 +955,7 @@ mod tests {
             )])),
         };
 
-        let loaded = crate::config::load().expect("load default config");
-        let mut config = loaded.config;
-        config.state_dir = dir.clone();
+        let config = default_test_config(&dir);
 
         let err = run_job_with_engine(&spec, &state, &config, &engine)
             .await
@@ -1001,9 +1007,7 @@ mod tests {
             )])),
         };
 
-        let loaded = crate::config::load().expect("load default config");
-        let mut config = loaded.config;
-        config.state_dir = dir.clone();
+        let config = default_test_config(&dir);
 
         let res = run_job_with_engine(&spec, &state, &config, &engine)
             .await
@@ -1057,9 +1061,7 @@ mod tests {
             )])),
         };
 
-        let loaded = crate::config::load().expect("load default config");
-        let mut config = loaded.config;
-        config.state_dir = dir.clone();
+        let config = default_test_config(&dir);
 
         let res = run_job_with_engine(&spec, &state, &config, &engine)
             .await
@@ -1107,9 +1109,7 @@ mod tests {
             timeout_ms: None,
         };
 
-        let loaded = crate::config::load().expect("load default config");
-        let mut config = loaded.config;
-        config.state_dir = dir.clone();
+        let mut config = default_test_config(&dir);
         config.launch_command = None;
         config.ports.engine = 0;
         config.base_url = None;
@@ -1336,9 +1336,7 @@ mod tests {
             ])),
         };
 
-        let loaded = crate::config::load().expect("load default config");
-        let mut config = loaded.config;
-        config.state_dir = dir.clone();
+        let config = default_test_config(&dir);
 
         let res = run_job_with_engine(&spec, &state, &config, &engine)
             .await
@@ -1378,9 +1376,7 @@ mod tests {
         let closed_port = listener.local_addr().unwrap().port();
         drop(listener);
 
-        let loaded = crate::config::load().expect("load default config");
-        let mut config = loaded.config;
-        config.state_dir = dir.clone();
+        let mut config = default_test_config(&dir);
         config.base_url = Some(format!("http://127.0.0.1:{closed_port}/v1"));
         config.model = Some("test-model".to_string());
 

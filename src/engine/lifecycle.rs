@@ -24,7 +24,7 @@ use tokio::process::CommandExt as _;
 use tokio::sync::Mutex;
 
 use super::backend::{EngineProfile, api_url};
-use crate::config::{Config, default_launch_command};
+use crate::config::Config;
 use crate::platform::{is_wsl, wsl_normalize};
 use crate::state::{AcquireResult, Locks, StateDir, WedgeCounter};
 
@@ -332,15 +332,14 @@ impl EngineLifecycle {
             self.wedge.reset()?;
             return Err(LifecycleError::AlreadyRunning);
         }
-        // `launch_command` is optional / profile-provided (AGENTS.md), so a
-        // bare install has none. A `None` falls back to the repository Swarm
-        // launcher so `castor server start` boots the Swarm baseline out of
-        // the box.
-        let cmd = self
-            .config
-            .launch_command
-            .clone()
-            .unwrap_or_else(default_launch_command);
+        // `launch_command` is optional and Castor never invents a fallback
+        // launcher: with `None` there is nothing Castor owns or can boot, so
+        // report the readiness evidence (the already-running server at
+        // `base_url`, if any, is unreachable or unhealthy) verbatim.
+        let cmd = match self.config.launch_command.clone() {
+            Some(cmd) => cmd,
+            None => return Err(LifecycleError::NoLaunchCommand),
+        };
 
         // stdout/stdin are nulled and stderr goes to a log file instead of a
         // pipe: inherited pipe handles can block the parent's
@@ -956,7 +955,6 @@ mod tests {
             model: Some("test-model".into()),
             base_url: None,
             api_key: None,
-            engine_type: None,
             launch_command: launch.map(String::from),
             stop_command: stop.map(String::from),
             max_context: None,
@@ -977,6 +975,7 @@ mod tests {
             max_turn_reasoning_tokens: 16384,
             tool_spill_bytes: 16384,
             workspace_skeleton_prefix: true,
+            extra_body: None,
             state_dir: state.root().to_path_buf(),
         }
     }

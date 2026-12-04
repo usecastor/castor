@@ -539,8 +539,10 @@ mod tests {
         ));
         let state = crate::state::StateDir::new(&dir);
         let _ = state.ensure();
-        let loaded = crate::config::load().unwrap();
-        let mut config = loaded.config;
+        // Hermetic defaults: never read the live user `config.json`.
+        let mut config = crate::config::load_isolated_defaults()
+            .expect("builtin default config must load")
+            .config;
         config.state_dir = dir.clone();
         config.dgi_bypass_warm_session = true;
 
@@ -795,8 +797,10 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
 
-        let loaded = crate::config::load().expect("load default config");
-        let mut cfg = loaded.config;
+        // Hermetic defaults: never read the live user `config.json`.
+        let mut cfg = crate::config::load_isolated_defaults()
+            .expect("builtin default config must load")
+            .config;
         cfg.base_url = Some(format!("http://{addr}/v1"));
         cfg.model = Some("qwen3.8-27b".into());
 

@@ -1,87 +1,20 @@
 //! Configuration loading and management.
 //!
 //! Precedence (highest first): environment variables (`CASTOR_*`) >
-//! `<state_dir>/config.json` (top-level keys, or a named `profiles` entry
-//! selected by `CASTOR_PROFILE` / the file's `profile`) > built-in defaults.
+//! `<state_dir>/config.json` (flat top-level keys) > built-in defaults.
 //!
-//! The state dir is `$CASTOR_STATE_DIR` or `~/.castor`. There are no aliases
-//! and no migration: one key per setting. The only profile the binary ships
-//! is the **Swarm baseline** (the built-in defaults below); every other named
-//! profile is user-defined in `config.json`.
+//! The state dir is `$CASTOR_STATE_DIR` or `~/.castor`. There are no aliases,
+//! no profiles, and no migration: one key per setting, and unknown keys in
+//! `config.json` are rejected fail-fast.
 
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-/// The Swarm serving baseline baked in as the out-of-the-box default.
-///
-/// These are the only profile values the binary ships with. They match the
-/// repo's canonical Swarm launcher (`scripts/wsl/start_swarm.sh`: a vLLM
-/// engine on port 18020 running `MAX_SEQS=4`). Named profiles such as
-/// `turbo` or `bonsai` are user-defined in `~/.castor/config.json`, not
-/// compiled in here.
-const SWARM_BASE_URL: &str = "http://127.0.0.1:18020/v1";
-/// Swarm baseline concurrency: matches the launcher's `MAX_SEQS=4`.
-const SWARM_MAX_CONCURRENT_TASKS: u32 = 4;
-
-const SWARM_SCRIPT_REL: &str = if cfg!(windows) {
-    "scripts\\main\\start.bat"
-} else {
-    "scripts/wsl/start_swarm.sh"
-};
-
-fn format_swarm_launch(script: &std::path::Path) -> String {
-    if cfg!(windows) {
-        format!("cmd /c \"{}\"", script.display())
-    } else {
-        format!("bash \"{}\"", script.display())
-    }
-}
-
-/// Resolve the repository's default Swarm launcher script across `cwd` and
-/// `exe` ancestors so workers/CLIs started in any workspace can still locate
-/// `scripts/wsl/start_swarm.sh` (or `scripts\main\start.bat`).
-pub(crate) fn resolve_default_launch_command_from(
-    cwd: Option<&std::path::Path>,
-    exe: Option<&std::path::Path>,
-) -> Option<String> {
-    if let Some(dir) = cwd {
-        let candidate = dir.join(SWARM_SCRIPT_REL);
-        if candidate.is_file() {
-            return Some(format_swarm_launch(&candidate));
-        }
-    }
-    if let Some(bin) = exe {
-        for ancestor in bin.ancestors() {
-            let candidate = ancestor.join(SWARM_SCRIPT_REL);
-            if candidate.is_file() {
-                return Some(format_swarm_launch(&candidate));
-            }
-        }
-    }
-    None
-}
-
-pub(crate) fn resolve_default_launch_command() -> Option<String> {
-    let cwd = std::env::current_dir().ok();
-    let exe = std::env::current_exe().ok();
-    resolve_default_launch_command_from(cwd.as_deref(), exe.as_deref())
-}
-
-/// The repository start launcher for the Swarm baseline, per platform.
-///
-/// `pub(crate)` so the lifecycle layer can fall back to it when a non-llama
-/// backend boots with no `launch_command` configured, letting `castor server start`
-/// and Swarm worker auto-boot locate `start_swarm.sh` from any workspace.
-pub(crate) fn default_launch_command() -> String {
-    resolve_default_launch_command().unwrap_or_else(|| {
-        if cfg!(windows) {
-            format!("cmd /c {SWARM_SCRIPT_REL}")
-        } else {
-            format!("bash {SWARM_SCRIPT_REL}")
-        }
-    })
-}
+/// The default OpenAI-compatible engine endpoint for the local N=1 era.
+const DEFAULT_BASE_URL: &str = "http://127.0.0.1:18020/v1";
+/// The default out-of-the-box concurrency (`N=1`).
+const DEFAULT_MAX_CONCURRENT_TASKS: u32 = 1;
 
 /// Where a field's effective value came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,7 +57,6 @@ pub struct Config {
     pub base_url: Option<String>,
     /// Secret: never print the value.
     pub api_key: Option<String>,
-    pub engine_type: Option<String>,
     pub launch_command: Option<String>,
     pub stop_command: Option<String>,
     pub max_context: Option<u32>,
@@ -172,7 +104,22 @@ pub struct Config {
     /// Turn-1 prefix (KV prefix caching). Default `true`.
     /// Env: `CASTOR_WORKSPACE_SKELETON` (`0` / `false` to disable).
     pub workspace_skeleton_prefix: bool,
+    /// Extra top-level keys merged into every chat-completion request body
+    /// (never clobbering core `model` / `messages` / `stream`). Lets exotic
+    /// OpenAI-compatible server knobs work declaratively from `config.json`
+    /// without touching Rust code. Default `None`.
+    pub extra_body: Option<serde_json::Map<String, serde_json::Value>>,
     pub state_dir: PathBuf,
+}
+
+impl Config {
+    /// Copy with the state dir replaced (test seam: pin the config to an
+    /// isolated temp dir instead of the live user home).
+    #[cfg(test)]
+    pub fn with_state_dir(mut self, dir: std::path::PathBuf) -> Self {
+        self.state_dir = dir;
+        self
+    }
 }
 
 /// Effective config plus per-field provenance.
@@ -180,7 +127,6 @@ pub struct Config {
 pub struct LoadedConfig {
     pub config: Config,
     pub sources: Sources,
-    pub profile_name: Option<String>,
 }
 
 /// Per-field provenance for the effective config.
@@ -189,7 +135,6 @@ pub struct Sources {
     pub model: Source,
     pub base_url: Source,
     pub api_key: Source,
-    pub engine_type: Source,
     pub launch_command: Source,
     pub stop_command: Source,
     pub max_context: Source,
@@ -208,6 +153,7 @@ pub struct Sources {
     pub max_turn_reasoning_tokens: Source,
     pub tool_spill_bytes: Source,
     pub workspace_skeleton_prefix: Source,
+    pub extra_body: Source,
     pub state_dir: Source,
 }
 
@@ -241,7 +187,6 @@ struct FileConfig {
     model: Option<String>,
     base_url: Option<String>,
     api_key: Option<String>,
-    engine_type: Option<String>,
     launch_command: Option<String>,
     stop_command: Option<String>,
     max_context: Option<u32>,
@@ -251,28 +196,7 @@ struct FileConfig {
     searxng_url: Option<String>,
     brave_api_key: Option<String>,
     boot_timeout_secs: Option<u64>,
-    profile: Option<String>,
-    #[serde(default)]
-    profiles: std::collections::HashMap<String, PartialProfile>,
-}
-
-/// One named profile: same shape as FileConfig minus selector/nesting keys.
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PartialProfile {
-    pub model: Option<String>,
-    pub base_url: Option<String>,
-    pub api_key: Option<String>,
-    pub engine_type: Option<String>,
-    pub launch_command: Option<String>,
-    pub stop_command: Option<String>,
-    pub max_context: Option<u32>,
-    pub ports: Option<PartialPorts>,
-    pub max_concurrent_tasks: Option<u32>,
-    pub tool_prefix: Option<String>,
-    pub searxng_url: Option<String>,
-    pub brave_api_key: Option<String>,
-    pub boot_timeout_secs: Option<u64>,
+    extra_body: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -310,53 +234,6 @@ pub fn load_with(get_env: impl Fn(&str) -> Option<String>) -> Result<LoadedConfi
     } else {
         None
     };
-
-    // Named profiles are user-defined: `CASTOR_PROFILE` (or the file's
-    // `profile`) selects an entry from the file's `profiles` map. The binary
-    // ships no compiled-in profiles — its out-of-the-box default is the Swarm
-    // baseline (see `SWARM_*`), so a requested profile that the file does not
-    // define is an error.
-    let (file_synthetic, profile_name) = match file {
-        Some(f) => {
-            let selected = get_env("CASTOR_PROFILE")
-                .filter(|s| !s.is_empty())
-                .or_else(|| f.profile.clone());
-            if let Some(ref name) = selected {
-                let prof = f.profiles.get(name).ok_or_else(|| {
-                    let mut names: Vec<&str> = f.profiles.keys().map(String::as_str).collect();
-                    names.sort_unstable();
-                    names.dedup();
-                    ConfigError::InvalidValue {
-                        key: "profile".into(),
-                        value: name.clone(),
-                        reason: format!(
-                            "unknown profile (defined in config.json: [{}])",
-                            names.join(", ")
-                        ),
-                    }
-                })?;
-                (Some(file_with_profile(&f, Some(prof))), selected)
-            } else {
-                (Some(f.clone()), None)
-            }
-        }
-        None => {
-            let name = get_env("CASTOR_PROFILE").filter(|s| !s.is_empty());
-            if let Some(ref name) = name {
-                return Err(ConfigError::InvalidValue {
-                    key: "CASTOR_PROFILE".into(),
-                    value: name.clone(),
-                    reason: format!(
-                        "unknown profile {name:?}: the binary ships no compiled-in profiles \
-                         (its default is the Swarm baseline); define it under \"profiles\" in \
-                         config.json"
-                    ),
-                });
-            }
-            (None, None)
-        }
-    };
-    let file = file_synthetic.as_ref();
 
     let env_str = |key: &str| -> Option<String> { get_env(key).filter(|v| !v.is_empty()) };
     let env_u32 = |key: &str| -> Result<Option<u32>, ConfigError> {
@@ -450,6 +327,7 @@ pub fn load_with(get_env: impl Fn(&str) -> Option<String>) -> Result<LoadedConfi
     let env_port_engine = env_u16("CASTOR_PORT_ENGINE")?;
     let env_port_status = env_u16("CASTOR_PORT_STATUS")?;
 
+    let file = file.as_ref();
     let file_ports = file.and_then(|f| f.ports.as_ref());
 
     let (ports, (src_port_engine, src_port_status)) = {
@@ -461,13 +339,13 @@ pub fn load_with(get_env: impl Fn(&str) -> Option<String>) -> Result<LoadedConfi
     };
 
     let (model, src_model) = pick_str(env_str("CASTOR_MODEL"), file.and_then(|f| f.model.clone()));
-    // `base_url` defaults to the Swarm endpoint (on `ports.engine` when a custom
-    // engine port was configured without an explicit `base_url`) so the engine
-    // is discovered consistently across ports and URLs.
+    // `base_url` tracks the custom `ports.engine` when it was configured
+    // without an explicit `base_url`, so the engine is discovered consistently
+    // across ports and URLs.
     let default_base_url = if ports.engine != 18020 && ports.engine != 0 {
         format!("http://127.0.0.1:{}/v1", ports.engine)
     } else {
-        SWARM_BASE_URL.to_string()
+        DEFAULT_BASE_URL.to_string()
     };
     let (base_url, src_base_url) = pick_str_default(
         env_str("CASTOR_BASE_URL"),
@@ -478,15 +356,10 @@ pub fn load_with(get_env: impl Fn(&str) -> Option<String>) -> Result<LoadedConfi
         env_str("CASTOR_API_KEY"),
         file.and_then(|f| f.api_key.clone()),
     );
-    let (engine_type, src_engine_type) = pick_str(
-        env_str("CASTOR_ENGINE_TYPE"),
-        file.and_then(|f| f.engine_type.clone()),
-    );
-    // `launch_command` / `stop_command` are optional, profile-provided
-    // settings (AGENTS.md): they default to `None`, not a baked-in command.
-    // A bare install therefore boots the Swarm baseline via the lifecycle's
-    // `default_launch_command()` fallback (non-llama) or the llama.cpp
-    // supervisor (llama backend), never via a config-time default.
+    // `launch_command` / `stop_command` are optional: they default to `None`
+    // and Castor never invents a fallback launcher. With no `launch_command`,
+    // Castor connects to an already-running server at `base_url` and surfaces
+    // clear errors when it is unreachable.
     let (launch_command, src_launch_command) = pick_str(
         env_str("CASTOR_LAUNCH_COMMAND"),
         file.and_then(|f| f.launch_command.clone()),
@@ -505,12 +378,12 @@ pub fn load_with(get_env: impl Fn(&str) -> Option<String>) -> Result<LoadedConfi
     );
     let (max_context, src_max_context) =
         pick_opt_u32(env_max_context, file.and_then(|f| f.max_context));
-    // Concurrency defaults to the Swarm baseline `MAX_SEQS` (4); `max_context`
-    // is deliberately left `None` to delegate to dynamic engine discovery.
+    // Concurrency defaults to `N=1` for the local era; `max_context` is
+    // deliberately left `None` to delegate to dynamic engine discovery.
     let (max_concurrent_tasks, src_max_concurrent_tasks) = pick_u32(
         env_max_concurrent,
         file.and_then(|f| f.max_concurrent_tasks),
-        SWARM_MAX_CONCURRENT_TASKS,
+        DEFAULT_MAX_CONCURRENT_TASKS,
     );
     let (tool_prefix, src_tool_prefix) = pick_str_default(
         env_str("CASTOR_TOOL_PREFIX"),
@@ -522,6 +395,7 @@ pub fn load_with(get_env: impl Fn(&str) -> Option<String>) -> Result<LoadedConfi
         file.and_then(|f| f.boot_timeout_secs),
         180,
     );
+    let (extra_body, src_extra_body) = pick_extra_body(file.and_then(|f| f.extra_body.clone()));
 
     // DGI tuning knobs: env-only settings (no config.json keys).
     let (dgi_reject_margin, src_dgi_reject_margin) =
@@ -562,7 +436,6 @@ pub fn load_with(get_env: impl Fn(&str) -> Option<String>) -> Result<LoadedConfi
             model,
             base_url: Some(base_url),
             api_key,
-            engine_type,
             launch_command,
             stop_command,
             max_context,
@@ -580,13 +453,13 @@ pub fn load_with(get_env: impl Fn(&str) -> Option<String>) -> Result<LoadedConfi
             max_turn_reasoning_tokens,
             tool_spill_bytes,
             workspace_skeleton_prefix,
+            extra_body,
             state_dir,
         },
         sources: Sources {
             model: src_model,
             base_url: src_base_url,
             api_key: src_api_key,
-            engine_type: src_engine_type,
             launch_command: src_launch_command,
             stop_command: src_stop_command,
             max_context: src_max_context,
@@ -605,50 +478,10 @@ pub fn load_with(get_env: impl Fn(&str) -> Option<String>) -> Result<LoadedConfi
             max_turn_reasoning_tokens: src_max_turn_reasoning_tokens,
             tool_spill_bytes: src_tool_spill_bytes,
             workspace_skeleton_prefix: src_workspace_skeleton_prefix,
+            extra_body: src_extra_body,
             state_dir: state_dir_src,
         },
-        profile_name,
     })
-}
-
-fn file_with_profile(file: &FileConfig, profile: Option<&PartialProfile>) -> FileConfig {
-    match profile {
-        Some(p) => FileConfig {
-            model: file.model.clone().or_else(|| p.model.clone()),
-            base_url: file.base_url.clone().or_else(|| p.base_url.clone()),
-            api_key: file.api_key.clone().or_else(|| p.api_key.clone()),
-            engine_type: file.engine_type.clone().or_else(|| p.engine_type.clone()),
-            launch_command: file
-                .launch_command
-                .clone()
-                .or_else(|| p.launch_command.clone()),
-            stop_command: file.stop_command.clone().or_else(|| p.stop_command.clone()),
-            max_context: file.max_context.or(p.max_context),
-            ports: merge_partial_ports(file.ports.as_ref(), p.ports.as_ref()),
-            max_concurrent_tasks: file.max_concurrent_tasks.or(p.max_concurrent_tasks),
-            tool_prefix: file.tool_prefix.clone().or_else(|| p.tool_prefix.clone()),
-            searxng_url: file.searxng_url.clone().or_else(|| p.searxng_url.clone()),
-            brave_api_key: file
-                .brave_api_key
-                .clone()
-                .or_else(|| p.brave_api_key.clone()),
-            boot_timeout_secs: file.boot_timeout_secs.or(p.boot_timeout_secs),
-            profile: file.profile.clone(),
-            profiles: file.profiles.clone(),
-        },
-        None => file.clone(),
-    }
-}
-
-fn merge_partial_ports(a: Option<&PartialPorts>, b: Option<&PartialPorts>) -> Option<PartialPorts> {
-    match (a, b) {
-        (Some(p1), Some(p2)) => Some(PartialPorts {
-            engine: p1.engine.or(p2.engine),
-            status: p1.status.or(p2.status),
-        }),
-        (Some(p), None) | (None, Some(p)) => Some(p.clone()),
-        (None, None) => None,
-    }
 }
 
 /// Render the effective config with per-field source annotations.
@@ -670,12 +503,6 @@ pub fn format_loaded(loaded: &LoadedConfig) -> String {
         "api_key",
         &display_secret(c.api_key.as_deref()),
         s.api_key,
-    );
-    row(
-        &mut out,
-        "engine_type",
-        &display(c.engine_type.as_deref()),
-        s.engine_type,
     );
     row(
         &mut out,
@@ -782,6 +609,12 @@ pub fn format_loaded(loaded: &LoadedConfig) -> String {
     );
     row(
         &mut out,
+        "extra_body",
+        c.extra_body.as_ref().map(|_| "<set>").unwrap_or("<unset>"),
+        s.extra_body,
+    );
+    row(
+        &mut out,
         "state_dir",
         &c.state_dir.display().to_string(),
         s.state_dir,
@@ -849,6 +682,15 @@ fn pick_opt_u32(env: Option<u32>, file: Option<u32>) -> (Option<u32>, Source) {
     }
 }
 
+type ExtraBody = serde_json::Map<String, serde_json::Value>;
+
+fn pick_extra_body(file: Option<ExtraBody>) -> (Option<ExtraBody>, Source) {
+    match file {
+        Some(map) => (Some(map), Source::File),
+        None => (None, Source::Default),
+    }
+}
+
 fn pick_u64(env: Option<u64>, file: Option<u64>, default: u64) -> (u64, Source) {
     match (env, file) {
         (Some(_), _) => (env.unwrap(), Source::Env),
@@ -907,6 +749,27 @@ fn home_dir() -> Option<PathBuf> {
     } else {
         std::env::var_os("HOME").map(PathBuf::from)
     }
+}
+
+/// Hermetic builtin-default config for tests: resolves to the built-in
+/// defaults with the state dir pinned to an empty temp dir, so a live user
+/// `~/.castor/config.json` is never read (and its keys never leak in).
+/// `pub` so integration tests and other modules' test suites share one seam.
+pub fn load_isolated_defaults() -> Result<LoadedConfig, ConfigError> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!(
+        "castor-isolated-cfg-{}-{}",
+        std::process::id(),
+        n
+    ));
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| ConfigError::Read { path: dir.clone(), source: e })?;
+    load_with(|key| {
+        (key == "CASTOR_STATE_DIR")
+            .then(|| dir.to_string_lossy().into_owned())
+    })
 }
 
 #[cfg(test)]
@@ -980,7 +843,7 @@ mod tests {
     }
 
     /// Check env > file > default for one string field whose out-of-the-box
-    /// default is a concrete value (the Swarm baseline), not `None`.
+    /// default is a concrete value, not `None`.
     fn check_str_field_default(
         env_key: &str,
         json_key: &str,
@@ -1016,7 +879,6 @@ mod tests {
             "model": "m1",
             "base_url": "https://api.example.com/v1",
             "api_key": "sk-file",
-            "engine_type": "qwen",
             "launch_command": "qwen -s",
             "stop_command": "qwen -k",
             "max_context": 32768,
@@ -1025,7 +887,8 @@ mod tests {
             "tool_prefix": "cast",
             "searxng_url": "https://searxng.example",
             "brave_api_key": "bkey",
-            "boot_timeout_secs": 240
+            "boot_timeout_secs": 240,
+            "extra_body": { "chat_template_kwargs": { "thinking": true } }
         }"#;
         let l = load_case(&[], Some(json));
         assert_eq!(l.config.model.as_deref(), Some("m1"));
@@ -1034,7 +897,6 @@ mod tests {
             Some("https://api.example.com/v1")
         );
         assert_eq!(l.config.api_key.as_deref(), Some("sk-file"));
-        assert_eq!(l.config.engine_type.as_deref(), Some("qwen"));
         assert_eq!(l.config.launch_command.as_deref(), Some("qwen -s"));
         assert_eq!(l.config.stop_command.as_deref(), Some("qwen -k"));
         assert_eq!(l.config.max_context, Some(32768));
@@ -1053,11 +915,14 @@ mod tests {
         );
         assert_eq!(l.config.brave_api_key.as_deref(), Some("bkey"));
         assert_eq!(l.config.boot_timeout_secs, 240);
+        assert_eq!(
+            l.config.extra_body.as_ref().and_then(|m| m.get("chat_template_kwargs")),
+            Some(&serde_json::json!({ "thinking": true }))
+        );
         // every file-provided field is annotated as File
         assert_eq!(l.sources.model, Source::File);
         assert_eq!(l.sources.base_url, Source::File);
         assert_eq!(l.sources.api_key, Source::File);
-        assert_eq!(l.sources.engine_type, Source::File);
         assert_eq!(l.sources.launch_command, Source::File);
         assert_eq!(l.sources.stop_command, Source::File);
         assert_eq!(l.sources.max_context, Source::File);
@@ -1068,6 +933,7 @@ mod tests {
         assert_eq!(l.sources.searxng_url, Source::File);
         assert_eq!(l.sources.brave_api_key, Source::File);
         assert_eq!(l.sources.boot_timeout_secs, Source::File);
+        assert_eq!(l.sources.extra_body, Source::File);
         // state dir comes from the env pin in load_case
         assert_eq!(l.sources.state_dir, Source::Env);
     }
@@ -1077,14 +943,14 @@ mod tests {
         check_str_field("CASTOR_MODEL", "model", "env-model", "file-model", |l| {
             (l.config.model.clone(), l.sources.model)
         });
-        // `base_url` has a concrete Swarm-baseline default, so use the
-        // default-aware helper (env > file > swarm default).
+        // `base_url` has a concrete default, so use the default-aware helper
+        // (env > file > default endpoint).
         check_str_field_default(
             "CASTOR_BASE_URL",
             "base_url",
             "env-bu",
             "file-bu",
-            SWARM_BASE_URL,
+            DEFAULT_BASE_URL,
             |l| {
                 (
                     l.config.base_url.clone().unwrap_or_default(),
@@ -1095,13 +961,6 @@ mod tests {
         check_str_field("CASTOR_API_KEY", "api_key", "env-key", "file-key", |l| {
             (l.config.api_key.clone(), l.sources.api_key)
         });
-        check_str_field(
-            "CASTOR_ENGINE_TYPE",
-            "engine_type",
-            "env-et",
-            "file-et",
-            |l| (l.config.engine_type.clone(), l.sources.engine_type),
-        );
         check_str_field(
             "CASTOR_LAUNCH_COMMAND",
             "launch_command",
@@ -1181,7 +1040,7 @@ mod tests {
                 l.config.max_concurrent_tasks,
                 l.sources.max_concurrent_tasks
             ),
-            (SWARM_MAX_CONCURRENT_TASKS, Source::Default)
+            (DEFAULT_MAX_CONCURRENT_TASKS, Source::Default)
         );
     }
 
@@ -1253,14 +1112,14 @@ mod tests {
             (l.config.ports.engine, l.sources.port_engine),
             (18020, Source::Default)
         );
-        // other defaults: concurrency is the Swarm baseline, `max_context` is
-        // delegated to discovery (None), and `base_url` is the Swarm endpoint.
+        // other defaults: concurrency is N=1, `max_context` is delegated to
+        // discovery (None), and `base_url` is the default endpoint.
         assert_eq!(
             (
                 l.config.max_concurrent_tasks,
                 l.sources.max_concurrent_tasks
             ),
-            (SWARM_MAX_CONCURRENT_TASKS, Source::Default)
+            (DEFAULT_MAX_CONCURRENT_TASKS, Source::Default)
         );
         assert_eq!(
             (l.config.tool_prefix.as_str(), l.sources.tool_prefix),
@@ -1272,7 +1131,7 @@ mod tests {
         );
         assert_eq!(
             (l.config.base_url.as_deref(), l.sources.base_url),
-            (Some(SWARM_BASE_URL), Source::Default)
+            (Some(DEFAULT_BASE_URL), Source::Default)
         );
     }
 
@@ -1304,6 +1163,57 @@ mod tests {
         match &err {
             ConfigError::Parse { .. } => {}
             other => panic!("expected Parse error for unknown key, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn profile_keys_in_file_fail() {
+        // v2.0.0 has no profiles: any profile-shaped key is rejected fail-fast
+        // by `deny_unknown_fields`.
+        let dir = tmp_dir();
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"model":"m","profile":"turbo"}"#,
+        )
+        .unwrap();
+        let err = load_with_env(&[("CASTOR_STATE_DIR", &dir.display().to_string())]).unwrap_err();
+        match &err {
+            ConfigError::Parse { source, .. } => {
+                assert!(source.to_string().contains("profile"), "{source}");
+            }
+            other => panic!("expected Parse error for profile key, got {other:?}"),
+        }
+        let dir = tmp_dir();
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"profiles":{"turbo":{"model":"t"}}}"#,
+        )
+        .unwrap();
+        let err = load_with_env(&[("CASTOR_STATE_DIR", &dir.display().to_string())]).unwrap_err();
+        match &err {
+            ConfigError::Parse { source, .. } => {
+                assert!(source.to_string().contains("profiles"), "{source}");
+            }
+            other => panic!("expected Parse error for profiles key, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn engine_type_key_in_file_fails() {
+        // The engine is backend-agnostic OpenAI-compatible: `engine_type` is
+        // not a v2.0.0 key and is rejected fail-fast.
+        let dir = tmp_dir();
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"model":"m","engine_type":"vllm"}"#,
+        )
+        .unwrap();
+        let err = load_with_env(&[("CASTOR_STATE_DIR", &dir.display().to_string())]).unwrap_err();
+        match &err {
+            ConfigError::Parse { source, .. } => {
+                assert!(source.to_string().contains("engine_type"), "{source}");
+            }
+            other => panic!("expected Parse error for engine_type key, got {other:?}"),
         }
     }
 
@@ -1446,23 +1356,19 @@ mod tests {
     }
 
     #[test]
-    fn swarm_baseline_defaults() {
-        // The out-of-the-box config (no file, no env) is the Swarm baseline:
-        // concurrency 4, the Swarm `base_url`, engine/model/context left to
-        // dynamic discovery, and `launch_command` / `stop_command` left unset
-        // (they are optional, profile-provided settings; the lifecycle layer
-        // supplies the Swarm launcher at boot time for non-llama backends).
+    fn v2_defaults_for_local_era() {
+        // The out-of-the-box config (no file, no env) is the local N=1
+        // baseline: concurrency 1, the default `base_url`, engine/model/context
+        // left to dynamic discovery, and `launch_command` / `stop_command`
+        // unset (Castor connects to an already-running server; it never
+        // invents a fallback launcher).
         let l = load_case(&[], None);
         assert_eq!(
             (
                 l.config.max_concurrent_tasks,
                 l.sources.max_concurrent_tasks
             ),
-            (SWARM_MAX_CONCURRENT_TASKS, Source::Default)
-        );
-        assert_eq!(
-            (l.config.engine_type.as_deref(), l.sources.engine_type),
-            (None, Source::Default)
+            (1, Source::Default)
         );
         assert_eq!(
             (l.config.model.as_deref(), l.sources.model),
@@ -1474,7 +1380,7 @@ mod tests {
         );
         assert_eq!(
             (l.config.base_url.as_deref(), l.sources.base_url),
-            (Some(SWARM_BASE_URL), Source::Default)
+            (Some(DEFAULT_BASE_URL), Source::Default)
         );
         assert_eq!(
             (l.config.launch_command.as_deref(), l.sources.launch_command),
@@ -1484,170 +1390,10 @@ mod tests {
             (l.config.stop_command.as_deref(), l.sources.stop_command),
             (None, Source::Default)
         );
-        assert_eq!(l.profile_name, None);
-    }
-
-    #[test]
-    fn file_defined_profile_resolution_precedence() {
-        // Named profiles are user-defined in the file's `profiles` map. Here the
-        // file defines `turbo` and `bonsai`; the top-level selector picks one.
-        let json = r#"{
-            "profile": "bonsai",
-            "model": "top-level-model",
-            "profiles": {
-                "turbo": {
-                    "engine_type": "vllm",
-                    "max_context": 245760,
-                    "max_concurrent_tasks": 2
-                },
-                "bonsai": {
-                    "model": "bonsai-model",
-                    "engine_type": "llama.cpp",
-                    "max_concurrent_tasks": 1,
-                    "max_context": 524288
-                }
-            }
-        }"#;
-
-        // Top-level field beats the selected profile; the profile beats the
-        // Swarm baseline default where it does not override.
-        let l = load_case(&[], Some(json));
-        assert_eq!(l.profile_name.as_deref(), Some("bonsai"));
-        assert_eq!(l.config.model.as_deref(), Some("top-level-model"));
-        assert_eq!(l.config.engine_type.as_deref(), Some("llama.cpp"));
-        assert_eq!(l.config.max_concurrent_tasks, 1); // profile overrides the 4-slot default
-        assert_eq!(l.config.max_context, Some(524288));
-
-        // CASTOR_PROFILE env var overrides the file's profile selector.
-        let l = load_case(&[("CASTOR_PROFILE", "turbo")], Some(json));
-        assert_eq!(l.profile_name.as_deref(), Some("turbo"));
-        assert_eq!(l.config.engine_type.as_deref(), Some("vllm"));
-        assert_eq!(l.config.max_concurrent_tasks, 2);
-        // `turbo` does not set `model`; the top-level file key still wins, so
-        // the Swarm-baseline `model` fallback is exercised in the dedicated
-        // `file_defined_profile_falls_back_to_swarm_defaults` test instead.
-        assert_eq!(l.config.model.as_deref(), Some("top-level-model"));
-
-        // An env var overrides both the top-level field and the selected profile.
-        let l = load_case(
-            &[("CASTOR_MODEL", "env-model"), ("CASTOR_PROFILE", "bonsai")],
-            Some(json),
-        );
-        assert_eq!(l.config.model.as_deref(), Some("env-model"));
-        assert_eq!(l.sources.model, Source::Env);
-    }
-
-    #[test]
-    fn file_defined_profile_falls_back_to_swarm_defaults() {
-        // A profile that sets only a couple of keys inherits the Swarm baseline
-        // for everything it omits (base_url, engine_type, concurrency, context).
-        let json = r#"{
-            "profile": "turbo",
-            "profiles": {
-                "turbo": { "max_context": 245760 }
-            }
-        }"#;
-        let l = load_case(&[], Some(json));
-        assert_eq!(l.profile_name.as_deref(), Some("turbo"));
-        assert_eq!(l.config.max_context, Some(245760)); // from the profile
         assert_eq!(
-            (
-                l.config.max_concurrent_tasks,
-                l.sources.max_concurrent_tasks
-            ),
-            (SWARM_MAX_CONCURRENT_TASKS, Source::Default)
-        );
-        assert_eq!(l.config.engine_type.as_deref(), None);
-        assert_eq!(l.config.model.as_deref(), None);
-        assert_eq!(
-            (l.config.base_url.as_deref(), l.sources.base_url),
-            (Some(SWARM_BASE_URL), Source::Default)
-        );
-    }
-
-    #[test]
-    fn unknown_profile_rejected_lists_file_defined_profiles() {
-        let json = r#"{"profile":"nonexistent","profiles":{"bonsai":{"model":"b"},"turbo":{"engine_type":"vllm"}}}"#;
-        let dir = tmp_dir();
-        std::fs::write(dir.join("config.json"), json).unwrap();
-
-        let err = load_with(|key| match key {
-            "CASTOR_STATE_DIR" => Some(dir.to_string_lossy().into()),
-            _ => None,
-        })
-        .unwrap_err();
-        let msg = err.to_string();
-        // The error names the offending profile and lists only the file-defined
-        // ones (there are no compiled-in profiles anymore).
-        assert!(msg.contains("nonexistent"), "{msg}");
-        assert!(msg.contains("bonsai"), "{msg}");
-        assert!(msg.contains("turbo"), "{msg}");
-    }
-
-    #[test]
-    fn profile_env_without_config_file_errors() {
-        // With no config file there are no profiles to resolve against, so
-        // requesting one via the environment is an error (not a builtin hit).
-        let dir = tmp_dir();
-        let err = load_with(|key| match key {
-            "CASTOR_STATE_DIR" => Some(dir.to_string_lossy().into()),
-            "CASTOR_PROFILE" => Some("turbo".into()),
-            _ => None,
-        })
-        .unwrap_err();
-        let msg = err.to_string();
-        assert!(msg.contains("turbo"), "{msg}");
-        assert!(msg.contains("profiles"), "{msg}");
-    }
-
-    #[test]
-    fn profile_env_overrides_file_profile_selector() {
-        // The environment selector wins over the file's `profile` key and both
-        // resolve against the file's `profiles` map.
-        let json = r#"{
-            "profile": "turbo",
-            "profiles": {
-                "turbo": { "max_context": 245760 },
-                "bonsai": { "model": "bonsai-model", "engine_type": "llama.cpp" }
-            }
-        }"#;
-        let l = load_case(&[("CASTOR_PROFILE", "bonsai")], Some(json));
-        assert_eq!(l.profile_name.as_deref(), Some("bonsai"));
-        assert_eq!(l.config.model.as_deref(), Some("bonsai-model"));
-        assert_eq!(l.config.engine_type.as_deref(), Some("llama.cpp"));
-        // `bonsai` does not pin `max_context`, so it inherits the Swarm default.
-        assert_eq!(
-            (l.config.max_context, l.sources.max_context),
+            (l.config.extra_body, l.sources.extra_body),
             (None, Source::Default)
         );
-    }
-
-    #[test]
-    fn resolve_default_launch_command_finds_script_via_exe_ancestors() {
-        let root = tmp_dir();
-        let script = root.join(SWARM_SCRIPT_REL);
-        std::fs::create_dir_all(script.parent().unwrap()).unwrap();
-        std::fs::write(&script, "#!/bin/bash\n").unwrap();
-
-        let other_cwd = tmp_dir();
-        let fake_exe = root.join("target").join("release").join("castor");
-        let resolved =
-            resolve_default_launch_command_from(Some(&other_cwd), Some(&fake_exe)).unwrap();
-        assert!(
-            resolved.contains(&script.to_string_lossy().to_string()),
-            "expected resolved launcher to reference {}, got: {resolved}",
-            script.display()
-        );
-
-        // The "absent" probe must be hermetic: the temp dir can itself sit
-        // inside a repo that contains the real swarm script (e.g. WSL
-        // workspaces), so anchor the probe one level above the workspace.
-        let outside = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .expect("workspace root has a parent")
-            .join("castor-absent-probe");
-        let absent = resolve_default_launch_command_from(Some(&outside), Some(&outside));
-        assert!(absent.is_none());
     }
 
     #[test]

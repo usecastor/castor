@@ -541,10 +541,9 @@ pub fn parse_task_trace(state: &StateDir, task_id: &str) -> Option<TaskTraceResp
 }
 
 /// Read the engine's max context window from `<state>/config.json` for the
-/// Context Window Saturation gauge. Prefers the active profile's
-/// `max_context`, falling back to the top-level key. Returns `None` when the
-/// config is absent, unparseable, or does not set the key (the UI then
-/// disables the gauge rather than showing a fake value).
+/// Context Window Saturation gauge. Returns `None` when the config is absent,
+/// unparseable, or does not set the key (the UI then disables the gauge rather
+/// than showing a fake value).
 pub fn read_context_config(state: &StateDir) -> Option<u32> {
     let path = state.root().join("config.json");
     let Ok(raw) = fs::read_to_string(&path) else {
@@ -554,15 +553,6 @@ pub fn read_context_config(state: &StateDir) -> Option<u32> {
         return None;
     };
     let as_u32 = |v: &Value| v.as_u64().and_then(|n| u32::try_from(n).ok());
-
-    let profile_name = val.get("profile").and_then(|p| p.as_str());
-    let profiles = val.get("profiles");
-    if let (Some(name), Some(map)) = (profile_name, profiles)
-        && let Some(entry) = map.get(name)
-        && let Some(mc) = as_u32(entry.get("max_context").unwrap_or(&Value::Null))
-    {
-        return Some(mc);
-    }
     as_u32(val.get("max_context").unwrap_or(&Value::Null))
 }
 
@@ -1030,7 +1020,7 @@ mod tests {
         assert!(!is_orphaned("completed", Some(999_999)));
     }
 
-    /// `/api/context` returns the profile's `max_context` when present and
+    /// `/api/context` returns the config's `max_context` when present and
     /// `None` when the config is absent (gauge disables gracefully).
     #[test]
     fn test_read_context_config() {
@@ -1050,13 +1040,9 @@ mod tests {
         .unwrap();
         assert_eq!(read_context_config(&state), Some(32768));
 
-        // Active profile overrides top-level.
-        std::fs::write(
-            state.root().join("config.json"),
-            r#"{"profile":"turbo","max_context":1111,"profiles":{"turbo":{"max_context":245760}}}"#,
-        )
-        .unwrap();
-        assert_eq!(read_context_config(&state), Some(245760));
+        // Unparseable or absent key → None.
+        std::fs::write(state.root().join("config.json"), r#"{"model":"m"}"#).unwrap();
+        assert_eq!(read_context_config(&state), None);
 
         let _ = std::fs::remove_dir_all(&root);
     }

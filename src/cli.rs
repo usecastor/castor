@@ -652,7 +652,6 @@ mod tests {
             model: Some("test-model".into()),
             base_url: None,
             api_key: None,
-            engine_type: None,
             launch_command: None,
             stop_command: None,
             max_context: None,
@@ -673,6 +672,7 @@ mod tests {
             max_turn_reasoning_tokens: 16384,
             tool_spill_bytes: 16384,
             workspace_skeleton_prefix: true,
+            extra_body: None,
             state_dir: state.root().to_path_buf(),
         }
     }
