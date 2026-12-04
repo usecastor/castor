@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::state::StateDir;
-use crate::task::semaphore::pid_alive;
+use crate::platform::pid_alive;
 
 /// Embedded single-file workbench frontend (compiled directly into the binary).
 pub const TRACE_HTML: &str = include_str!("trace.html");

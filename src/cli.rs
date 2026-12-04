@@ -529,11 +529,11 @@ pub async fn run_with(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         } => {
             let state = state::StateDir::new(state_dir);
             let _ = state.ensure();
-            let sem = task::semaphore::TaskSemaphore::new(&state, max_slots);
-            let lease = sem.acquire(&task_id).await;
+            let gate = task::semaphore::TaskGate::new(&state, max_slots);
+            let guard = gate.acquire(&task_id).await.expect("slot acquire");
             println!("HELD");
             tokio::time::sleep(std::time::Duration::from_secs(hold_secs)).await;
-            let _ = sem.release(&lease);
+            guard.release();
         }
         Command::__Worker { spec_path } => {
             let _ = tracing_subscriber::fmt()

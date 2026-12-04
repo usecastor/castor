@@ -55,23 +55,14 @@ fn push_image_attachments(messages: &mut Vec<Message>, attachments: Vec<String>)
     }
 }
 
-/// Persist the turn's message history and record its token footprint on the
-/// held slot lease so the aggregate KV pool reflects active sessions.
+/// Persist the turn's message history.
 fn persist_and_record_turn(
     options: Option<&SessionOptions>,
     session_id: &str,
     messages: &[Message],
-    accounted_msgs: usize,
-    last_prompt_tokens: Option<usize>,
 ) {
     if let Some(state) = options.and_then(|o| o.state.as_ref()) {
         save_messages(state, session_id, messages);
-    }
-
-    if let Some(ctx) = options.and_then(|o| o.lease_context.as_ref()) {
-        let turn_tokens = in_flight_context_tokens(messages, accounted_msgs, last_prompt_tokens)
-            .min(u32::MAX as usize) as u32;
-        ctx.sem.update_context_tokens(&ctx.task_id, turn_tokens);
     }
 }
 
@@ -639,44 +630,8 @@ pub async fn run_session(
     } else {
         0
     };
-    if let Some(ctx) = options.and_then(|o| o.lease_context.as_ref())
-        && let Some(pt) = last_prompt_tokens
-    {
-        let pt_u32 = pt.min(u32::MAX as usize) as u32;
-        let current = ctx
-            .lease
-            .lock()
-            .ok()
-            .and_then(|g| crate::task::semaphore::lease::read_lease(&g.file))
-            .map(|l| l.context_tokens);
-        if current != Some(pt_u32) {
-            ctx.sem.update_context_tokens(&ctx.task_id, pt_u32);
-        }
-    }
-
     loop {
         turns += 1;
-
-        // Pre-turn backpressure: if the aggregate KV pool is under pressure
-        // and another heavier or senior active task has priority, pause asynchronously
-        // until that task finishes and frees its KV footprint.
-        if let Some(ctx) = options.and_then(|o| o.lease_context.as_ref()) {
-            let lease = match ctx.lease.lock() {
-                Ok(guard) => Some(guard.clone()),
-                Err(_) => None,
-            };
-            if let Some(l) = lease
-                && ctx.sem.should_yield(&l)
-            {
-                let _ = logger.append(serde_json::json!({
-                    "type": "cooperative_yield",
-                    "turn": turns,
-                    "task_id": ctx.task_id,
-                    "reason": "pool_backpressure",
-                }));
-                ctx.sem.wait_backpressure(&l).await;
-            }
-        }
 
         if !ceiling_triggered && ceiling_tokens > 0 {
             if accounted_msgs < messages.len()
@@ -720,12 +675,6 @@ pub async fn run_session(
                         "freed_chars": mask_res.freed_chars,
                         "context_tokens": current_tokens,
                     }));
-                    if let Some(ctx) = options.and_then(|o| o.lease_context.as_ref()) {
-                        ctx.sem.update_context_tokens(
-                            &ctx.task_id,
-                            current_tokens.min(u32::MAX as usize) as u32,
-                        );
-                    }
                 }
             }
 
@@ -788,12 +737,6 @@ pub async fn run_session(
                     "tokens_before": tokens_before,
                     "context_tokens": current_tokens,
                 }));
-                if let Some(ctx) = options.and_then(|o| o.lease_context.as_ref()) {
-                    ctx.sem.update_context_tokens(
-                        &ctx.task_id,
-                        current_tokens.min(u32::MAX as usize) as u32,
-                    );
-                }
             }
 
             // Tier 3 (90%): Hard in-flight context ceiling.
@@ -1248,13 +1191,7 @@ impasse, state your findings and ask for alignment rather than continuing to re-
                      verification via bash. Run verification now, then call finish(summary).",
                 );
                 push_image_attachments(&mut messages, pending_image_attachments);
-                persist_and_record_turn(
-                    options,
-                    session_id,
-                    &messages,
-                    accounted_msgs,
-                    last_prompt_tokens,
-                );
+                persist_and_record_turn(options, session_id, &messages);
                 continue;
             }
 
@@ -1276,13 +1213,7 @@ impasse, state your findings and ask for alignment rather than continuing to re-
                     "Finish rejected: provide a non-empty grounded `summary` argument.",
                 );
                 push_image_attachments(&mut messages, pending_image_attachments);
-                persist_and_record_turn(
-                    options,
-                    session_id,
-                    &messages,
-                    accounted_msgs,
-                    last_prompt_tokens,
-                );
+                persist_and_record_turn(options, session_id, &messages);
                 continue;
             }
 
@@ -1321,15 +1252,8 @@ impasse, state your findings and ask for alignment rather than continuing to re-
         }
 
         // End of turn: persist the sanitized history so a later dispatch can
-        // resume it (subject to the 90% ceiling-aligned resume watermark on load),
-        // and record the turn's token footprint on the held lease.
-        persist_and_record_turn(
-            options,
-            session_id,
-            &messages,
-            accounted_msgs,
-            last_prompt_tokens,
-        );
+        // resume it (subject to the 90% ceiling-aligned resume watermark on load).
+        persist_and_record_turn(options, session_id, &messages);
     }
 
     // Record the final event.

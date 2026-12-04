@@ -6,7 +6,7 @@ pub mod provider;
 pub mod sanitize;
 
 
-pub use backend::{EngineProfile, KvPoolBudget};
+pub use backend::EngineProfile;
 pub use lifecycle::{EngineLifecycle, LifecycleError};
 pub use provider::{
     ChatOptions, Completion, EngineClient, EngineError, EngineTiming, Message, Metrics,

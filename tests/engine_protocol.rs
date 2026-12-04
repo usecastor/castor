@@ -770,10 +770,6 @@ fn test_lifecycle_management_is_launch_command_only() {
             model_id: "any".into(),
             max_context: None,
             engine_version: None,
-            kv_cache_size_tokens: None,
-            kv_cache_max_concurrency: None,
-            kv_block_size: None,
-            mamba_cache_mode: None,
             is_managed: cfg.launch_command.is_some(),
         }
         .is_managed
@@ -784,10 +780,6 @@ fn test_lifecycle_management_is_launch_command_only() {
         model_id: "any".into(),
         max_context: None,
         engine_version: None,
-        kv_cache_size_tokens: None,
-        kv_cache_max_concurrency: None,
-        kv_block_size: None,
-        mamba_cache_mode: None,
         is_managed: cfg.launch_command.is_some(),
     }
     .is_managed);

@@ -21,7 +21,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::state::StateDir;
-use crate::task::semaphore::TaskSemaphore;
+use crate::task::semaphore::TaskGate;
 
 /// Default tool-name prefix (matches `config::Config::tool_prefix` default).
 pub const DEFAULT_TOOL_PREFIX: &str = "castor";
@@ -443,7 +443,7 @@ impl CastorMcpServer {
         let state = StateDir::from_config(&loaded.config);
         let _ = state.ensure();
         let registry = crate::task::registry::TaskRegistry::new(&state);
-        let sem = TaskSemaphore::new(&state, loaded.config.max_concurrent_tasks as usize);
+        let gate = TaskGate::new(&state, loaded.config.max_concurrent_tasks as usize);
 
         match params.action.as_str() {
             "list" => {
@@ -461,7 +461,7 @@ impl CastorMcpServer {
                 CallToolResult::success(vec![ContentBlock::text(out)])
             }
             "cancel_all" => {
-                sem.clear_reclaimable();
+                let _ = gate.reap_slots();
                 let tasks = registry.list().await;
                 let mut count = 0;
                 for t in tasks {
@@ -477,8 +477,8 @@ impl CastorMcpServer {
                         count += 1;
                     }
                 }
-                // Reap any slots whose bound tasks just became terminal.
-                sem.clear_reclaimable();
+                // Reap any stale slots left behind by killed workers.
+                let _ = gate.reap_slots();
                 CallToolResult::success(vec![ContentBlock::text(format!(
                     "Cancelled {count} active/queued task(s)."
                 ))])
@@ -542,7 +542,7 @@ impl CastorMcpServer {
                 CallToolResult::success(vec![ContentBlock::text(text)])
             }
             "cancel" | "kill" => {
-                sem.clear_reclaimable();
+                let _ = gate.reap_slots();
                 let task_id = match params.task_id {
                     Some(ref id) => id,
                     None => {
@@ -570,9 +570,8 @@ impl CastorMcpServer {
                 let _ = registry
                     .cancel(task_id, Some("Cancelled by request.".into()))
                     .await;
-                // Reap any slot whose bound task just became terminal (the
-                // killed worker's own slot, left unreleased).
-                sem.clear_reclaimable();
+                // Reap any stale slot left behind by the killed worker.
+                let _ = gate.reap_slots();
                 CallToolResult::success(vec![ContentBlock::text(format!(
                     "Task '{task_id}' cancelled."
                 ))])

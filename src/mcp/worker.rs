@@ -20,12 +20,13 @@
 //! 1. Loads the [`JobSpec`].
 //! 2. Runs the DGI gatekeeper classification; a rejected dispatch fails
 //!    fast before any lease is held.
-//! 3. Acquires a token-budgeted execution slot from [`TaskSemaphore`].
+//! 3. Acquires an execution slot from the FIFO [`TaskGate`] (a queued task
+//!    whose record turns terminal — e.g. cancelled — aborts without claiming).
 //! 4. Transitions the task status to `Executing` in [`TaskRegistry`] and records its PID.
 //! 5. Sets up the session [`EventLogger`], indexes relevant skills, and prepares [`CompositeExecutor`].
 //! 6. Drives [`crate::runner::run_session`].
 //! 7. Mirrors terminal status (`Completed` or `Failed`) to [`TaskRegistry`].
-//! 8. Releases the slot lease on both success and failure.
+//! 8. Releases the slot (RAII `SlotGuard`) on every exit path.
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -37,7 +38,7 @@ use crate::runner::{self, ChatEngine};
 use crate::skills;
 use crate::state::StateDir;
 use crate::task::registry::{TaskRegistry, TaskStatus};
-use crate::task::semaphore::TaskSemaphore;
+use crate::task::semaphore::{GateError, TaskGate};
 use crate::tools::CompositeExecutor;
 use crate::tools::extensions::ExtensionBridge;
 
@@ -291,25 +292,14 @@ pub async fn run_job(spec: &JobSpec, state: &StateDir, config: &Config) -> Resul
     // `max_context` are not pinned, adopt the values discovered from the live
     // engine profile.
     let mut effective_config = config.clone();
-    let budget = if let Ok(profile) = lc.profile().await {
+    if let Ok(profile) = lc.profile().await {
         if effective_config.model.is_none() {
             effective_config.model = Some(profile.model_id.clone());
         }
         if effective_config.max_context.is_none() {
             effective_config.max_context = profile.max_context;
         }
-        let budget = profile.kv_pool_budget(&effective_config);
-        if budget.pool_capacity_tokens > 0
-            && effective_config
-                .max_context
-                .is_some_and(|mc| mc > budget.pool_capacity_tokens)
-        {
-            effective_config.max_context = Some(budget.pool_capacity_tokens);
-        }
-        Some(budget)
-    } else {
-        None
-    };
+    }
 
     let engine = match EngineClient::from_config(&effective_config) {
         Ok(eng) => eng,
@@ -321,7 +311,7 @@ pub async fn run_job(spec: &JobSpec, state: &StateDir, config: &Config) -> Resul
             return Err(err_msg);
         }
     };
-    run_job_with_engine_budgeted(spec, state, &effective_config, &engine, budget).await
+    run_job_with_engine(spec, state, &effective_config, &engine).await
 }
 
 /// Execute a job specification with a provided [`ChatEngine`] (supports mock engines in tests).
@@ -330,18 +320,6 @@ pub async fn run_job_with_engine(
     state: &StateDir,
     config: &Config,
     engine: &dyn ChatEngine,
-) -> Result<String, String> {
-    run_job_with_engine_budgeted(spec, state, config, engine, None).await
-}
-
-/// Execute a job specification with a provided [`ChatEngine`] and an optional
-/// physical KV-pool budget from [`crate::engine::EngineProfile::kv_pool_budget`].
-pub async fn run_job_with_engine_budgeted(
-    spec: &JobSpec,
-    state: &StateDir,
-    config: &Config,
-    engine: &dyn ChatEngine,
-    budget: Option<crate::engine::backend::KvPoolBudget>,
 ) -> Result<String, String> {
     let registry = TaskRegistry::new(state);
     let max_slots = config.max_concurrent_tasks as usize;
@@ -494,59 +472,18 @@ pub async fn run_job_with_engine_budgeted(
         s
     };
 
-    // 3. Acquire execution slot (token-budgeted). The pool's total budget is
-    //    `budget.pool_capacity_tokens` (or `max_ctx` when no engine budget is
-    //    provided), plus `per_slot_state_tokens` per active slot. Include
-    //    built-in tool schemas in the pre-slot `/tokenize` count so Turn-1
-    //    admission and resume watermarking match `run_session`.
-    let pool_budget = budget.map(|b| b.pool_capacity_tokens).unwrap_or(max_ctx);
-    let per_slot_state_tokens = budget.map(|b| b.per_slot_state_tokens).unwrap_or(0);
-    let sem = TaskSemaphore::new(state, max_slots)
-        .with_token_budget(pool_budget)
-        .with_per_slot_state_tokens(per_slot_state_tokens);
-    let builtin_tools = crate::tools::builtin_tool_schemas();
-
-    let initial_tokens = {
-        let mut init_msgs = vec![runner::messages::msg("system", &system_prompt)];
-        if let Some(history) = runner::context::load_messages(state, &spec.session_id)
-            && !history.is_empty()
-        {
-            let mut candidate = Vec::with_capacity(1 + history.len() + 1);
-            candidate.push(runner::messages::msg("system", &system_prompt));
-            candidate.extend(history.iter().cloned());
-            candidate.push(runner::messages::msg("user", &user_prompt));
-            let fits_watermark = if max_ctx > 0 {
-                if let Some(exact) = engine.count_tokens(&candidate, &builtin_tools).await {
-                    exact <= runner::context::watermark_tokens(max_ctx as usize)
-                } else {
-                    runner::context::should_resume(&history, &user_prompt, max_ctx as usize)
-                }
-            } else {
-                true
-            };
-            if fits_watermark {
-                init_msgs.extend(history);
-            }
-        }
-        init_msgs.push(runner::messages::msg("user", &user_prompt));
-        if let Some(exact) = engine.count_tokens(&init_msgs, &builtin_tools).await {
-            exact.min(u32::MAX as usize) as u32
-        } else {
-            let has_history = init_msgs.len() > 2;
-            let resumed_tokens = if has_history {
-                runner::context::resumed_history_tokens(state, &spec.session_id, Some(max_ctx))
-            } else {
-                0
-            };
-            let prompt_tokens = runner::context::uncounted_tail_tokens(&[runner::messages::msg(
-                "user",
-                &user_prompt,
-            )]) as u32;
-            prompt_tokens.saturating_add(resumed_tokens)
+    // 3. Acquire an execution slot from the FIFO gate. If the task reaches a
+    //    terminal state (e.g. cancelled) while queued, the wait aborts here
+    //    and no slot is ever claimed.
+    let gate = TaskGate::new(state, max_slots);
+    let guard = match gate.acquire(&spec.task_id).await {
+        Ok(guard) => guard,
+        Err(GateError::TaskTerminal { task_id }) => {
+            return Err(format!(
+                "Task '{task_id}' was cancelled while waiting for an execution slot."
+            ));
         }
     };
-    let lease = sem.acquire_with_tokens(&spec.task_id, initial_tokens).await;
-    let shared_lease = std::sync::Arc::new(std::sync::Mutex::new(lease));
 
     // 4. Transition status to Executing and stamp worker PID — but never
     //    resurrect a cancelled task: a cancel that lands while this worker
@@ -568,9 +505,8 @@ pub async fn run_job_with_engine_budgeted(
             .map(|r| r.status == TaskStatus::Cancelled)
             .unwrap_or(false);
         if cancelled {
-            let guard = shared_lease.lock().unwrap();
-            let _ = sem.release(&guard);
-            sem.clear_reclaimable();
+            guard.release();
+            let _ = gate.reap_slots();
             return Err("Task was cancelled before the worker started.".to_string());
         }
     }
@@ -639,12 +575,9 @@ pub async fn run_job_with_engine_budgeted(
             let _ = registry
                 .transition(&spec.task_id, TaskStatus::Failed, Some(err_msg.clone()))
                 .await;
-            let guard = shared_lease.lock().unwrap();
-            let _ = sem.release(&guard);
-            // Defensive sweep: reclaim any orphaned slot (our lease is bound
-            // to a now-terminal task; the reaper also covers the case where
-            // this worker dies before releasing).
-            sem.clear_reclaimable();
+            // The RAII guard releases the slot on scope exit; sweep any
+            // other stale slot this crash may have left behind.
+            let _ = gate.reap_slots();
             return Err(err_msg);
         }
     };
@@ -670,12 +603,6 @@ pub async fn run_job_with_engine_budgeted(
     // are spooled to the scratch dir (keeping the in-conversation footprint
     // bounded and the Turn-1 prefix stable).
     options.tool_spill_bytes = Some(config.tool_spill_bytes);
-    options = options.with_lease_context(runner::LeaseYieldContext {
-        sem: std::sync::Arc::new(sem.clone()),
-        lease: shared_lease.clone(),
-        task_id: spec.task_id.clone(),
-    });
-
     // 8. Run session loop. The system prompt is the byte-identical warm KV
     //    prefix; the (variable) user message carries the CPG/PPR + DGI
     //    augmentation, so a resumed continuation reuses the exact same system
@@ -729,11 +656,9 @@ pub async fn run_job_with_engine_budgeted(
             let _ = registry
                 .transition(&spec.task_id, terminal_status, Some(reason))
                 .await;
-            let guard = shared_lease.lock().unwrap();
-            let _ = sem.release(&guard);
-            // Defensive sweep: our lease is bound to a now-terminal task, so
-            // the reaper reclaims any orphaned slot this worker left behind.
-            sem.clear_reclaimable();
+            // The RAII guard releases the slot on scope exit; sweep any
+            // other stale slot this worker left behind.
+            let _ = gate.reap_slots();
             // Refresh `telemetry/stats.json` from the final session ledger so
             // the stats file stays current after every completed or failed
             // session (best-effort: a write failure never breaks the worker).
@@ -755,11 +680,9 @@ pub async fn run_job_with_engine_budgeted(
             let _ = registry
                 .transition(&spec.task_id, TaskStatus::Failed, Some(err_msg.clone()))
                 .await;
-            let guard = shared_lease.lock().unwrap();
-            let _ = sem.release(&guard);
-            // Defensive sweep: our lease is bound to a now-terminal task, so
-            // the reaper reclaims any orphaned slot this worker left behind.
-            sem.clear_reclaimable();
+            // The RAII guard releases the slot on scope exit; sweep any
+            // other stale slot this worker left behind.
+            let _ = gate.reap_slots();
             // Refresh `telemetry/stats.json` from the final session ledger so
             // the stats file stays current after every completed or failed
             // session (best-effort: a write failure never breaks the worker).

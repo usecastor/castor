@@ -23,7 +23,7 @@ use tokio::sync::{Mutex, broadcast};
 
 use crate::platform::now_epoch_ms as now_ms;
 use crate::state::StateDir;
-use crate::task::semaphore::{TaskSemaphore, pid_alive};
+use crate::task::semaphore::{TaskGate, pid_alive};
 
 /// Hard cap on the elastic turn budget.
 pub const MAX_ELASTIC_TURNS: u32 = 200;
@@ -591,22 +591,12 @@ impl TaskRegistry {
             .unwrap_or(0)
     }
 
-    /// Reap orphaned **slot** leases: delete any `<state>/tasks/slots/slot_N.json`
-    /// whose owner pid is dead (including zombies) or whose bound task has
-    /// reached a terminal state (completed / failed / cancelled).
-    ///
-    /// This is the zombie-slot reaper. A worker that dies (panic, kill, crash)
-    /// after marking its task terminal but before releasing its slot leaves the
-    /// lease file on disk; while that worker's pid still exists the plain
-    /// dead-owner check would not reclaim the slot, deadlocking every other
-    /// tenant. Checking the bound task's terminal state reclaims such slots
-    /// promptly. A live worker whose task is still active is never reaped, so a
-    /// healthy long-running task is never false-positived.
-    ///
-    /// Returns the number of slot leases removed. Idempotent.
+    /// Reap stale **slot** files: delete any `<state>/tasks/slots/slot_N.json`
+    /// whose owner pid is dead (including zombies). A live owner's slot is
+    /// never reaped. Returns the number of slot files removed. Idempotent.
     pub async fn reap_slots(&self) -> usize {
         let state = self.state.clone();
-        tokio::task::spawn_blocking(move || TaskSemaphore::new(&state, 1).reap_slots())
+        tokio::task::spawn_blocking(move || TaskGate::new(&state, 1).reap_slots())
             .await
             .unwrap_or(0)
     }
@@ -1183,106 +1173,60 @@ mod tests {
         assert!(rec.ended_at.is_some());
     }
 
-    /// The slot reaper must reclaim orphaned slot leases two ways:
-    /// (a) the bound task has reached a terminal state (a worker that died
-    /// after marking its task terminal but before releasing its slot), and
-    /// (b) the owner pid is dead. A live worker whose task is still active must
-    /// never be reclaimed.
+    /// The slot reaper reclaims slot files whose owner pid is dead (crashed
+    /// workers, zombies); a live owner's slot is never reclaimed.
     #[tokio::test]
-    async fn reap_slots_reclaims_terminal_task_and_dead_owner_leases() {
-        use crate::task::semaphore::{Lease, TaskSemaphore};
+    async fn reap_slots_reclaims_dead_owner_slot_files_only() {
+        use crate::task::semaphore::{Slot, TaskGate};
 
         let state = tmp_state();
         let reg = TaskRegistry::new(&state);
-        let sem = TaskSemaphore::new(&state, 4);
+        let gate = TaskGate::new(&state, 4);
         let now = now_ms();
         let me = std::process::id() as u32;
         let dead = dead_pid();
 
-        // Create a real completed task (disk mirror present + terminal).
-        let done = reg.create("p", "/tmp", "s").await.unwrap();
-        let _ = reg
-            .transition(&done, TaskStatus::Executing, None)
-            .await
-            .unwrap();
-        let _ = reg
-            .transition(&done, TaskStatus::Completed, None)
-            .await
-            .unwrap();
-
-        // Slot 0: bound to a *terminal* task, owned by a LIVE pid (ourself).
-        // The dead-owner rule alone would NOT reclaim this, but the
-        // terminal-task rule must.
+        // Slot 0: owned by a DEAD pid (a crashed worker that never released).
         fs::write(
-            sem.slot_path(0),
-            serde_json::to_string(&Lease {
-                tenant: me,
-                task_id: done.clone(),
-                at: now,
-                hb: now,
-                context_tokens: 0,
-            })
-            .unwrap(),
-        )
-        .unwrap();
-
-        // Slot 1: bound to an *active* (executing) task, owned by a live pid.
-        // Must NOT be reclaimed (the live-worker invariant).
-        let active = reg.create("p", "/tmp", "s").await.unwrap();
-        let _ = reg
-            .transition(&active, TaskStatus::Executing, None)
-            .await
-            .unwrap();
-        let _ = reg.update(&active, |r| r.pid = Some(me)).await.unwrap();
-        fs::write(
-            sem.slot_path(1),
-            serde_json::to_string(&Lease {
-                tenant: me,
-                task_id: active.clone(),
-                at: now,
-                hb: now,
-                context_tokens: 0,
-            })
-            .unwrap(),
-        )
-        .unwrap();
-
-        // Slot 2: bound to a *nonexistent* task, owned by a DEAD pid.
-        // The dead-owner rule must reclaim it (and the missing task record
-        // must not be mistaken for terminal).
-        fs::write(
-            sem.slot_path(2),
-            serde_json::to_string(&Lease {
+            gate.slot_path(0),
+            serde_json::to_string(&Slot {
                 tenant: dead,
                 task_id: "task_ghost_never_created".into(),
                 at: now,
-                hb: now,
-                context_tokens: 0,
             })
             .unwrap(),
         )
         .unwrap();
 
-        let reaped = reg.reap_slots().await;
+        // Slot 1: owned by a LIVE pid (ourself) — must be kept.
+        fs::write(
+            gate.slot_path(1),
+            serde_json::to_string(&Slot {
+                tenant: me,
+                task_id: "task_live_owner".into(),
+                at: now,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
         assert_eq!(
-            reaped, 2,
-            "only slot 0 (terminal task) and slot 2 (dead owner) should be reclaimed"
+            reg.reap_slots().await,
+            1,
+            "only slot 0 (dead owner) should be reclaimed"
         );
         assert!(
-            !sem.slot_path(0).exists(),
-            "terminal-task slot must be reclaimed"
-        );
-        assert!(
-            sem.slot_path(1).exists(),
-            "live-worker / active-task slot must be kept"
-        );
-        assert!(
-            !sem.slot_path(2).exists(),
+            !gate.slot_path(0).exists(),
             "dead-owner slot must be reclaimed"
+        );
+        assert!(
+            gate.slot_path(1).exists(),
+            "live-owner slot must be kept"
         );
 
         // Idempotent: a second pass reaps nothing.
         assert_eq!(reg.reap_slots().await, 0);
+        let _ = fs::remove_file(gate.slot_path(1));
     }
 
     #[tokio::test]
