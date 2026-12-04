@@ -90,7 +90,10 @@ impl EngineLifecycle {
     /// an explicitly configured model must match one the engine reports
     /// (id or alias) or the canary fails.
     pub async fn canary(&self) -> bool {
-        if Backend::from_config(&self.config) == Backend::LlamaCpp {
+        if matches!(
+            Backend::from_config(&self.config),
+            Backend::LlamaCpp | Backend::Strata
+        ) {
             return self.readiness().await.is_ok();
         }
         self.legacy_canary().await
@@ -245,9 +248,12 @@ impl EngineLifecycle {
             .and_then(|v| u32::try_from(v).ok())
     }
 
-    /// Check readiness with diagnostics for the configured llama.cpp endpoint.
+    /// Check readiness with diagnostics for the configured llama.cpp / Strata endpoint.
     pub async fn readiness(&self) -> Result<(), LifecycleError> {
-        if Backend::from_config(&self.config) != Backend::LlamaCpp {
+        if !matches!(
+            Backend::from_config(&self.config),
+            Backend::LlamaCpp | Backend::Strata
+        ) {
             return if self.legacy_canary().await {
                 Ok(())
             } else {
@@ -586,95 +592,124 @@ pub(crate) async fn llama_readiness(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty() && *s != "auto");
-    for endpoint in ["health", "models"] {
-        let url = api_url(config, endpoint)?;
+
+    let health_urls = super::backend::health_candidates(config);
+    let mut health_ok = false;
+    let mut first_404_url: Option<String> = None;
+    let mut last_health_err: Option<String> = None;
+    for url in health_urls {
         let mut request = client.get(&url);
         if let Some(key) = &config.api_key {
             request = request.bearer_auth(key);
         }
-        let response = request
-            .send()
-            .await
-            .map_err(|e| format!("connection to {url} failed: {e}"))?;
-        let status = response.status();
-        let body = response
-            .text()
-            .await
-            .map_err(|e| format!("reading upstream HTTP {status} body from {url}: {e}"))?;
-        if !status.is_success() {
-            // llama.cpp serves `/health`; vLLM/OpenAI do not. If the configured
-            // `/health` 404s but `/models` actively serves a model, the endpoint
-            // is an OpenAI-compatible server, not llama.cpp — emit an actionable
-            // mismatch diagnostic.
-            if endpoint == "health"
-                && status == reqwest::StatusCode::NOT_FOUND
-                && let Some(serve) = probe_serving_models(config, client).await
-            {
-                return Err(format!(
-                    "{url} returned 404 on /health but {}/models is actively serving \
-                     {serve} — this is an OpenAI/vLLM endpoint, not llama.cpp. \
-                     Set CASTOR_ENGINE_TYPE=vllm and CASTOR_MODEL={serve}.",
-                    config
-                        .base_url
-                        .as_deref()
-                        .map(|b| b.trim_end_matches('/'))
-                        .unwrap_or("<base_url>"),
-                ));
+        match request.send().await {
+            Ok(response) => {
+                let status = response.status();
+                let body = response
+                    .text()
+                    .await
+                    .map_err(|e| format!("reading upstream HTTP {status} body from {url}: {e}"))?;
+                if !status.is_success() {
+                    if status == reqwest::StatusCode::NOT_FOUND && first_404_url.is_none() {
+                        first_404_url = Some(url.clone());
+                    }
+                    last_health_err = Some(format!("upstream HTTP {status} from {url}: {body}"));
+                    continue;
+                }
+                let value: Value = serde_json::from_str(&body)
+                    .map_err(|e| format!("malformed response from {url}: {e}"))?;
+                if value["status"] != "ok" {
+                    last_health_err = Some(format!("engine not ready at {url}: {body}"));
+                    continue;
+                }
+                health_ok = true;
+                break;
             }
-            return Err(format!("upstream HTTP {status} from {url}: {body}"));
+            Err(e) => {
+                last_health_err = Some(format!("connection to {url} failed: {e}"));
+            }
         }
-        let value: Value = serde_json::from_str(&body)
-            .map_err(|e| format!("malformed response from {url}: {e}"))?;
-        if endpoint == "health" {
-            if value["status"] != "ok" {
-                return Err(format!("engine not ready at {url}: {body}"));
+    }
+    if !health_ok {
+        if let Some(url_404) = first_404_url
+            && let Some(serve) = probe_serving_models(config, client).await
+        {
+            return Err(format!(
+                "{url_404} returned 404 on /health but {}/models is actively serving \
+                 {serve} — this is an OpenAI/vLLM endpoint, not llama.cpp. \
+                 Set CASTOR_ENGINE_TYPE=vllm and CASTOR_MODEL={serve}.",
+                config
+                    .base_url
+                    .as_deref()
+                    .map(|b| b.trim_end_matches('/'))
+                    .unwrap_or("<base_url>"),
+            ));
+        }
+        return Err(last_health_err.unwrap_or_else(|| "missing base_url in config".into()));
+    }
+
+    let url = api_url(config, "models")?;
+    let mut request = client.get(&url);
+    if let Some(key) = &config.api_key {
+        request = request.bearer_auth(key);
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|e| format!("connection to {url} failed: {e}"))?;
+    let status = response.status();
+    let body = response
+        .text()
+        .await
+        .map_err(|e| format!("reading upstream HTTP {status} body from {url}: {e}"))?;
+    if !status.is_success() {
+        return Err(format!("upstream HTTP {status} from {url}: {body}"));
+    }
+    let value: Value = serde_json::from_str(&body)
+        .map_err(|e| format!("malformed response from {url}: {e}"))?;
+    let models = value["data"]
+        .as_array()
+        .ok_or_else(|| format!("missing model list from {url}: {body}"))?;
+    match model {
+        None => {
+            let ids: Vec<&str> = models
+                .iter()
+                .filter_map(|entry| entry["id"].as_str())
+                .collect();
+            match ids.as_slice() {
+                [_single] => {}
+                [] => {
+                    return Err(format!(
+                        "cannot auto-bind a model: {url} reported no models"
+                    ));
+                }
+                many => {
+                    let shown = many.join(", ");
+                    return Err(format!(
+                        "cannot auto-bind a model: engine serves multiple models [{shown}]; \
+                         pin CASTOR_MODEL to one of them"
+                    ));
+                }
             }
-        } else {
-            let models = value["data"]
-                .as_array()
-                .ok_or_else(|| format!("missing model list from {url}: {body}"))?;
-            match model {
-                None => {
-                    let ids: Vec<&str> = models
-                        .iter()
-                        .filter_map(|entry| entry["id"].as_str())
-                        .collect();
-                    match ids.as_slice() {
-                        [_single] => {}
-                        [] => {
-                            return Err(format!(
-                                "cannot auto-bind a model: {url} reported no models"
-                            ));
-                        }
-                        many => {
-                            let shown = many.join(", ");
-                            return Err(format!(
-                                "cannot auto-bind a model: engine serves multiple models [{shown}]; \
-                                 pin CASTOR_MODEL to one of them"
-                            ));
-                        }
-                    }
-                }
-                Some(model) => {
-                    if !models.iter().any(|entry| {
-                        let id_match = entry["id"]
-                            .as_str()
-                            .map(|s| s.eq_ignore_ascii_case(model))
-                            .unwrap_or(false);
-                        let alias_match = entry["aliases"]
-                            .as_str()
-                            .map(|s| {
-                                s.split(|c: char| c.is_whitespace() || c == ',')
-                                    .any(|alias| alias.eq_ignore_ascii_case(model))
-                            })
-                            .unwrap_or(false);
-                        id_match || alias_match
-                    }) {
-                        return Err(format!(
-                            "configured model {model:?} not listed at {url}: {body}; set llama-server --alias to match CASTOR_MODEL"
-                        ));
-                    }
-                }
+        }
+        Some(model) => {
+            if !models.iter().any(|entry| {
+                let id_match = entry["id"]
+                    .as_str()
+                    .map(|s| s.eq_ignore_ascii_case(model))
+                    .unwrap_or(false);
+                let alias_match = entry["aliases"]
+                    .as_str()
+                    .map(|s| {
+                        s.split(|c: char| c.is_whitespace() || c == ',')
+                            .any(|alias| alias.eq_ignore_ascii_case(model))
+                    })
+                    .unwrap_or(false);
+                id_match || alias_match
+            }) {
+                return Err(format!(
+                    "configured model {model:?} not listed at {url}: {body}; set llama-server --alias to match CASTOR_MODEL"
+                ));
             }
         }
     }
@@ -1295,5 +1330,46 @@ mod tests {
         let lc = EngineLifecycle::new(&cfg, &state);
         assert!(lc.canary().await);
         assert_eq!(lc.canary_model().await.as_deref(), Some("remote-model"));
+    }
+
+    #[tokio::test]
+    async fn llama_readiness_accepts_root_health_when_v1_health_404s() {
+        let state = tmp_state();
+        let app = Router::new()
+            .route(
+                "/health",
+                get(|| async { Json(json!({"status": "ok", "service": "strata"})) }),
+            )
+            .route(
+                "/v1/health",
+                get(|| async { (axum::http::StatusCode::NOT_FOUND, "not found").into_response() }),
+            )
+            .route(
+                "/v1/models",
+                get(|| async {
+                    Json(json!({
+                        "data": [{"id": "qwen4-35b-a3b", "owned_by": "strata", "max_model_len": 262144}]
+                    }))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let base = format!("http://127.0.0.1:{}", addr.port());
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+
+        let mut cfg = test_config(&state, None, None);
+        cfg.engine_type = Some("llama.cpp".into());
+        cfg.model = None;
+        cfg.base_url = Some(format!("{base}/v1"));
+        assert!(llama_readiness(&cfg, &client).await.is_ok());
+
+        cfg.engine_type = Some("strata".into());
+        assert!(llama_readiness(&cfg, &client).await.is_ok());
     }
 }

@@ -358,11 +358,14 @@ impl EngineClient {
         if let Some(effort) = reasoning_effort {
             match self.backend.effort_serializer() {
                 super::backend::EffortSerializer::TopLevel => {
+                    let is_strata = self.backend == super::backend::Backend::Strata;
                     let normalized = match effort.trim().to_ascii_lowercase().as_str() {
-                        "high" | "xhigh" => Some("xhigh"),
-                        "medium" | "med" => Some("medium"),
+                        "high" => Some(if is_strata { "high" } else { "xhigh" }),
+                        "xhigh" => Some("xhigh"),
+                        "medium" | "med" => Some(if is_strata { "high" } else { "medium" }),
                         "low" => Some("low"),
-                        "none" | "off" | "false" | "0" | "" => None,
+                        "none" | "off" | "false" | "0" => Some("none"),
+                        "" => None,
                         _ => Some("xhigh"),
                     };
                     if let Some(tier) = normalized {
@@ -1961,5 +1964,31 @@ I will list the directory:
             "completion_tokens": 40
         });
         assert_eq!(parse_usage_tokens(&omitted).reasoning_tokens, None);
+    }
+
+    #[tokio::test]
+    async fn strata_effort_maps_medium_to_high_and_preserves_none() {
+        let base = start_echo_server().await;
+        let mut cfg = test_config(&base);
+        cfg.engine_type = Some("strata".into());
+        let client = EngineClient::from_config(&cfg).unwrap();
+
+        for (input, expected) in [
+            ("medium", "high"),
+            ("high", "high"),
+            ("xhigh", "xhigh"),
+            ("low", "low"),
+            ("none", "none"),
+            ("off", "none"),
+        ] {
+            let out = client.chat(&[msg()], &[], false, Some(input)).await.unwrap();
+            let sent = sent_body(&out);
+            assert_eq!(
+                sent.get("reasoning_effort").and_then(Value::as_str),
+                Some(expected),
+                "input={input}"
+            );
+            assert!(sent.get("chat_template_kwargs").is_none());
+        }
     }
 }
