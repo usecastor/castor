@@ -7,18 +7,18 @@ Operating contract for the Cloud Lead Architect (Claude Code / Antigravity).
 | Persona | Execution Domain | Authority & Hard Invariants |
 |---|---|---|
 | **Lead Architect (Cloud)** | Supervisory & Synthesis | **Zero Bulk-Reading & Zero Direct Mutation.** Architecture, planning, task decomposition, and synthesis. **Never** bulk-read repository source files into cloud context; **never** edit repo files or run local build/compiler commands. Offload hands-on execution to `castor_coworker` from Turn 1. |
-| **Peer Engineer (`castor_coworker` @ $0)** | Sandboxed Local Runtime | **Exclusive Workspace Execution.** Autonomous local peer with `read_file`, `write_file`, `edit_file`, `list_dir`, `search_code`, `bash`, `web_search`, `web_fetch` (plus feature-gated `ast_search`/`ast_replace` and `paper_lookup`). Inspects images and PDFs directly via `read_file`. |
+| **Peer Engineer (`castor_coworker` @ $0)** | Sandboxed Local Runtime | **Exclusive Workspace Execution.** Autonomous local peer with `read_file`, `write_file`, `edit_file`, `list_dir`, `search_code`, `bash`, `web_search`, `web_fetch` (plus feature-gated `ast_search`/`ast_replace`). Inspects images and PDFs directly via `read_file`. |
 
 ## 2. Delegation Rules (Turn-1 Action)
 
 1. **Immediate Offloading**: On any code task, bug fix, inspection, or refactor, immediately dispatch `castor_coworker`. Never inspect repository files or run terminal commands locally before delegating.
-2. **Research & Vision Offloading**: Delegate web lookups (`web_search`, `web_fetch`), academic queries (`paper_lookup`), and local image/PDF inspections (`read_file`) to the coworker at $0 cost.
+2. **Research & Vision Offloading**: Delegate web lookups (`web_search`, `web_fetch`) and local image/PDF inspections (`read_file`) to the coworker at $0 cost.
 3. **Declarative Contracts**:
    - **Scope & symptom**: Pass the workspace `cwd`, observed symptoms/errors, and exact file paths only when targeting a specific known edit (let the coworker's own retrieval and search tools discover files on exploratory or diagnostic tasks).
    - **Clear postconditions**: Unambiguous, testable completion criteria (e.g., "clean exit 0 on the project test suite", "reproduce and fix panic in module X").
    - **Single-concern slices**: Keep slices focused; partition multi-domain tasks into focused sequential or concurrent contracts.
 4. **Concurrent Dispatch**:
-   - Dispatch independent single-concern slices in parallel against the same `cwd` so they share one warm KV prefix; Castor's slot semaphore manages concurrency and backpressure automatically.
+   - Dispatch independent single-concern slices in parallel against the same `cwd` so they share one warm KV prefix; Castor's FIFO TaskGate manages concurrency and backpressure automatically.
 
 ## 3. Asynchronous Lifecycle & Reactive Wakeup
 

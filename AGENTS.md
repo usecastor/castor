@@ -19,10 +19,14 @@ sandbox.
 Lead Architect (cloud)
     |  MCP over stdio - castor_coworker, castor_task, castor_server
     v
-castor  (Rust MCP server; :18021 wait, :18022 SSE proxy)
+castor  (Rust MCP server; :18021 wait, :18030 trace)
     v
-Local engine (:18020) -> llama.cpp | vLLM | SGLang | Ollama | LM Studio | OpenAI-compatible
+Any OpenAI-compatible engine (:18020) -> Strata | Seppia | llama.cpp | vLLM | SGLang | Ollama | ...
 ```
+
+Castor speaks one wire contract — `/v1/chat/completions` with SSE streaming,
+top-level `reasoning_effort`, universal `/health` + `/v1/models` discovery, and
+an OpenAI `json_schema` DGI probe. There are zero hardcoded backend switches.
 
 The crate is a dual-target lib + bin. `bin/castor.js` is a thin npm/npx shim.
 
@@ -32,9 +36,8 @@ The crate is a dual-target lib + bin. `bin/castor.js` is a thin npm/npx shim.
 
 | Persona | Runtime | Mandate | Limits |
 |---|---|---|---|
-| **Lead Architect** | Cloud orchestrator | Architecture, decomposition, supervision, synthesis. Dispatch independent single-concern slices against the same workspace so they share one warm KV prefix. | Never bulk-read source into cloud context. Never author repo code directly. Never size concurrency manually; the slot semaphore admits work by token budget. Never substitute local shell/file edits when the coworker is unavailable. |
-| **Execution Coworker** | Local engine inside the Castor runtime | Exploration, editing, git and Python via `bash`, AST surgery, visual/PDF inspection, web/academic research. | Never authors high-level plans. Never escapes the workspace root. Tool refusals are binding. |
-| **Optimizer (Evo)** | Local batch runner | Propose -> evaluate -> select/revert against a deterministic fitness metric. | Snapshot before mutating. Revert on regression. Never edit outside the candidate's snapshot list. |
+| **Lead Architect** | Cloud orchestrator | Architecture, decomposition, supervision, synthesis. Dispatch independent single-concern slices against the same workspace so they share one warm KV prefix. | Never bulk-read source into cloud context. Never author repo code directly. Concurrency is bounded by the FIFO TaskGate (`max_concurrent_tasks`, default 1). Never substitute local shell/file edits when the coworker is unavailable. |
+| **Execution Coworker** | Local engine inside the Castor runtime | Exploration, editing, git and Python via `bash`, AST surgery, visual/PDF inspection, web research. | Never authors high-level plans. Never escapes the workspace root. Tool refusals are binding. |
 
 Honest attribution: claim coworker collaboration only when a `castor_coworker`
 call was dispatched and its output incorporated.
@@ -50,9 +53,9 @@ for the offline test gate.
 cargo build
 cargo run -- mcp                 # MCP server on stdio
 ./target/debug/castor install --client all
+./target/debug/castor server status
 ./target/debug/castor stats      # telemetry card
 ./target/debug/castor stats --verify
-./target/debug/castor archive    # move stale debris, never delete
 ```
 
 Verification gates (all must pass before a commit):
@@ -72,37 +75,36 @@ serving engine. Live GPU suites are `#[ignore]`-gated and require
 ## 3. Configuration
 
 Precedence: `CASTOR_*` environment > `$CASTOR_STATE_DIR/config.json` > defaults.
-One key per setting; no aliases.
+One flat file; unknown keys in `config.json` fail fast (`deny_unknown_fields`).
+There are no profiles, no `CASTOR_PROFILE`, and no `engine_type` — discovery is
+universal OpenAI (`/v1/models` + `/health`).
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `CASTOR_MODEL` | auto | Model id; discovered from `/v1/models` when unset. |
+| `CASTOR_MODEL` | auto | Model id; bound to the engine's single served model when unset. |
 | `CASTOR_BASE_URL` | `http://127.0.0.1:18020/v1` | OpenAI-compatible endpoint. |
 | `CASTOR_API_KEY` | `local-token` | Bearer token sent to the engine. |
-| `CASTOR_ENGINE_TYPE` | unset | `llama.cpp` \| `vllm` \| `sglang` \| `ollama` \| `lmstudio` \| `openai`. |
-| `CASTOR_PROFILE` | unset | Named profile from `config.json` `profiles`. |
 | `CASTOR_MAX_CONTEXT` | auto | Context ceiling; adopted from `max_model_len` when unset. |
-| `CASTOR_MAX_CONCURRENT_TASKS` | `4` | Cross-process execution slots. |
-| `CASTOR_LAUNCH_COMMAND` / `CASTOR_STOP_COMMAND` | profile | Engine lifecycle overrides. |
+| `CASTOR_MAX_CONCURRENT_TASKS` | `1` | FIFO TaskGate execution slots (N=1 local GPUs). |
+| `CASTOR_LAUNCH_COMMAND` / `CASTOR_STOP_COMMAND` | unset | Optional managed engine lifecycle. |
 | `CASTOR_BOOT_TIMEOUT_SECS` | `180` | Engine boot deadline. |
 | `CASTOR_TURN_TIMEOUT_SECS` | `600` | Per-turn watchdog. |
 | `CASTOR_MAX_TURN_REASONING_TOKENS` | `16384` | Reasoning budget per turn; `0` disables. |
-| `CASTOR_PORT_ENGINE` / `STATUS` / `PROXY` | `18020` / `18021` / `18022` | Serving, wait, and SSE proxy ports. |
+| `CASTOR_PORT_ENGINE` / `STATUS` | `18020` / `18021` | Serving and wait ports. |
 | `CASTOR_STATE_DIR` | `~/.castor` | Tasks, sessions, leases, logs, telemetry, archive. |
 | `CASTOR_TOOL_PREFIX` | `castor` | MCP tool namespace. |
 | `CASTOR_TOOL_SPILL_BYTES` | `8192` | Max tool output before spilling to disk. |
 | `CASTOR_WORKSPACE_SKELETON` | `true` | Prepend the deterministic workspace skeleton. |
-| `CASTOR_DGI_REJECT_MARGIN` / `CASTOR_DGI_TIMEOUT_SECS` | `0.75` / internal | DGI admission margin and timeout. |
+| `CASTOR_DGI_REJECT_MARGIN` | `0.75` | DGI log-odds admission margin. |
 | `CASTOR_DGI_BYPASS_WARM_SESSION` | `true` | Bypass DGI for resumed warm sessions. |
-| `CASTOR_SEARXNG_URL` / `CASTOR_BRAVE_API_KEY` | `http://127.0.0.1:8888/` / unset | Search backends. |
-| `CASTOR_OPENALEX_EMAIL` / `CASTOR_OPENALEX_API_KEY` | unset | `paper_lookup` polite pool. |
-| `CASTOR_SYSTEM_WATTS` (or `CASTOR_POWER_WATTS`) | `250` | Active system draw used by the energy estimate. |
-| `CASTOR_IDLE_WATTS` | `30` | Idle draw. |
-| `CASTOR_ELECTRICITY_RATE` (or `..._USD`) | `0.18` | $/kWh. |
-| `CASTOR_STATS_NO_CACHE` | unset | Set to bypass the telemetry projection cache. |
-| `CASTOR_VISION` / `CASTOR_ENABLE_VISION` | unset | Multimodal guard settings. |
+| `CASTOR_REASONING_OPEN_TAG` / `CLOSE_TAG` | `think` tags | Reasoning delimiters stripped from content. |
+| `CASTOR_SEARXNG_URL` / `CASTOR_BRAVE_API_KEY` | `http://127.0.0.1:8888` / unset | Search backends. |
+| `CASTOR_SYNC_TIMEOUT_SECS` | `15` | Zero-turn sync window; `0` backgrounds immediately. |
 
-Features: `default = ["mcp", "ast"]`; `evals`, `evo`, `paper`, `full`.
+File-only keys: `extra_body` (extra top-level JSON merged into every
+chat-completion request body) and `ports`.
+
+Features: `default = ["mcp", "ast"]` — nothing else.
 
 ---
 
@@ -115,10 +117,11 @@ specific retrieval attaches to the user turn. Resumed sessions preserve the
 prefix. Never inject a timestamp, session id, or prompt text into the system
 prompt.
 
-### 4.2 Slot Semaphore
-Concurrency is file-backed and token-budgeted against `max_context`
-(`src/task/semaphore/`). Admission is FIFO; saturation defers rather than
-overcommits; KV-pool backpressure ranks by `context_tokens` descending. Never
+### 4.2 FIFO TaskGate
+Concurrency is a minimal FIFO slot gate (`src/task/semaphore.rs`): cancel-aware
+queued waits (waiters re-read their task record while queued) and RAII slot
+guards release on every exit path. `max_concurrent_tasks` defaults to `1`
+(the `N=1` local GPU era) and is configurable for multi-slot endpoints. Never
 add a manual concurrency knob.
 
 ### 4.3 Runner
@@ -132,10 +135,13 @@ add a manual concurrency knob.
 - Tool refusals (`Access denied`, `Execution blocked`, `binary file`) are
   binding; do not route around them.
 
-### 4.4 Stream Proxy
-Loopback only, singleton lock, per-chunk SSE forwarding, UTF-8 reassembly,
-mid-stream error translation, repetition circuit breaker, multimodal request
-sanitization. Upstream 4xx is passed through verbatim.
+### 4.4 Streaming Salvage & Observation Masking
+A degenerate-stream circuit breaker halts runaway output; the bounded salvage
+pass (`src/runner/salvage.rs`) preserves the session `reasoning_effort`
+(KV-cache prefix invariant) and dispatches to the live Trace UI (`:18030`). An
+85% Tier-1 observation mask masks stale tool observations while preserving
+97–99.6% KV-cache prefix reuse; resumed histories roll over at the
+ceiling-aligned watermark with a `[Prior Session Summary]` block.
 
 ### 4.5 Telemetry Contract
 The session ledger (`<state>/sessions/*/events.jsonl`) plus terminal task
@@ -155,10 +161,8 @@ derivation.
   Plain OpenAI-compatible servers publish none.
   Client `ttft_ms` / `total_ms` / `tokens_per_sec` are end-to-end
   observations, never hardware metrics.
-- Sessions recorded before engine timings existed are backfilled from
-  `<state>/telemetry/velocity_backfill.json`, produced by
-  `scripts/backfill_velocity.py` from engine-measured request traces. Native
-  engine timings always win, and the sidecar records the method.
+- Sessions recorded before engine timings existed are backfilled from engine-measured
+  request traces. Native engine timings always win, and the sidecar records the method.
 - `inference_compute_ms` is the sum of per-request prefill + decode. It can
   exceed session wall clock when slots overlap and is labelled accordingly.
 - Cost uses a list price with a 5-minute cache TTL. Benchmark: Claude
@@ -175,9 +179,9 @@ derivation.
   compute time when available and the full active draw otherwise.
 
 ### 4.6 Archive, Never Delete
-`castor archive` moves dispatch JobSpecs, log/scratch debris older than 14 days,
-superseded telemetry artifacts, and the legacy baseline into
-`<state>/archive/<epoch-ms>/`. Session ledgers and terminal task records stay.
+State maintenance moves stale dispatch JobSpecs, log/scratch debris older than 14
+days, and superseded telemetry artifacts into `<state>/archive/<epoch-ms>/`.
+Session ledgers and terminal task records stay.
 
 ---
 
@@ -185,8 +189,8 @@ superseded telemetry artifacts, and the legacy baseline into
 
 Lean core: `read_file`, `write_file`, `edit_file`, `list_dir`, `search_code`,
 `bash`, `web_search`, `web_fetch`, plus `finish`. Feature-gated:
-`ast_search` / `ast_replace` (`ast`), `paper_lookup` (`paper`), `python_repl`
-and git helpers where configured.
+`ast_search` / `ast_replace` (`ast`, enabled by default). The crate surface is
+`default = ["mcp", "ast"]` — nothing else.
 
 - Path containment: five layers in `src/tools/sandbox/` (lexical normalization,
   canonical root, symlink realpath, out-of-tree refusal, binary sniffer).
@@ -233,7 +237,7 @@ Never weaken containment or scanner rules without explicit approval.
 
 ## 8. Never
 
-- Commit `.evo/`, `.scratch/`, archives, or `*.log`.
+- Commit `.scratch/`, archives, or `*.log`.
 - Let file or shell operations escape the workspace root.
 - Dump binary bytes into text buffers; PDFs are parsed in memory.
 - Delete or weaken a failing test.
