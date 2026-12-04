@@ -17,7 +17,6 @@
 //!     <name>.count         # wedge counter (integer)
 //!   logs/
 //!     status_server.log   # daemon stdout/stderr (append)
-//!     proxy.log           # daemon stdout/stderr (append)
 //! ```
 
 use std::fs::{self, File, OpenOptions};
@@ -191,7 +190,7 @@ impl Locks {
     /// Acquire the exclusive lock `name`, additionally reclaiming any in-TTL
     /// lock whose recorded `pid` is no longer alive (including Linux zombies).
     ///
-    /// Used by long-lived singleton daemons (`proxy`, `status`) so a forced
+    /// Used by long-lived singleton daemons (`status`) so a forced
     /// restart after `SIGKILL` does not leave the service locked out until the
     /// full TTL expires.
     pub fn acquire_live(&self, name: &str, ttl_ms: u64) -> io::Result<AcquireResult> {

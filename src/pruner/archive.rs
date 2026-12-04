@@ -103,7 +103,7 @@ pub fn archive_state(root: &Path) -> Result<Vec<String>, String> {
         }
     }
 
-    // 2. Stale engine / proxy logs.
+    // 2. Stale engine logs.
     let logs_dir = root.join("logs");
     if let Ok(rd) = fs::read_dir(&logs_dir) {
         let logs_dest = dest.join("logs");

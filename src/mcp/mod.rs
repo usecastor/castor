@@ -719,7 +719,7 @@ impl ServerHandler for CastorMcpServer {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_server_info(
             rmcp::model::Implementation::new("castor", env!("CARGO_PKG_VERSION"))
-                .with_description("Castor: Rust MCP toolchain and stream proxy"),
+                .with_description("Castor: Rust MCP toolchain"),
         )
     }
 
@@ -779,38 +779,20 @@ fn daemons_disabled() -> bool {
     std::env::var("CASTOR_DISABLE_DAEMONS").as_deref() == Ok("1")
 }
 
-/// Ensure both the status server (`:18021`) and stream proxy (`:18022`) are
-/// alive before dispatching or returning wait instructions. Uses fast HTTP
-/// probes when both are already healthy and self-heals either daemon if down.
+/// Ensure the status server (`:18021`) is alive before dispatching or
+/// returning wait instructions. Uses a fast HTTP probe when it is already
+/// healthy and self-heals the daemon if down.
 async fn ensure_daemons_alive(state: &StateDir, config: &crate::config::Config) {
     if daemons_disabled() {
         return;
     }
-    let status_fut = async {
-        let active = crate::task::wait::active_status_port(state, config.ports.status);
-        let ok = crate::task::wait::probe_status_port_for_state(state, active).await
-            || (active != config.ports.status
-                && crate::task::wait::probe_status_port_for_state(state, config.ports.status)
-                    .await);
-        if !ok {
-            crate::task::wait::ensure_status_server(state, config.ports.status).await;
-        }
-    };
-    let proxy_fut = async {
-        let active = crate::proxy::active_proxy_port(state, config.ports.proxy);
-        let ok = crate::proxy::probe_port(active).await
-            || (active != config.ports.proxy && crate::proxy::probe_port(config.ports.proxy).await);
-        if !ok {
-            let upstream_root = crate::proxy::resolve_upstream_root(config, None);
-            crate::proxy::ensure_proxy_server_for_upstream(
-                state,
-                config.ports.proxy,
-                &upstream_root,
-            )
-            .await;
-        }
-    };
-    tokio::join!(status_fut, proxy_fut);
+    let active = crate::task::wait::active_status_port(state, config.ports.status);
+    let ok = crate::task::wait::probe_status_port_for_state(state, active).await
+        || (active != config.ports.status
+            && crate::task::wait::probe_status_port_for_state(state, config.ports.status).await);
+    if !ok {
+        crate::task::wait::ensure_status_server(state, config.ports.status).await;
+    }
 }
 
 /// Build the user-facing long-poll wait commands (Windows `curl.exe` and

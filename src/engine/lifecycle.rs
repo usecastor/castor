@@ -826,7 +826,6 @@ mod tests {
             ports: Ports {
                 engine: 0,
                 status: 0,
-                proxy: 0,
             },
             max_concurrent_tasks: 1,
             tool_prefix: String::new(),

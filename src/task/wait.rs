@@ -1453,7 +1453,7 @@ mod tests {
     /// Serialize `USER` env mutations across tests. In edition 2024
     /// `std::env::set_var`/`remove_var` are `unsafe` (concurrent mutation
     /// from other test threads is UB), so the helper below wraps its
-    /// mutation in this lock, mirroring `proxy::sanitize`'s `ENV_LOCK`.
+    /// mutation in this lock.
     #[cfg(unix)]
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 

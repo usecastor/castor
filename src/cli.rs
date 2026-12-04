@@ -5,7 +5,6 @@ use clap::{Parser, Subcommand};
 use crate::config;
 use crate::engine;
 use crate::mcp;
-use crate::proxy;
 use crate::pruner;
 use crate::state;
 use crate::task;
@@ -15,7 +14,7 @@ use crate::telemetry;
 #[command(
     name = "castor",
     version,
-    about = "Castor: Rust MCP toolchain and stream proxy"
+    about = "Castor: Rust MCP toolchain"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -26,21 +25,6 @@ pub struct Cli {
 pub enum Command {
     /// Run the MCP server (default subcommand)
     Mcp,
-    /// Run the stream proxy
-    Proxy {
-        /// Override the state dir root
-        #[arg(long)]
-        state_dir: Option<String>,
-        /// Override the listen port
-        #[arg(long)]
-        port: Option<u16>,
-        /// Override the upstream engine port (localhost shorthand)
-        #[arg(long)]
-        engine_port: Option<u16>,
-        /// Override the full upstream engine root URL (e.g. http://127.0.0.1:18020)
-        #[arg(long)]
-        upstream: Option<String>,
-    },
     /// Run the status / long-poll HTTP server (singleton)
     Status {
         /// Override the state dir root
@@ -450,18 +434,8 @@ pub async fn run_with(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 // Best-effort, non-blocking bring-up of the status server
                 // (lock → probe → spawn if down → release). Never blocks serve.
                 task::wait::ensure_status_server(&state, loaded.config.ports.status).await;
-                // Best-effort, non-blocking bring-up of the stream proxy.
-                let upstream_root = proxy::resolve_upstream_root(&loaded.config, None);
-                proxy::ensure_proxy_server_for_upstream(
-                    &state,
-                    loaded.config.ports.proxy,
-                    &upstream_root,
-                )
-                .await;
                 let state = state.clone();
                 let status_port = loaded.config.ports.status;
-                let proxy_port = loaded.config.ports.proxy;
-                let upstream_root = upstream_root.clone();
                 Some(tokio::spawn(async move {
                     let mut ticker = tokio::time::interval(std::time::Duration::from_secs(5));
                     ticker.tick().await; // skip immediate tick
@@ -479,18 +453,6 @@ pub async fn run_with(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                         if !status_up {
                             task::wait::ensure_status_server(&state, status_port).await;
                         }
-
-                        let active_proxy = proxy::active_proxy_port(&state, proxy_port);
-                        let proxy_up = proxy::probe_port(active_proxy).await
-                            || (active_proxy != proxy_port && proxy::probe_port(proxy_port).await);
-                        if !proxy_up {
-                            proxy::ensure_proxy_server_for_upstream(
-                                &state,
-                                proxy_port,
-                                &upstream_root,
-                            )
-                            .await;
-                        }
                     }
                 }))
             };
@@ -498,33 +460,6 @@ pub async fn run_with(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             if let Some(supervisor) = supervisor {
                 supervisor.abort();
             }
-            res?;
-        }
-        Command::Proxy {
-            state_dir,
-            port,
-            engine_port,
-            upstream,
-        } => {
-            let loaded = config::load().map_err(|e| format!("config: {e}"))?;
-            let state = match state_dir {
-                Some(dir) => state::StateDir::new(crate::platform::to_host_path(dir)),
-                None => state::StateDir::from_config(&loaded.config),
-            };
-            let _ = state.ensure();
-            let port = port.unwrap_or(loaded.config.ports.proxy);
-            let upstream_root = upstream
-                .unwrap_or_else(|| proxy::resolve_upstream_root(&loaded.config, engine_port));
-            let server = proxy::ProxyServer::from_upstream_url(&state, upstream_root);
-            if !server.try_acquire_lock_with_retry(20, 50).await {
-                // Another live process holds the singleton lock: exit 0 with a
-                // single stderr line (never fight a live keeper).
-                eprintln!("proxy already running");
-                return Ok(());
-            }
-            let res = server.clone().serve(port).await;
-            let _ = std::fs::remove_file(state.ports().join("proxy.port"));
-            server.release_lock();
             res?;
         }
         Command::Status { state_dir, port } => {
@@ -810,7 +745,7 @@ mod tests {
 
     #[test]
     fn all_subcommands_parse() {
-        for name in ["mcp", "proxy", "status", "server", "config", "install", "clean", "stats"] {
+        for name in ["mcp", "status", "server", "config", "install", "clean", "stats"] {
             let args: Vec<&str> = match name {
                 "server" => vec!["castor", "server", "status"],
                 _ => vec!["castor", name],
@@ -972,7 +907,6 @@ mod tests {
             ports: config::Ports {
                 engine: port,
                 status: 0,
-                proxy: 0,
             },
             max_concurrent_tasks: 1,
             tool_prefix: String::new(),

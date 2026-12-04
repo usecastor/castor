@@ -106,7 +106,6 @@ impl Source {
 pub struct Ports {
     pub engine: u16,
     pub status: u16,
-    pub proxy: u16,
 }
 
 impl Default for Ports {
@@ -114,7 +113,6 @@ impl Default for Ports {
         Self {
             engine: 18020,
             status: 18021,
-            proxy: 18022,
         }
     }
 }
@@ -200,7 +198,6 @@ pub struct Sources {
     pub max_context: Source,
     pub port_engine: Source,
     pub port_status: Source,
-    pub port_proxy: Source,
     pub max_concurrent_tasks: Source,
     pub tool_prefix: Source,
     pub searxng_url: Source,
@@ -292,7 +289,6 @@ pub struct PartialProfile {
 pub struct PartialPorts {
     pub engine: Option<u16>,
     pub status: Option<u16>,
-    pub proxy: Option<u16>,
 }
 
 /// Load the effective configuration from the real environment.
@@ -462,25 +458,15 @@ pub fn load_with(get_env: impl Fn(&str) -> Option<String>) -> Result<LoadedConfi
     let env_boot_timeout = env_u64("CASTOR_BOOT_TIMEOUT_SECS")?;
     let env_port_engine = env_u16("CASTOR_PORT_ENGINE")?;
     let env_port_status = env_u16("CASTOR_PORT_STATUS")?;
-    let env_port_proxy = env_u16("CASTOR_PORT_PROXY")?;
 
     let file_ports = file.and_then(|f| f.ports.as_ref());
 
-    let (ports, (src_port_engine, src_port_status, src_port_proxy)) = {
+    let (ports, (src_port_engine, src_port_status)) = {
         let (engine, src_port_engine) =
             pick_u16(env_port_engine, file_ports.and_then(|p| p.engine), 18020);
         let (status, src_port_status) =
             pick_u16(env_port_status, file_ports.and_then(|p| p.status), 18021);
-        let (proxy, src_port_proxy) =
-            pick_u16(env_port_proxy, file_ports.and_then(|p| p.proxy), 18022);
-        (
-            Ports {
-                engine,
-                status,
-                proxy,
-            },
-            (src_port_engine, src_port_status, src_port_proxy),
-        )
+        (Ports { engine, status }, (src_port_engine, src_port_status))
     };
 
     let (model, src_model) = pick_str(env_str("CASTOR_MODEL"), file.and_then(|f| f.model.clone()));
@@ -626,7 +612,6 @@ pub fn load_with(get_env: impl Fn(&str) -> Option<String>) -> Result<LoadedConfi
             max_context: src_max_context,
             port_engine: src_port_engine,
             port_status: src_port_status,
-            port_proxy: src_port_proxy,
             max_concurrent_tasks: src_max_concurrent_tasks,
             tool_prefix: src_tool_prefix,
             searxng_url: src_searxng_url,
@@ -690,7 +675,6 @@ fn merge_partial_ports(a: Option<&PartialPorts>, b: Option<&PartialPorts>) -> Op
         (Some(p1), Some(p2)) => Some(PartialPorts {
             engine: p1.engine.or(p2.engine),
             status: p1.status.or(p2.status),
-            proxy: p1.proxy.or(p2.proxy),
         }),
         (Some(p), None) | (None, Some(p)) => Some(p.clone()),
         (None, None) => None,
@@ -752,12 +736,6 @@ pub fn format_loaded(loaded: &LoadedConfig) -> String {
         "ports.status",
         &c.ports.status.to_string(),
         s.port_status,
-    );
-    row(
-        &mut out,
-        "ports.proxy",
-        &c.ports.proxy.to_string(),
-        s.port_proxy,
     );
     row(
         &mut out,
@@ -1084,7 +1062,7 @@ mod tests {
             "launch_command": "qwen -s",
             "stop_command": "qwen -k",
             "max_context": 32768,
-            "ports": { "engine": 1, "status": 2, "proxy": 3 },
+            "ports": { "engine": 1, "status": 2 },
             "max_concurrent_tasks": 7,
             "tool_prefix": "cast",
             "searxng_url": "https://searxng.example",
@@ -1108,8 +1086,7 @@ mod tests {
             l.config.ports,
             Ports {
                 engine: 1,
-                status: 2,
-                proxy: 3
+                status: 2
             }
         );
         assert_eq!(l.config.max_concurrent_tasks, 7);
@@ -1132,7 +1109,6 @@ mod tests {
         assert_eq!(l.sources.max_context, Source::File);
         assert_eq!(l.sources.port_engine, Source::File);
         assert_eq!(l.sources.port_status, Source::File);
-        assert_eq!(l.sources.port_proxy, Source::File);
         assert_eq!(l.sources.max_concurrent_tasks, Source::File);
         assert_eq!(l.sources.tool_prefix, Source::File);
         assert_eq!(l.sources.searxng_url, Source::File);
@@ -1305,7 +1281,7 @@ mod tests {
                 ("CASTOR_PORT_ENGINE", "1111"),
                 ("CASTOR_PORT_STATUS", "2222"),
             ],
-            Some(r#"{"ports":{"engine":100,"status":200,"proxy":300}}"#),
+            Some(r#"{"ports":{"engine":100,"status":200}}"#),
         );
         assert_eq!(
             (l.config.ports.engine, l.sources.port_engine),
@@ -1315,15 +1291,10 @@ mod tests {
             (l.config.ports.status, l.sources.port_status),
             (2222, Source::Env)
         );
-        assert_eq!(
-            (l.config.ports.proxy, l.sources.port_proxy),
-            (300, Source::File)
-        );
         let l = load_case(&[], None);
         assert_eq!(l.config.ports, Ports::default());
         assert_eq!(l.sources.port_engine, Source::Default);
         assert_eq!(l.sources.port_status, Source::Default);
-        assert_eq!(l.sources.port_proxy, Source::Default);
     }
 
     #[test]
@@ -1348,10 +1319,6 @@ mod tests {
         assert_eq!(
             (l.config.ports.engine, l.sources.port_engine),
             (18020, Source::Default)
-        );
-        assert_eq!(
-            (l.config.ports.proxy, l.sources.port_proxy),
-            (18022, Source::Default)
         );
         // other defaults: concurrency is the Swarm baseline, `max_context` is
         // delegated to discovery (None), and `base_url` is the Swarm endpoint.
@@ -1422,23 +1389,6 @@ mod tests {
             }
             other => panic!("expected InvalidValue, got {other:?}"),
         }
-    }
-
-    #[test]
-    fn port_override_via_env() {
-        let l = load_case(
-            &[("CASTOR_PORT_PROXY", "9999")],
-            Some(r#"{"ports":{"proxy":8888}}"#),
-        );
-        assert_eq!(
-            (l.config.ports.proxy, l.sources.port_proxy),
-            (9999, Source::Env)
-        );
-        let l = load_case(&[], Some(r#"{"ports":{"proxy":8888}}"#));
-        assert_eq!(
-            (l.config.ports.proxy, l.sources.port_proxy),
-            (8888, Source::File)
-        );
     }
 
     #[test]

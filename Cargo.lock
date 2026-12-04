@@ -359,7 +359,6 @@ dependencies = [
  "clap",
  "content_inspector",
  "dunce",
- "encoding_rs",
  "futures-util",
  "getrandom 0.2.17",
  "html2md",
