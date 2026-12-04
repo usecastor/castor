@@ -13,6 +13,7 @@ pub enum Backend {
     #[default]
     Legacy,
     LlamaCpp,
+    Strata,
     Vllm,
     Generic,
 }
@@ -55,8 +56,10 @@ pub enum ReadinessKind {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProbeShape {
-    /// JSON-schema constrained chat completion
+    /// llama.cpp-style JSON-schema constrained chat completion (`json_object` + `schema`)
     JsonSchemaChat,
+    /// OpenAI-standard JSON-schema chat completion (`type: "json_schema"`)
+    OpenAiJsonSchemaChat,
     /// Guided-choice /completions
     GuidedChoiceCompletion,
 }
@@ -85,6 +88,7 @@ impl Backend {
         {
             Some("llama.cpp") | Some("llamacpp") | Some("llama_cpp") | Some("llama")
             | Some("bonsai") => Self::LlamaCpp,
+            Some("strata") => Self::Strata,
             Some("vllm") | Some("hyperqwen") => Self::Vllm,
             Some("generic") | Some("openai") | Some("sglang") | Some("ollama")
             | Some("lmstudio") => Self::Generic,
@@ -103,6 +107,14 @@ impl Backend {
                 readiness_kind: ReadinessKind::LlamaHealth,
                 probe_shape: ProbeShape::JsonSchemaChat,
                 is_managed: true,
+            },
+            Self::Strata => EngineCapabilities {
+                effort_serializer: EffortSerializer::TopLevel,
+                reasoning_format: ReasoningWireFormat::DeepSeekField,
+                stream_sentinel: StreamSentinel::RequiresDone,
+                readiness_kind: ReadinessKind::LlamaHealth,
+                probe_shape: ProbeShape::OpenAiJsonSchemaChat,
+                is_managed: false,
             },
             Self::Vllm | Self::Legacy => EngineCapabilities {
                 effort_serializer: EffortSerializer::ChatTemplateKwargs,
@@ -129,6 +141,7 @@ impl Backend {
         match self {
             Self::Legacy => "legacy",
             Self::LlamaCpp => "llama.cpp",
+            Self::Strata => "strata",
             Self::Vllm => "vllm",
             Self::Generic => "generic",
         }
@@ -228,7 +241,7 @@ fn models_candidates(config: &Config) -> Vec<String> {
 /// Candidate URLs for the `/health` probe: llama.cpp serves it under the
 /// API prefix and at the server root; vLLM serves it (as an empty 200)
 /// only at the root.
-fn health_candidates(config: &Config) -> Vec<String> {
+pub(crate) fn health_candidates(config: &Config) -> Vec<String> {
     let base = match config
         .base_url
         .as_deref()
@@ -340,10 +353,12 @@ impl EngineProfile {
         }
 
         let mut health_ok = false;
+        let mut health_is_strata = false;
         for url in health_candidates(config) {
             match fetch_json(client, config, &url).await {
                 Ok(json) if json.get("status").and_then(Value::as_str) == Some("ok") => {
                     health_ok = true;
+                    health_is_strata = json.get("service").and_then(Value::as_str) == Some("strata");
                     break;
                 }
                 _ => continue,
@@ -383,7 +398,9 @@ impl EngineProfile {
             })
             .unwrap_or_default();
 
-        let backend = if owned_by("vllm") || version.is_some() {
+        let backend = if owned_by("strata") || health_is_strata {
+            Backend::Strata
+        } else if owned_by("vllm") || version.is_some() {
             Backend::Vllm
         } else if health_ok || owned_by("llama.cpp") {
             Backend::LlamaCpp
@@ -986,5 +1003,40 @@ vllm:cache_config_info{block_size=\"16\",cache_dtype=\"auto\",enable_prefix_cach
         let b4 = llama.kv_pool_budget(&cfg);
         assert_eq!(b4.pool_capacity_tokens, 65_536);
         assert_eq!(b4.per_slot_state_tokens, 0);
+    }
+
+    #[tokio::test]
+    async fn discover_strata_from_health_and_owned_by() {
+        let base = serve(
+            Router::new()
+                .route(
+                    "/health",
+                    get(|| async { Json(json!({"status": "ok", "service": "strata"})) }),
+                )
+                .route(
+                    "/v1/models",
+                    get(|| async {
+                        Json(json!({
+                            "data": [{
+                                "id": "qwen4-35b-a3b",
+                                "owned_by": "strata",
+                                "max_model_len": 262144
+                            }]
+                        }))
+                    }),
+                ),
+        )
+        .await;
+        let cfg = test_config(Some(format!("{base}/v1")), None);
+        let profile = EngineProfile::discover(&cfg, &reqwest::Client::new())
+            .await
+            .unwrap();
+        assert_eq!(profile.backend, Backend::Strata);
+        assert_eq!(profile.model_id, "qwen4-35b-a3b");
+        assert_eq!(profile.max_context, Some(262_144));
+        assert_eq!(
+            profile.capabilities.probe_shape,
+            ProbeShape::OpenAiJsonSchemaChat
+        );
     }
 }

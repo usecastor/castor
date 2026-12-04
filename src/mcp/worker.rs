@@ -300,7 +300,11 @@ pub async fn run_job(spec: &JobSpec, state: &StateDir, config: &Config) -> Resul
         if effective_config.max_context.is_none() {
             effective_config.max_context = profile.max_context;
         }
-        if effective_config.engine_type.is_none() {
+        if effective_config.engine_type.is_none()
+            || (profile.backend == crate::engine::backend::Backend::Strata
+                && crate::engine::backend::Backend::from_config(&effective_config)
+                    == crate::engine::backend::Backend::LlamaCpp)
+        {
             effective_config.engine_type = Some(profile.backend.as_str().to_string());
         }
         let budget = profile.kv_pool_budget(&effective_config);

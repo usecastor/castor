@@ -278,7 +278,7 @@ fn probe_request(
             ],
             "stream": false,
             "temperature": 0.0,
-            "max_tokens": 64,
+            "max_tokens": 128,
             "reasoning_effort": "none",
             "logprobs": true,
             "top_logprobs": 20,
@@ -286,6 +286,32 @@ fn probe_request(
                 "type": "object", "properties": {"verdict": {"type": "string", "enum": [VERDICT_ADMIT, VERDICT_OVERLOADED]}},
                 "required": ["verdict"], "additionalProperties": false
             }}
+        }),
+        crate::engine::backend::ProbeShape::OpenAiJsonSchemaChat => json!({
+            "model": model,
+            "messages": [
+                {"role": "system", "content": format!("{CLASSIFY_RUBRIC}Return only JSON with a verdict field.")},
+                {"role": "user", "content": prompt}
+            ],
+            "stream": false,
+            "temperature": 0.0,
+            "max_tokens": 128,
+            "reasoning_effort": "none",
+            "logprobs": true,
+            "top_logprobs": 20,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "dgi_verdict",
+                    "strict": true,
+                    "schema": {
+                        "type": "object",
+                        "properties": {"verdict": {"type": "string", "enum": [VERDICT_ADMIT, VERDICT_OVERLOADED]}},
+                        "required": ["verdict"],
+                        "additionalProperties": false
+                    }
+                }
+            }
         }),
     }
 }
@@ -352,7 +378,8 @@ fn decode_probe_response_with_margin(
         crate::engine::backend::ProbeShape::GuidedChoiceCompletion => {
             decode_verdict_with_margin(val, reject_margin)
         }
-        crate::engine::backend::ProbeShape::JsonSchemaChat => {
+        crate::engine::backend::ProbeShape::JsonSchemaChat
+        | crate::engine::backend::ProbeShape::OpenAiJsonSchemaChat => {
             let choice = &val["choices"][0];
             if choice["finish_reason"] == "length" {
                 return Err("dispatch gate response exceeded its token limit".into());
@@ -361,7 +388,6 @@ fn decode_probe_response_with_margin(
                 .as_str()
                 .ok_or("missing dispatch gate content")?;
             #[derive(serde::Deserialize)]
-            #[serde(deny_unknown_fields)]
             struct ProbeVerdict {
                 verdict: String,
             }
@@ -444,7 +470,9 @@ pub async fn evaluate_configured_model_probe_with_metrics(
     let shape = Backend::from_config(config).probe_shape();
     let url = match shape {
         ProbeShape::GuidedChoiceCompletion => api_url(config, "completions")?,
-        ProbeShape::JsonSchemaChat => api_url(config, "chat/completions")?,
+        ProbeShape::JsonSchemaChat | ProbeShape::OpenAiJsonSchemaChat => {
+            api_url(config, "chat/completions")?
+        }
     };
     let payload = probe_request(shape, model, prompt);
 
@@ -989,6 +1017,42 @@ mod tests {
                 crate::engine::backend::ProbeShape::JsonSchemaChat,
                 &chat_no_lps,
                 1.2,
+            )
+            .unwrap(),
+            DgiVerdict::Admit
+        );
+    }
+
+    #[test]
+    fn openai_json_schema_chat_probe_uses_standard_schema_and_tolerates_extra_fields() {
+        let req = probe_request(
+            crate::engine::backend::ProbeShape::OpenAiJsonSchemaChat,
+            "qwen4-35b-a3b",
+            "audit logs",
+        );
+        assert_eq!(req["response_format"]["type"], json!("json_schema"));
+        assert_eq!(
+            req["response_format"]["json_schema"]["name"],
+            json!("dgi_verdict")
+        );
+        assert_eq!(
+            req["response_format"]["json_schema"]["strict"],
+            json!(true)
+        );
+        assert_eq!(req["max_tokens"], json!(128));
+        assert_eq!(req["reasoning_effort"], json!("none"));
+
+        let chat_extra = json!({
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {"content": r#"{"verdict":"ADMIT","reason":"bounded"}"#}
+            }]
+        });
+        assert_eq!(
+            decode_probe_response(
+                crate::engine::backend::ProbeShape::OpenAiJsonSchemaChat,
+                &chat_extra,
+                0.75,
             )
             .unwrap(),
             DgiVerdict::Admit
