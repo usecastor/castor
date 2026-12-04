@@ -306,10 +306,30 @@ impl TaskSemaphore {
                 w.channels.insert(id, tx);
             }
 
-            // Wait for a wake (release) or the poll timeout.
-            tokio::select! {
-                _ = rx => {}
-                _ = sleep(self.inner.poll_interval) => {}
+            // Wait for a wake (release), the poll timeout, or the bound task
+            // reaching a terminal state: a queued task cancelled while it
+            // waits must never claim a slot and resurrect itself.
+            {
+                let state = self.inner.state.clone();
+                let tid = task_id.to_string();
+                let cancelled = async move {
+                    loop {
+                        sleep(Duration::from_millis(250)).await;
+                        let path = state.tasks().join(format!("{tid}.json"));
+                        if let Ok(raw) = fs::read_to_string(&path)
+                            && let Ok(rec) =
+                                serde_json::from_str::<crate::task::registry::TaskRecord>(&raw)
+                            && rec.status.is_terminal()
+                        {
+                            break;
+                        }
+                    }
+                };
+                tokio::select! {
+                    _ = rx => {}
+                    _ = sleep(self.inner.poll_interval) => {}
+                    _ = cancelled => {}
+                }
             }
 
             // Remove our wait-queue entry (idempotent).

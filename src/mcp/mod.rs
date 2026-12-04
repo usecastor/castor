@@ -469,12 +469,10 @@ impl CastorMcpServer {
                         if let Some(pid) = t.pid {
                             crate::platform::kill_process_tree(pid);
                         }
+                        // Idempotent cancel: never errors on a task whose
+                        // worker reached a different terminal state first.
                         let _ = registry
-                            .transition(
-                                &t.id,
-                                crate::task::registry::TaskStatus::Cancelled,
-                                Some("Cancelled by request.".into()),
-                            )
+                            .cancel(&t.id, Some("Cancelled by request.".into()))
                             .await;
                         count += 1;
                     }
@@ -564,12 +562,13 @@ impl CastorMcpServer {
                 if let Some(pid) = rec.pid {
                     crate::platform::kill_process_tree(pid);
                 }
+                // Idempotent cancel: stamps terminal `cancelled` + `ended_at`
+                // on the disk mirror (what the Trace UI reads) even if the
+                // worker races to a different terminal state concurrently, and
+                // a repeat cancel is a no-op rather than an AlreadyTerminal
+                // error the UI would surface as a stuck live session.
                 let _ = registry
-                    .transition(
-                        task_id,
-                        crate::task::registry::TaskStatus::Cancelled,
-                        Some("Cancelled by request.".into()),
-                    )
+                    .cancel(task_id, Some("Cancelled by request.".into()))
                     .await;
                 // Reap any slot whose bound task just became terminal (the
                 // killed worker's own slot, left unreleased).

@@ -611,6 +611,55 @@ impl TaskRegistry {
             .unwrap_or(0)
     }
 
+    /// Cancel a task unconditionally: stamp terminal `cancelled`, set
+    /// `ended_at`, persist to the disk mirror, and wake terminal waiters.
+    ///
+    /// Unlike [`Self::transition`], cancelling is idempotent: a task that is
+    /// already `cancelled` returns `Ok` with its current record (a repeat
+    /// cancel is a no-op, not an error), and a task that reached a *different*
+    /// terminal state first (its worker completed/failed while the cancel was
+    /// in flight) keeps that state — the operator request simply no-ops.
+    /// Only `NotFound` is an error.
+    pub async fn cancel(&self, id: &str, reason: Option<String>) -> Result<TaskRecord, RegistryError>
+    {
+        let now = now_ms();
+        let mut map = self.inner.tasks.lock().await;
+        // Disk mirror first: the cancelling process is frequently a different
+        // process than the worker, so the on-disk record is the truth.
+        if let Ok(raw) = fs::read_to_string(self.task_path(id))
+            && let Ok(rec) = serde_json::from_str::<TaskRecord>(&raw)
+        {
+            map.insert(id.to_string(), rec);
+        }
+        let rec = map
+            .get_mut(id)
+            .ok_or_else(|| RegistryError::NotFound { id: id.to_string() })?;
+
+        if rec.status == TaskStatus::Cancelled {
+            let snapshot = rec.clone();
+            return Ok(snapshot);
+        }
+        if rec.status.is_terminal() {
+            // A different terminal state won the race; keep it untouched.
+            let snapshot = rec.clone();
+            return Ok(snapshot);
+        }
+
+        rec.status = TaskStatus::Cancelled;
+        rec.reason = reason;
+        rec.heartbeat = now;
+        rec.ended_at = Some(now);
+        let snapshot = rec.clone();
+        drop(map);
+        self.save_to_disk(&snapshot)?;
+        // Wake any waiters on the terminal transition (per-task broadcast).
+        let txs = self.inner.terminal_txs.lock().await;
+        if let Some(tx) = txs.get(id) {
+            let _ = tx.send(now);
+        }
+        Ok(snapshot)
+    }
+
     /// Extend the turn budget of an active task by `n` turns.
     ///
     /// Fails fast with [`RegistryError::NotFound`] if the task does not exist
@@ -734,6 +783,79 @@ mod tests {
         let from_disk: TaskRecord = serde_json::from_str(&raw).unwrap();
         assert_eq!(from_disk.status, TaskStatus::Completed);
         assert!(from_disk.ended_at.is_some());
+    }
+
+    /// Cancel semantics: a `queued` or `executing` task cancelled by request
+    /// must land in terminal `cancelled` with `ended_at` stamped, immediately
+    /// visible on the disk mirror (the Trace UI reads disk, not this process's
+    /// memory), and a repeat cancel must be an idempotent no-op rather than an
+    /// error.
+    #[tokio::test]
+    async fn cancel_marks_queued_and_executing_tasks_cancelled_immediately() {
+        for status in [TaskStatus::Queued, TaskStatus::Executing] {
+            let state = tmp_state();
+            let reg = TaskRegistry::new(&state);
+            let tid = reg.create("p", "/tmp", "s").await.unwrap();
+            if status == TaskStatus::Executing {
+                let _ = reg
+                    .transition(&tid, TaskStatus::Executing, None)
+                    .await
+                    .unwrap();
+            }
+
+            let before = now_ms();
+            let rec = reg
+                .cancel(&tid, Some("Cancelled by request.".into()))
+                .await
+                .unwrap();
+            assert_eq!(rec.status, TaskStatus::Cancelled, "{status:?} must cancel");
+            assert_eq!(rec.reason.as_deref(), Some("Cancelled by request."));
+            assert!(
+                rec.ended_at.is_some() && rec.ended_at.unwrap() >= before,
+                "cancel must stamp ended_at"
+            );
+
+            // Disk mirror (what the Trace UI reads) must show terminal
+            // cancelled immediately — never a lingering queued/executing card.
+            let raw = fs::read_to_string(reg.task_path(&tid)).unwrap();
+            let from_disk: TaskRecord = serde_json::from_str(&raw).unwrap();
+            assert_eq!(from_disk.status, TaskStatus::Cancelled);
+            assert!(from_disk.ended_at.is_some());
+            assert!(from_disk.status.is_terminal());
+
+            // Repeat cancel: idempotent no-op, never an error, never a
+            // regression back to queued.
+            let again = reg.cancel(&tid, None).await.unwrap();
+            assert_eq!(again.status, TaskStatus::Cancelled);
+
+            // A different terminal state that won the race is preserved.
+            let _ = std::fs::remove_dir_all(state.root());
+        }
+    }
+
+    /// A cancel racing a worker's own terminal transition must never error out
+    /// the MCP handler and never resurrect a terminal task: whichever terminal
+    /// state lands first wins, and both operations return `Ok`.
+    #[tokio::test]
+    async fn cancel_after_worker_terminal_state_is_ok_and_preserves_state() {
+        let state = tmp_state();
+        let reg = TaskRegistry::new(&state);
+        let id = reg.create("p", "/tmp", "s").await.unwrap();
+        let _ = reg
+            .transition(&id, TaskStatus::Executing, None)
+            .await
+            .unwrap();
+        // Worker completes while the cancel is in flight.
+        let _ = reg
+            .transition(&id, TaskStatus::Completed, Some("done".into()))
+            .await
+            .unwrap();
+
+        let rec = reg.cancel(&id, Some("Cancelled by request.".into())).await;
+        assert!(rec.is_ok(), "cancel after terminal must not error");
+        let rec = rec.unwrap();
+        assert_eq!(rec.status, TaskStatus::Completed);
+        assert!(rec.ended_at.is_some());
     }
 
     #[tokio::test]
