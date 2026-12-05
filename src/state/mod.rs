@@ -15,10 +15,8 @@
 //!     <name>.lock          # {pid, held_at, ttl}
 //!     <name>.lock.tombstone# inert, left in place
 //!     <name>.count         # wedge counter (integer)
-//!   evo/
 //!   logs/
 //!     status_server.log   # daemon stdout/stderr (append)
-//!     proxy.log           # daemon stdout/stderr (append)
 //! ```
 
 use std::fs::{self, File, OpenOptions};
@@ -78,10 +76,6 @@ impl StateDir {
         self.root.join("ports")
     }
 
-    pub fn evo(&self) -> PathBuf {
-        self.root.join("evo")
-    }
-
     pub fn logs(&self) -> PathBuf {
         self.root.join("logs")
     }
@@ -95,7 +89,6 @@ impl StateDir {
             self.telemetry(),
             self.locks(),
             self.ports(),
-            self.evo(),
             self.logs(),
         ] {
             fs::create_dir_all(&p)?;
@@ -197,7 +190,7 @@ impl Locks {
     /// Acquire the exclusive lock `name`, additionally reclaiming any in-TTL
     /// lock whose recorded `pid` is no longer alive (including Linux zombies).
     ///
-    /// Used by long-lived singleton daemons (`proxy`, `status`) so a forced
+    /// Used by long-lived singleton daemons (`status`) so a forced
     /// restart after `SIGKILL` does not leave the service locked out until the
     /// full TTL expires.
     pub fn acquire_live(&self, name: &str, ttl_ms: u64) -> io::Result<AcquireResult> {
@@ -517,7 +510,6 @@ mod tests {
         assert!(s.telemetry().is_dir());
         assert!(s.locks().is_dir());
         assert!(s.ports().is_dir());
-        assert!(s.evo().is_dir());
         assert!(s.logs().is_dir());
         assert_eq!(s.task_slots(), root.join("tasks").join("slots"));
     }

@@ -9,9 +9,10 @@
    prompt via the MCP tool `castor_coworker(prompt, cwd)`.
 2. **stdio MCP transport** carries the request to the **Castor Microkernel**, an in-process
    Rust runtime providing an 8-tool core and zero-trust workspace containment.
-3. **Castor → Local Serving Engine** over HTTP (`:18020`). The engine (vLLM, llama.cpp,
-   LM Studio, SGLang, Ollama) executes the tool loop (reading, editing, grepping, running tests)
-   at **$0 cloud token cost**.
+3. **Castor → Serving Engine** over one OpenAI-compatible wire contract
+   (`/v1/chat/completions`, SSE streaming). The engine (Strata, Seppia, llama.cpp, vLLM,
+   SGLang, Ollama, or any OpenAI-compatible API) executes the tool loop (reading, editing,
+   grepping, running tests) at **$0 cloud token cost**.
 4. The **concise, verified deliverable** returns to the cloud architect for final synthesis.
 
 For long tasks, the microkernel yields a durable task ID and a long-poll wait hook on
@@ -35,12 +36,37 @@ In a cloud-only agent, every tool output (reading 20 files, running `cargo test`
 
 ## Core Components
 
-### 1. DGI (Decomposition Granularity Index)
+### 1. The Backend-Agnostic Wire Contract
+
+Castor speaks exactly one protocol — the OpenAI-compatible API — with zero hardcoded
+backend switches (`src/engine/backend.rs`, `src/engine/provider.rs`):
+
+- **`/v1/chat/completions`** with SSE streaming and an optional **top-level
+  `reasoning_effort`** field (serialized verbatim, omitted when unset).
+- **Universal discovery**: `GET /v1/models` binds the model id and `max_model_len`;
+  `/health` confirms readiness. When `model` is unset (or `"auto"`), the profile binds
+  to the single served model; when `max_context` is unset, the engine-reported
+  `max_model_len` is adopted.
+- **OpenAI `json_schema` DGI probe** (see below) — no engine-specific probe dialects.
+- **`extra_body` JSON passthrough**: extra top-level keys from `config.json` merge into
+  every chat-completion request body without clobbering core `model` / `messages` /
+  `stream`, so exotic engine knobs work declaratively.
+- **Optional managed lifecycle**: `launch_command` / `stop_command` boot and tear down
+  the engine. Windows spawning uses handle-inherit safety so the parent console cannot
+  be torn down with the child, and the launched process tree is recorded in
+  `<state>/engine.pid` so `stop` terminates exactly the tree Castor started
+  (`src/engine/lifecycle.rs`).
+
+Any OpenAI-compatible endpoint works identically: Strata, Seppia, llama.cpp, vLLM,
+SGLang, Ollama, LM Studio, or a remote API.
+
+### 2. DGI (Decomposition Granularity Index)
 
 A **pre-execution firewall** that stops compound "mega-prompt" thrashing before it burns
-compute or leases a slot. A **1-forward-pass logit probe** (sub-25 ms on vLLM via `guided_choice`;
-scales with decode speed on llama.cpp) against the serving engine classifies the
-dispatch prompt with a strictly binary rule:
+compute or leases a slot. A **1-forward-pass probe** against the serving engine — a
+strict `response_format: { type: "json_schema" }` schema-constrained decode with
+`max_tokens: 128` (`src/mcp/dgi.rs`) — classifies the dispatch prompt with a strictly
+binary rule:
 
 ```
 delta_z = logP(OVERLOADED) − logP(ADMIT)
@@ -48,19 +74,15 @@ REJECT  if delta_z > 0.75
 ADMIT   otherwise
 ```
 
-The margin (`CASTOR_DGI_REJECT_MARGIN`, default `0.75`) is a hysteresis band
-calibrated on a live vLLM probe sweep (`.scratch/dgi_margin_sweep` over
-`evals/dgi/dataset.json`): it absorbs the near-tie scores of cohesive
-multi-file `ADMIT` slices (a 4-file subsystem audit must not be failed) while
-every genuine multi-subsystem monolith still clears it comfortably (the
-historical monoliths score +1.9 to +4.8 log-odds above it). The gate injects **no**
-advisory text into the worker prompt — it only decides admit vs. fail-fast.
-**Warm sessions** (continuations of an already-warm context) bypass the probe entirely with
-zero overhead. The probe is **engine-agnostic**: vLLM uses a `guided_choice` single-token
-completion; llama.cpp uses a schema-constrained JSON chat decode. Same decision rule,
-DRY request-builder and verdict-decoder core in [`src/mcp/dgi.rs`](../src/mcp/dgi.rs).
+The margin (`CASTOR_DGI_REJECT_MARGIN`, default `0.75`) is a hysteresis band that
+absorbs the near-tie scores of cohesive multi-file `ADMIT` slices while every genuine
+multi-subsystem monolith still clears it comfortably. The gate injects **no** advisory
+text into the worker prompt — it only decides admit vs. fail-fast. **Warm sessions**
+(continuations of an already-warm context) bypass the probe entirely with zero overhead.
+Because the probe uses the standard OpenAI `json_schema` contract, it works against any
+conformant endpoint without engine-specific branches.
 
-### 2. Zero-Turn Reactive Lifecycle
+### 3. Zero-Turn Reactive Lifecycle
 
 Tasks exceeding the sync window (default **15 s**, tunable via `CASTOR_SYNC_TIMEOUT_SECS`)
 yield a durable task ID and a CLI/HTTP long-poll wait hook:
@@ -75,37 +97,34 @@ The cloud supervisor blocks on that URL at **$0 token cost** and wakes reactivel
 millisecond execution completes without polling loops or prompt re-sends.
 Implemented in [`src/task/`](../src/task/).
 
-### 3. Token-Budget Semaphore & Cooperative Yielding
+### 4. Minimal FIFO TaskGate
 
-Zero-lock daemon. Slot admission is a **two-phase atomic `O_EXCL` lease**
-(claim → ownership-check release), with **zombie-aware Linux PID liveness**
-(via `/proc/{pid}/status`, `State: Z` is treated as dead so stale leases are reclaimed).
+A cancel-aware slot gate (`src/task/semaphore.rs`). Slots are cross-process leases on disk; waiters re-read their task record
+while queued so a cancelled task frees its slot immediately, and RAII guards release
+the slot on every exit path. `max_concurrent_tasks` defaults to **1** (the `N=1` local
+GPU era) and is configurable for multi-slot endpoints.
 
-The admission gate runs before a lease is claimed, summing live lease `context_tokens`
-against the aggregate KV pool (`pool_capacity_tokens`). Dispatches that would saturate
-the pool are enqueued in a dynamic FIFO wait-queue and admitted as slots free up.
-When pressure builds, the **cooperative yield gate** (`pool_yield_gate`) lets younger
-sessions voluntarily yield to older ones, preventing GPU VRAM thrashing under concurrency spikes.
-See [`src/task/semaphore/`](../src/task/semaphore/).
+### 5. Streaming Bounded Salvage & KV-Prefix Invariance
 
-### 4. Stream Proxy & Sanitizer
+A degenerate-stream circuit breaker halts runaway output mid-stream; a bounded salvage
+pass (`src/runner/salvage.rs`) recovers the session under two hard invariants:
 
-A real-time SSE proxy that monitors live model output on `:18022` for degenerate stream patterns:
+- The salvage dispatch preserves the session's `reasoning_effort` unchanged and appends
+  directives strictly to the prompt tail, so the KV-cache prefix stays valid and
+  recovery costs seconds instead of a cold prefill.
+- Salvage events dispatch to the live Trace UI (`castor trace`, `:18030`) as they
+  happen, so a stalled run is observable while it is being salvaged.
 
-- **UTF-8 packet-fragment reassembly**: Guarantees safe multi-byte and emoji boundaries across TCP chunks.
-- **Repetition circuit breaker**: Halts mid-stream degenerate loops (identical content repeating within a rolling window) before context exhaustion.
-- **Payload guards**: Filters malformed tool and image payloads before they reach the parser.
+### 6. Observation Masking & Context Ceilings
 
-See [`src/proxy/`](../src/proxy/) and [`src/engine/sanitize.rs`](../src/engine/sanitize.rs).
+- **85% Tier-1 observation mask**: once accumulated history crosses 85% of
+  `max_context`, stale tool observations are masked while the system/user prefix stays
+  byte-stable, preserving 97–99.6% KV-cache prefix reuse (`src/runner/context.rs`).
+- **Resume watermark**: persisted histories resume while within the ceiling-aligned
+  watermark and roll over with a `[Prior Session Summary]` block (carrying a grounded
+  `Mutated files:` receipt) once over budget.
 
-### 5. Evolutionary Optimizer (Evo)
-
-Closed-loop code mutation guided by an **append-only, cycle-proof lineage DAG**
-([`src/evo/`](../src/evo/)). Each mutation is gated on a **deterministic test fitness** evaluation;
-a **stagnation watchdog** ([`src/evo/watchdog.rs`](../src/evo/watchdog.rs)) inspects the DAG head and flags
-plateaus so the loop can be reset before drift accumulates.
-
-### 6. Lean 8-Tool Core
+### 7. Lean 8-Tool Core
 
 Eight core tools cover all workspace execution without bloat:
 
@@ -113,24 +132,26 @@ Eight core tools cover all workspace execution without bloat:
 read_file · write_file · edit_file · list_dir · search_code · bash · web_search · web_fetch
 ```
 
-Git operations (`git status`, `diff`, `log`, `commit`) and ad-hoc Python run natively through `bash`. Two optional feature gates extend capabilities for specialized workflows:
+Git operations (`git status`, `diff`, `log`, `commit`) and ad-hoc Python run natively through `bash`. One optional feature gate extends capabilities:
 
-- `ast`: Structural `ast_search` and `ast_replace` via ast-grep with automatic syntax rollback.
-- `paper`: Academic paper lookup (`paper_lookup`) against OpenAlex for verified research metadata and open-access PDFs.
+- `ast`: Structural `ast_search` and `ast_replace` via ast-grep with automatic syntax rollback (enabled by default).
 
-On top of the workspace tools, every build advertises the **`finish` control-flow termination tool**: it is *not* a workspace action (the session runner intercepts it in Phase 4 — after Phases 1→2→3 — and resolves the terminal outcome, never dispatching it to the executor). Its non-empty `summary` argument becomes the final report, so a model ends a session by calling `finish` rather than ending with plain text alone. Bounded plain-text nudges, a one-shot empty-`summary` rejection, and a one-shot unverified-code-edit verification intercept keep the loop honest and loop-proof.
+The crate surface is lean: `default = ["mcp", "ast"]` — nothing else.
 
-### 7. Lazy Skills Engine
+On top of the workspace tools, every build advertises the **`finish` control-flow termination tool**: it is *not* a workspace action (the session runner intercepts it after Phases 1→2→3 — and resolves the terminal outcome, never dispatching it to the executor). Its non-empty `summary` argument becomes the final report, so a model ends a session by calling `finish` rather than ending with plain text alone. Bounded plain-text nudges, a one-shot empty-`summary` rejection, and a one-shot unverified-code-edit verification intercept keep the loop honest and loop-proof.
+
+### 8. Lazy Skills Engine
 
 Compatible with the [`agentskills.io`](https://agentskills.io) `SKILL.md` standard. Skills are
 indexed in the system prompt with just their name and summary, and loaded on demand only when
 the active task requires them. This preserves the **Turn-1 KV prefix cache** across tasks in the
 same workspace so repeat prompts avoid full re-prefill penalties.
 
-### 8. In-Flight Context Ceiling & Zero-Invalidation Retries
+### 9. Native Windows + Native POSIX
 
-- **In-Flight 90% Context Ceiling**: Proactively monitors accumulated history during live execution. At ≥ 90% of `max_context`, tool execution is halted and the model cleanly synthesizes its final deliverable in the remaining headroom, eliminating upstream HTTP 400 context overflow crashes.
-- **Zero-Invalidation Retries**: Watchdog and stall retries pass the original reasoning effort unchanged and append directives strictly to the prompt tail, preserving 100% of the KV prefix cache from Token 0 (recovering in seconds instead of triggering a cold chunked prefill).
+There is no WSL bridging anywhere. The shell sandbox uses Windows Job Objects on Windows
+and POSIX process-tree kills on Linux/macOS; the AST gate and path containment run
+identically on both platforms.
 
 ---
 
@@ -142,43 +163,31 @@ persists the result; the projection cache is keyed by `(size, mtime)` so
 appended dispatches and task status transitions invalidate it.
 
 - Cache-read tokens come from engine usage only.
-- Decode and prefill speed come from `llama.cpp` `timings`, SGLang
-  `meta_info`, or vLLM per-request `metrics`. Sessions recorded before those
-  fields existed are backfilled per session from engine-measured request
-  traces (`scripts/backfill_velocity.py`); native
-  timings always win and the card labels backfilled turns.
-- `inference_compute_ms` is the sum of per-request prefill + decode and can
-  exceed wall clock when slots overlap.
-- Cost uses the benchmark list price with a 5-minute cache TTL (uncached prompt, cache read, expired cache write, output).
-- Task totals include every terminal status found on disk.
-- `castor stats --verify` compares a cold derivation with the cached one and
-  exits non-zero on drift.
+- Decode and prefill speed come from engine-reported timings when the serving
+  engine publishes them (e.g. llama.cpp `timings`, SGLang `meta_info`, or vLLM
+  per-request `metrics`). Sessions recorded before those fields existed are
+  backfilled per session from engine-measured request traces.
 
 ---
 
-## MCP Tool Surface
+## The Canonical Reference Stack
 
-Castor registers three stdio MCP tools:
+The deployment these numbers come from: **Qwen4-35B-A3B (`UD-IQ4_XS`)** on native
+Windows **Strata** (`qwen4-opt` + causal `DFlash2` speculative decoding, `int8` KV
+with `65K` resident, `--no-prefill-borrow`, `temp=1.0`, `reasoning_effort=high`, zero
+SSD KV writes, `N=1`, `262,144` daily context window; Qwen4 is natively `1,048,576`
+context, with `seppia --quant kv=seal2 --ctx 1048576` available as a specialty 1M
+engine).
 
-| MCP Tool | Purpose | Actions / Parameters |
-|---|---|---|
-| **`castor_coworker`** | Hands-on execution & peer programming | `prompt`, `cwd` — dispatches into the sandboxed 8-tool runtime + feature-gated `ast` / `paper` |
-| **`castor_task`** | Background task control & telemetry | `status` · `cancel` · `cancel_all` · `list` · `stats` · `extend_lease` |
-| **`castor_server`** | Local serving-engine supervisor | `status` · `start` · `stop` — managed engine lifecycle with health canaries and auto-healing |
+Verified Strata benchmarks: **259.3 tok/s** @ 41K, **250.3 tok/s** @ 96K, **240.0 tok/s**
+@ 129K, **202.6 tok/s** @ 249K; **0.577s TTFT / 270.3 tok/s** on cached `41K → +1.7K`
+Castor turns; **5/5** multi-needle recall at both `131K` and `245K`; `22.79 GiB` VRAM,
+`6–9.8 GB` RAM.
 
-### Tool Reference
-
-| Tool | Feature Gate | Capability |
-|---|---|---|
-| `read_file` | core | Read files, PDFs (in-memory text extraction), and images (PNG/JPG/WebP/GIF/BMP) |
-| `write_file` | core | Create or overwrite files within the workspace root |
-| `edit_file` | core | 4-tier resilient edit matcher (exact, CRLF/LF, whitespace-trimmed, relative-indent alignment) with uniqueness checks and atomic tempfile replacement |
-| `list_dir` | core | Directory listing with optional depth control |
-| `search_code` | core | Deterministic path-filtered literal text search (fixed strings) |
-| `bash` | core | Sandboxed shell with lexical command filter; native `git` and `python3` |
-| `web_search` | core | Web meta-search (SearXNG primary, Brave Search fallback) |
-| `web_fetch` | core | Fetch and convert HTML, PDF, or plaintext into clean Markdown |
-| `ast_search` | `ast` | Structural AST search via ast-grep (metavariables `$VAR`, `$$$ARGS`) |
-| `ast_replace` | `ast` | Structural AST refactoring with automatic rollback on syntax error |
-| `paper_lookup` | `paper` | Academic metadata via OpenAlex (titles, DOIs, affiliations, open-access PDFs) |
-| `finish` | core (control-flow) | Termination tool: carries a non-empty `summary`; intercepted in Phase 4 (never dispatched) to resolve the terminal report |
+The 92-day production ledger (`4 Sep – 5 Dec 2026`, live `castor stats`): **64,908 turns**,
+**1,523 sessions**, **89,577 tool calls** (97.4% success), **3.73B tokens** (3.65B prompt,
+3.41B cached = **94.2%** cache hit), **76.8M output tokens**. Primary peer-equivalent
+counterfactual (Claude Sonnet 5 / GPT-6.2-Sol, 5-min cache TTL): **$1,979.49** cloud API
+vs **$11.34** local power (62.99 kWh @ $0.18/kWh) — **$1,968.15 saved** (99.43% lower,
+177x cheaper). The same workload priced at flagship tiers models to **$3,280.65**
+(Claude Opus 5.5 / Gemini 4 Argon) and **$6,561.29** (GPT-6.2-Astra / Opus 5.5 Fast).

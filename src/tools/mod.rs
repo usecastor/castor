@@ -6,7 +6,7 @@
 //!
 //! Capability gates: the default build exposes a lean 8-tool *workspace*
 //! surface (file I/O, search, shell, web). `ast` adds structural AST surgery
-//! (`ast_search` / `ast_replace`) and `paper` adds OpenAlex `paper_lookup`.
+//! (`ast_search` / `ast_replace`).
 //! On top of those, every build advertises the `finish` **control-flow**
 //! termination tool ([`FINISH_TOOL_NAME`]): it is not a workspace tool — the
 //! session runner intercepts it in Phase 4 to resolve the terminal outcome —
@@ -18,8 +18,6 @@ pub mod extensions;
 pub mod fs;
 #[cfg(feature = "ast")]
 pub mod graph;
-#[cfg(feature = "paper")]
-pub mod paper;
 pub mod sandbox;
 pub mod shell;
 pub mod web;
@@ -32,8 +30,6 @@ use serde_json::{Value, json};
 
 use self::extensions::ExtensionBridge;
 use self::fs::FsExecutor;
-#[cfg(feature = "paper")]
-use self::paper::PaperClient;
 use self::web::WebClient;
 use crate::engine::ToolSchema;
 use crate::runner::{ToolError, ToolExecutor, ToolOutcome};
@@ -59,8 +55,6 @@ pub struct CompositeExecutor {
     cwd: Option<PathBuf>,
     fs: FsExecutor,
     web: WebClient,
-    #[cfg(feature = "paper")]
-    paper: PaperClient,
     brave_api_key: Option<String>,
     extensions: Option<ExtensionBridge>,
 }
@@ -71,20 +65,14 @@ impl CompositeExecutor {
         workspace_root: impl Into<PathBuf>,
         extensions: Option<ExtensionBridge>,
     ) -> Result<Self, fs::FsError> {
-        Self::with_config(workspace_root, None, None, None, None, extensions)
+        Self::with_config(workspace_root, None, None, extensions)
     }
 
     /// Create a new executor with explicit search configuration.
-    ///
-    /// The OpenAlex credentials (`openalex_email` / `openalex_api_key`) only
-    /// take effect when the `paper` feature is enabled; they are ignored
-    /// otherwise so the signature stays stable across feature sets.
     pub fn with_config(
         workspace_root: impl Into<PathBuf>,
         searxng_url: Option<String>,
         brave_api_key: Option<String>,
-        openalex_email: Option<String>,
-        openalex_api_key: Option<String>,
         extensions: Option<ExtensionBridge>,
     ) -> Result<Self, fs::FsError> {
         let root = crate::platform::to_host_path(workspace_root.into());
@@ -94,15 +82,11 @@ impl CompositeExecutor {
         let searx_base =
             searxng_url.or_else(|| crate::tools::web::DEFAULT_SEARXNG.map(str::to_string));
         let web = WebClient::with_base_urls(searx_base, None);
-        #[allow(unused_variables)]
-        let (paper_email, paper_key) = (openalex_email, openalex_api_key);
         Ok(Self {
             fs,
             workspace_root: root.clone(),
             cwd: None,
             web,
-            #[cfg(feature = "paper")]
-            paper: PaperClient::with_credentials(paper_email, paper_key),
             brave_api_key,
             extensions,
         })
@@ -115,10 +99,10 @@ impl CompositeExecutor {
     /// back to the workspace root — so an omitted `cwd` preserves the prior
     /// behavior exactly.
     ///
-    /// The value is canonicalized so a symlinked cwd (e.g. WSL's
-    /// `/home/apath -> /mnt/c/Users/apath`) and a differently-cased WSL
-    /// `/mnt/[a-z]` mount both compare consistently against the sandbox's
-    /// allowed roots and report a stable, printable path to the model.
+    /// The value is canonicalized so a symlinked cwd (e.g. a user-relocated
+    /// `/home/user -> /data/home`) and a differently-cased volume spelling
+    /// both compare consistently against the sandbox's allowed roots and
+    /// report a stable, printable path to the model.
     pub fn with_cwd(mut self, cwd: PathBuf) -> Self {
         let canonical = dunce::canonicalize(&cwd).unwrap_or_else(|_| cwd.clone());
         self.fs = self.fs.clone().with_base(Some(canonical.clone()));
@@ -129,13 +113,6 @@ impl CompositeExecutor {
     /// Set an explicit WebClient (useful for testing with mock base URLs).
     pub fn with_web_client(mut self, web: WebClient) -> Self {
         self.web = web;
-        self
-    }
-
-    /// Set an explicit PaperClient (useful for testing with mock base URLs).
-    #[cfg(feature = "paper")]
-    pub fn with_paper_client(mut self, paper: PaperClient) -> Self {
-        self.paper = paper;
         self
     }
 
@@ -163,8 +140,7 @@ impl CompositeExecutor {
 /// The default build exposes the lean 8-tool *workspace* surface
 /// (`read_file`, `write_file`, `edit_file`, `list_dir`, `search_code`,
 /// `bash`, `web_search`, `web_fetch`) followed by the `finish` control-flow
-/// termination tool. `ast` appends the structural AST surgery tools; `paper`
-/// appends OpenAlex `paper_lookup`.
+/// termination tool. `ast` appends the structural AST surgery tools.
 pub fn builtin_tool_schemas() -> Vec<ToolSchema> {
     // The `edit_file` and `write_file` descriptions depend on the `ast` feature gate:
     // with `ast`, writes pass an in-memory AST syntax gate before commit; without it,
@@ -179,8 +155,8 @@ pub fn builtin_tool_schemas() -> Vec<ToolSchema> {
     #[cfg(not(feature = "ast"))]
     const WRITE_FILE_DESC: &str = "Create or overwrite a file on disk (creates parent directories automatically). Prefer edit_file for surgical changes to existing files.";
 
-    // `mut` is needed only for the feature-gated `push` blocks below (`ast`,
-    // `paper`); allow the warning on builds where both are off.
+    // `mut` is needed only for the feature-gated `push` block below (`ast`);
+    // allow the warning on builds where it is off.
     #[allow(unused_mut)]
     let mut schemas = vec![
         ToolSchema {
@@ -325,22 +301,6 @@ pub fn builtin_tool_schemas() -> Vec<ToolSchema> {
                     "path": { "type": "string", "description": "Optional file or directory path to replace within (defaults to workspace root)" }
                 },
                 "required": ["pattern", "replacement", "lang"]
-            }),
-        });
-    }
-
-    #[cfg(feature = "paper")]
-    {
-        schemas.push(ToolSchema {
-            name: "paper_lookup".to_string(),
-            description: "Search peer-reviewed academic literature via OpenAlex (250M+ works) by query, DOI, OpenAlex ID, or arXiv ID. Returns verified titles, authors, affiliations, citations, abstracts, and Open Access PDF links.".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "query": { "type": "string", "description": "Paper title, keyword, DOI (e.g. '10.1109/...'), or OpenAlex work ID" },
-                    "num_results": { "type": "integer", "description": "Number of results to return (default: 3, max: 10)" }
-                },
-                "required": ["query"]
             }),
         });
     }
@@ -535,36 +495,6 @@ impl ToolExecutor for CompositeExecutor {
                 }
             }
 
-            #[cfg(feature = "paper")]
-            "paper_lookup" => {
-                let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
-                let limit = args
-                    .get("num_results")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(3) as usize;
-                match self.paper.lookup(query, limit).await {
-                    Ok(papers) => {
-                        if papers.is_empty() {
-                            Ok(ToolOutcome {
-                                text: "No academic papers found matching query.".to_string(),
-                            })
-                        } else {
-                            let formatted = papers
-                                .iter()
-                                .enumerate()
-                                .map(|(i, p)| format!("{}. {}", i + 1, p.format_display()))
-                                .collect::<Vec<_>>()
-                                .join("\n\n---\n\n");
-                            Ok(ToolOutcome { text: formatted })
-                        }
-                    }
-                    Err(e) => Err(ToolError::Execute {
-                        name: name.to_string(),
-                        message: e.to_string(),
-                    }),
-                }
-            }
-
             // Explicit termination: a control-flow tool, never a workspace
             // action. Normal sessions intercept `finish` in
             // `crate::runner::session` Phase 4, so this arm is a safe fallback
@@ -686,7 +616,7 @@ mod tests {
         let executor = CompositeExecutor::new(&ws, None).expect("failed to create executor");
 
         // Check schemas list (feature-aware: 9 base (8 workspace + `finish`
-        // control-flow tool), +2 under `ast`, +1 under `paper`).
+        // control-flow tool), +2 under `ast`).
         let schemas = executor.tool_schemas();
         let expected =
             9 + {
@@ -695,15 +625,6 @@ mod tests {
                     2
                 }
                 #[cfg(not(feature = "ast"))]
-                {
-                    0
-                }
-            } + {
-                #[cfg(feature = "paper")]
-                {
-                    1
-                }
-                #[cfg(not(feature = "paper"))]
                 {
                     0
                 }
@@ -716,8 +637,6 @@ mod tests {
         assert!(names.contains(&FINISH_TOOL_NAME));
         #[cfg(feature = "ast")]
         assert!(names.contains(&"ast_search"));
-        #[cfg(feature = "paper")]
-        assert!(names.contains(&"paper_lookup"));
 
         // Write a file
         let write_res = executor

@@ -20,6 +20,15 @@ pub(crate) const MAX_CAPTURE_BYTES: usize = 256 * 1024;
 /// timed-out process tree before aborting the reader tasks.
 const POST_KILL_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 
+/// Bounded grace period for the pipe-reader drain after a command exits
+/// normally with code 0. A backgrounded grandchild that inherited the piped
+/// stdout/stderr can keep both pipes open indefinitely; without this bound the
+/// join on the reader tasks would hang the tool call forever (issue #32). The
+/// process tree is already terminated at this point, so the pipes close on
+/// their own once any straggler descendants die; only genuinely stuck readers
+/// are aborted, and the abort is reported in the output.
+const NORMAL_EXIT_DRAIN_GRACE: Duration = Duration::from_secs(2);
+
 /// Head+tail line budgets for semantic truncation of shell output.
 ///
 /// On success (exit 0): stdout keeps its first `SUCCESS_STDOUT_HEAD_LINES` and last
@@ -167,11 +176,11 @@ fn is_unsupported_landlock_fs(path: &Path) -> bool {
         return false;
     }
     // Landlock PathBeneath rules are not supported on network/virtual filesystems:
-    // 0x01021997 = V9FS_MAGIC (9p/drvfs in WSL), 0x53465342 = SMB2/DRVFS,
+    // 0x01021997 = V9FS_MAGIC (9p/virtiofs mounts), 0x53465342 = SMB2/DRVFS,
     // 0xfe534e51 = CIFS_MAGIC_NUMBER, 0x6969 = NFS_SUPER_MAGIC.
     let ft = stat.f_type as u64;
     let fs_name = match ft {
-        0x01021997 => "9p/drvfs (WSL)",
+        0x01021997 => "9p/virtiofs",
         0x53465342 => "SMB2/DRVFS",
         0xfe534e51 => "CIFS/SMB",
         0x6969 => "NFS",
@@ -322,7 +331,7 @@ pub async fn execute(cmd: &str, cwd: &Path, timeout: Duration) -> Result<ShellOu
 
     #[cfg(target_os = "linux")]
     {
-        // When executing under Linux or WSL mounts (such as drvfs 9p mounts), compilers
+        // When executing under 9p/virtiofs mounts, compilers
         // writing temporary files to /tmp (ext4) and atomically renaming to target dirs
         // fail with EXDEV (os error 18, Invalid cross-device link). Scoping TMPDIR to
         // the workspace scratchpad ensures all temporary writes and atomic renames
@@ -355,7 +364,7 @@ pub async fn execute(cmd: &str, cwd: &Path, timeout: Duration) -> Result<ShellOu
             unsafe {
                 cmd_builder.pre_exec(move || {
                     // Best-effort confinement: if the kernel or virtualization layer
-                    // rejects restrict_self (e.g. WSL2 hypervisor FD limitations returning EBADF/EPERM),
+                    // rejects restrict_self (e.g. hypervisor FD limitations returning EBADF/EPERM),
                     // degrade gracefully to in-process SandboxPolicy path validation rather than
                     // crashing child process spawns.
                     if let Some(r) = ruleset_opt.take() {
@@ -415,10 +424,18 @@ pub async fn execute(cmd: &str, cwd: &Path, timeout: Duration) -> Result<ShellOu
 
     let mut child = cmd_builder.spawn()?;
     #[cfg(windows)]
-    let _job = child
+    let mut _job = child
         .raw_handle()
         .and_then(crate::platform::ProcessJob::attach);
     let pid = child.id().unwrap_or(0);
+    // Issue #32 hardening: the Job Object carries `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`,
+    // so closing this handle terminates the ENTIRE process tree — including any
+    // `setsid`-escaped or pipe-holding grandchild — even when the direct child
+    // already exited normally. `_job` is passed mutably into
+    // `terminate_process_tree`, which closes the handle explicitly after the
+    // kill; the binding also acts as the panic-safety backstop on early
+    // returns (`ProcessJob::drop` closes the handle).
+
 
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
@@ -467,11 +484,34 @@ pub async fn execute(cmd: &str, cwd: &Path, timeout: Duration) -> Result<ShellOu
 
     let (exit_code, out, err) = match status {
         Some(status) => {
-            let _ = tokio::join!(out_task, err_task);
+            // Normal exit: terminate the process tree BEFORE draining, so any
+            // descendant still holding the inherited pipes (backgrounded
+            // grandchildren) is killed by the kernel and the pipes close on
+            // their own. The drain is then bounded by `NORMAL_EXIT_DRAIN_GRACE`;
+            // a reader still stuck after the grace window is aborted and the
+            // abort is reported concisely (issue #32).
+            terminate_process_tree(&mut child, pid, &mut _job, status.code().is_none()).await;
+            let drain_fut = async {
+                let _ = tokio::join!(&mut out_task, &mut err_task);
+            };
+            let mut drain_aborted = false;
+            if tokio::time::timeout(NORMAL_EXIT_DRAIN_GRACE, drain_fut)
+                .await
+                .is_err()
+            {
+                drain_aborted = true;
+                out_task.abort();
+                err_task.abort();
+                let _ = out_task.await;
+                let _ = err_task.await;
+            }
             let out = std::mem::take(&mut *out_buf.lock().unwrap());
             let mut err = decode_stream_output(&std::mem::take(&mut *err_buf.lock().unwrap()));
             if status.code().is_none() {
                 err.push_str("\n[Process terminated by signal]");
+            }
+            if drain_aborted {
+                err.push_str("\n[Output truncated: a descendant process kept the output pipes open past the drain grace period; it was terminated]");
             }
             (
                 if status.success() {
@@ -484,31 +524,10 @@ pub async fn execute(cmd: &str, cwd: &Path, timeout: Duration) -> Result<ShellOu
             )
         }
         None => {
-            #[cfg(unix)]
-            if pid > 0 {
-                unsafe {
-                    libc::killpg(pid as i32, libc::SIGKILL);
-                    let mut st: libc::c_int = 0;
-                    libc::waitpid(pid as i32, &mut st, 0);
-                }
-            }
-            #[cfg(windows)]
-            {
-                if let Some(ref job) = _job {
-                    job.terminate(124);
-                }
-                if _job.is_none() || crate::platform::pid_alive(pid) {
-                    if pid > 0 {
-                        crate::platform::kill_process_tree(pid);
-                    }
-                    let _ = child.kill().await;
-                }
-                let _ = child.wait().await;
-            }
-            #[cfg(not(any(unix, windows)))]
-            {
-                let _ = child.kill().await;
-            }
+            // Timeout: kill the ENTIRE process tree (process group on POSIX,
+            // Job Object on Windows) so detached / session-escaped children
+            // cannot outlive the call (issue #32).
+            terminate_process_tree(&mut child, pid, &mut _job, true).await;
             let drain_fut = async {
                 let _ = tokio::join!(&mut out_task, &mut err_task);
             };
@@ -542,6 +561,59 @@ pub async fn execute(cmd: &str, cwd: &Path, timeout: Duration) -> Result<ShellOu
         truncated: was_truncated,
         duration_ms: t0.elapsed().as_secs_f64() * 1000.0,
     })
+}
+
+/// Terminate the spawned child's ENTIRE process tree (issue #32).
+///
+/// * POSIX: `killpg(SIGKILL)` on the child's process group (the child was
+///   spawned with `process_group(0)`, so it leads the group) reaps every
+///   in-group descendant — including backgrounded grandchildren. The direct
+///   child is then reaped so it does not linger as a zombie.
+/// * Windows: `TerminateJobObject` kills every job-assigned process, then the
+///   `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` handle is closed explicitly (and
+///   dropped at scope exit) so the kernel guarantees no job member — even one
+///   that tried to detach — survives the tool call.
+///
+/// `kill` is invoked for both normal exit and timeout: on normal exit any
+/// remaining group members are orphaned pipe-holders that would otherwise keep
+/// the capture pipes (and any inherited ports) open indefinitely.
+async fn terminate_process_tree(
+    child: &mut tokio::process::Child,
+    pid: u32,
+    job: &mut Option<crate::platform::ProcessJob>,
+    _force: bool,
+) {
+    #[cfg(not(windows))]
+    let _ = job;
+    #[cfg(unix)]
+    if pid > 0 {
+        unsafe {
+            libc::killpg(pid as i32, libc::SIGKILL);
+            let mut st: libc::c_int = 0;
+            libc::waitpid(pid as i32, &mut st, 0);
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(ref job) = *job {
+            job.terminate(124);
+        }
+        if job.is_none() || crate::platform::pid_alive(pid) {
+            if pid > 0 {
+                crate::platform::kill_process_tree(pid);
+            }
+            let _ = child.kill().await;
+        }
+        let _ = child.wait().await;
+        // Closing the Job handle now (rather than at scope exit) guarantees
+        // KILL_ON_JOB_CLOSE fires before the pipe readers drain, so any job
+        // member still holding a pipe is dead and the pipes close promptly.
+        drop(job.take());
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = child.kill().await;
+    }
 }
 
 #[cfg(test)]
@@ -589,13 +661,13 @@ mod tests {
 
     #[test]
     fn sanitize_cargo_ld_library_path_strips_cargo_dirs_preserves_user_dirs() {
-        let raw = "/opt/cuda/lib64:/mnt/c/repo/target/debug/build/aws-lc-sys-123/out:/mnt/c/repo/target/debug:/mnt/c/repo/target/debug/deps:/home/user/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/lib:/usr/local/lib";
+        let raw = "/opt/cuda/lib64:/repo/target/debug/build/aws-lc-sys-123/out:/repo/target/debug:/repo/target/debug/deps:/home/user/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/lib:/usr/local/lib";
         assert_eq!(
             sanitize_cargo_ld_library_path(raw).as_deref(),
             Some("/opt/cuda/lib64:/usr/local/lib")
         );
 
-        let cargo_only = "/mnt/c/repo/target/debug/deps:/home/user/.rustup/toolchains/stable/lib";
+        let cargo_only = "/repo/target/debug/deps:/home/user/.rustup/toolchains/stable/lib";
         assert_eq!(sanitize_cargo_ld_library_path(cargo_only), None);
     }
 }

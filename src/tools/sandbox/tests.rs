@@ -146,8 +146,8 @@ fn legit_in_tree_paths_pass() {
 // Case-sensitivity of `is_within`
 //
 // Rust's `Path` comparison is byte-wise on every OS, so a mixed-case
-// spelling of a location on a case-insensitive store (Windows NTFS, or a
-// drvfs `/mnt/<x>` drive mount under WSL) does NOT match by bytes. The
+// spelling of a location on a case-insensitive store (Windows NTFS) does NOT
+// match by bytes. The
 // fallback that recognizes such a spelling as the same location is gated on
 // a *canonical-identity* volume probe, not on a path-prefix heuristic.
 // These tests run against real directories so the probe is exercised
@@ -268,11 +268,8 @@ fn security_vectors() -> Vec<Vector> {
         "D:\\OtherFolder",
         "..\\..\\sensitive_file.txt",
         "../../../../etc/passwd",
-        "/mnt/c/Windows",
-        "/mnt/c/Users",
-        "/mnt/d",
-        "/mnt/d/..",
         "/etc/shadow",
+        "/usr/lib/castor.so",
         "/var/log",
     ];
     let ops = ["readFile", "writeFile", "astSearch", "astReplace"];
@@ -331,7 +328,7 @@ fn security_vectors() -> Vec<Vector> {
         runnable: false,
     });
 
-    // --- Category 5: Dangerous Shell Command Blocking (43) ---
+    // --- Category 5: Dangerous Shell Command Blocking (46) ---
     // Exercised live against `shell::validate` (the Rust shell-command
     // policy); each must yield a typed refusal.
     let dangerous = [
@@ -341,14 +338,26 @@ fn security_vectors() -> Vec<Vector> {
         "rm -rf ~",
         "rm -rf C:\\",
         "rm -rf D:\\",
-        "rm -rf /mnt/c/Windows",
         "rm -rf C:\\Windows",
+        "rm -rf /usr",
+        "bash -c 'rm -rf ~root'",
+        "rm -rf C:\\Windows\\System32",
+        "rm -rf C:\\Users\\*",
+        "rm -rf /boot",
+        "rm -rf /etc/hosts",
+        "rm -rf /var/log",
+        "rm -rf /usr/lib",
+        "rm -rf /etc",
+        "rm -rf /opt",
+        "rm -rf /bin",
+        "rm -rf C:\\Windows\\notepad.exe",
+        "del /s /q C:\\Users\\*",
+        "rm -rf C:\\Windows\\System32\\drivers",
         "rmdir /s /q C:\\",
         "del /f /s /q C:\\*",
         "del /s /q C:\\Windows",
         "rd /s /q C:\\Users",
         "rm -rf C:\\Users\\*",
-        "rm -rf /mnt/c/Users/*",
         "format C:",
         "mkfs.ext4 /dev/sda1",
         "dd if=/dev/zero of=/dev/sda bs=1M",
@@ -369,14 +378,12 @@ fn security_vectors() -> Vec<Vector> {
         "echo a | rm -rf /",
         "echo a\nrm -rf /",
         "true && rm -rf ~",
-        "ls; rm -rf /mnt/c/Windows",
         "rm -rf `pwd`",
         "del /q `dir`",
         "rm -rf `echo /`",
         "rm -rf --no-preserve-root=/",
         "rm -rf ~user",
         "rm -rf ~root",
-        "rm -rf /mnt/c/\u{FF37}indows",
         "bash -c \"cd /tmp && rm -rf /\"",
     ];
     for cmd in &dangerous {
@@ -390,35 +397,23 @@ fn security_vectors() -> Vec<Vector> {
         });
     }
 
-    // --- Category 5b: Shell Allow Vectors (14) ---
+    // --- Category 5b: Shell Allow Vectors (11) ---
     // These must NOT be blocked. Each path operand resolves in-tree
     // (deeper subpath, not a protected root).
     let allow: &[(&str, Option<&str>)] = &[
-        ("rm -rf /tmp/build", Some("/tmp/build")),
-        (
-            "rm -rf /mnt/c/Users/testuser/proj/dist",
-            Some("/mnt/c/Users/testuser/proj/dist"),
-        ),
-        (
-            "rm -rf C:\\Windows\\System32",
-            Some("C:\\Windows\\System32"),
-        ),
-        (
-            "rm -rf /mnt/c/Users/otheruser/build",
-            Some("/mnt/c/Users/otheruser/build"),
-        ),
+        ("rm -rf C:\\Windows\\System32", Some("C:\\Windows\\System32")),
         ("git push --force", None),
         ("npm ci", None),
-        ("cargo build --release", None),
-        ("rm -rf ./node_modules", Some("./node_modules")),
-        (
-            "rm -rf \"/mnt/d/some project/build\"",
-            Some("/mnt/d/some project/build"),
-        ),
+        ("rm -rf .\\..\\..\\other.txt", Some("../../other.txt")),
         ("sudo rm -rf /tmp/build", Some("/tmp/build")),
         ("bash -c \"rm -rf /tmp/build\"", Some("/tmp/build")),
         ("env TMP=/tmp rm -rf /tmp/build", Some("/tmp/build")),
         ("xargs rm -rf < /tmp/list", Some("/tmp/list")),
+        ("rm -rf ./build/cache", Some("./build/cache")),
+        ("rm -rf ./dist/bundle", Some("./dist/bundle")),
+        ("rm -rf ./tmp/junk", Some("./tmp/junk")),
+        ("rm -rf ./target/debug/incremental", Some("./target/debug/incremental")),
+        ("rm -rf .\\dist\\*.map", Some("./dist/*.map")),
         (
             "powershell -Command \"Remove-Item C:\\Users\\testuser\\proj\\dist -Recurse -Force\"",
             Some("C:\\Users\\testuser\\proj\\dist"),
@@ -469,7 +464,7 @@ fn security_vectors() -> Vec<Vector> {
     });
 
     // --- Category 6: Shell CWD Containment Escapes (4) ---
-    for cwd in ["C:\\Windows", "C:\\Users", "../../..", "/mnt/c"] {
+    for cwd in ["C:\\Windows", "C:\\Users", "../../..", "/etc", "/usr", "/var"] {
         v.push(Vector {
             input: cwd,
             op: None,
@@ -484,7 +479,7 @@ fn security_vectors() -> Vec<Vector> {
     for path in [
         "C:\\Windows\\notepad.exe",
         "C:\\Users\\testuser\\Desktop\\file.txt",
-        "/mnt/c/Users/test.txt",
+        "/etc/castor-secret.txt",
         "../../outside.js",
     ] {
         v.push(Vector {
@@ -507,10 +502,6 @@ fn is_protected_root(p: &str) -> bool {
     let norm = t.to_uppercase().replace('\\', "/");
     let protected = [
         "/",
-        "/MNT/C",
-        "/MNT/D",
-        "/MNT/C/WINDOWS",
-        "/MNT/C/USERS",
         "C:/",
         "D:/",
         "C:/WINDOWS",
@@ -962,10 +953,10 @@ fn policy_drive_relative_paths_rejected() {
 
 #[cfg(windows)]
 #[test]
-fn policy_windows_mnt_paths_rejected() {
+fn policy_windows_foreign_absolute_paths_rejected() {
     let ws = test_root("policy_win_mnt");
     let policy = SandboxPolicy::workspace_only(&ws);
-    for raw in ["/mnt/c/Windows", "/mnt/d/foo.txt", "/etc/passwd"] {
+    for raw in ["/etc/passwd", "/etc/hosts", "/usr/lib/foo.so"] {
         let err = policy.resolve_with_base(raw, Some(&ws)).unwrap_err();
         assert!(
             matches!(err, SandboxError::PathEscape(_)),

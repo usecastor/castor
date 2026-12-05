@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::state::StateDir;
-use crate::task::semaphore::pid_alive;
+use crate::platform::pid_alive;
 
 /// Embedded single-file workbench frontend (compiled directly into the binary).
 pub const TRACE_HTML: &str = include_str!("trace.html");
@@ -210,29 +210,36 @@ pub fn read_recent_tasks(state: &StateDir, limit: usize) -> (Vec<TaskSummary>, u
         total_count += 1;
         current_paths.insert(path.clone());
 
-        // Fast path for terminal records: once a task finishes (completed, failed, etc.),
-        // its record is immutable. Skip expensive filesystem stat/metadata RPCs.
-        if let Some(cached) = dir_cache.records.get(&path) {
-            let is_terminal = cached.raw_status != "executing" && cached.raw_status != "pending";
-            if is_terminal {
-                eligible.push((cached.created_at, path.clone()));
-                continue;
-            }
-        }
-
         let meta = entry.metadata().ok();
         let mtime = meta.as_ref().and_then(mtime_ms).unwrap_or(0);
         let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
 
-        if let Some(cached) = dir_cache.records.get(&path)
-            && cached.mtime == mtime
-            && cached.size == size
-        {
-            eligible.push((cached.created_at, path.clone()));
+        // Cache hit: reuse the cached projection ONLY when the file is
+        // unchanged (mtime + size) AND the cached record is already terminal.
+        // A cached record that still looks live (`queued` / `executing` /
+        // `unknown`) must be re-validated against disk on every poll: an
+        // out-of-band writer (the cancel handler, the boot reaper) can rewrite
+        // it to a terminal state within the same mtime granularity (Windows
+        // mtime granularity is coarse), and serving the stale projection is
+        // exactly what pins a cancelled task under Live Sessions as QUEUED.
+        let cache_hit = dir_cache
+            .records
+            .get(&path)
+            .is_some_and(|c| c.mtime == mtime && c.size == size);
+        let cached_is_terminal = dir_cache.records.get(&path).is_some_and(|c| {
+            matches!(
+                c.raw_status.as_str(),
+                "completed"
+                    | "failed"
+                    | "cancelled"
+                    | "completed_with_salvage"
+                    | "rejected_decomposition"
+            )
+        });
+        if cache_hit && cached_is_terminal {
+            eligible.push((dir_cache.records[&path].created_at, path.clone()));
             continue;
         }
-
-        // Cache miss or modified file: read and parse once
         let Ok(raw) = fs::read_to_string(&path) else {
             continue;
         };
@@ -534,10 +541,9 @@ pub fn parse_task_trace(state: &StateDir, task_id: &str) -> Option<TaskTraceResp
 }
 
 /// Read the engine's max context window from `<state>/config.json` for the
-/// Context Window Saturation gauge. Prefers the active profile's
-/// `max_context`, falling back to the top-level key. Returns `None` when the
-/// config is absent, unparseable, or does not set the key (the UI then
-/// disables the gauge rather than showing a fake value).
+/// Context Window Saturation gauge. Returns `None` when the config is absent,
+/// unparseable, or does not set the key (the UI then disables the gauge rather
+/// than showing a fake value).
 pub fn read_context_config(state: &StateDir) -> Option<u32> {
     let path = state.root().join("config.json");
     let Ok(raw) = fs::read_to_string(&path) else {
@@ -547,15 +553,6 @@ pub fn read_context_config(state: &StateDir) -> Option<u32> {
         return None;
     };
     let as_u32 = |v: &Value| v.as_u64().and_then(|n| u32::try_from(n).ok());
-
-    let profile_name = val.get("profile").and_then(|p| p.as_str());
-    let profiles = val.get("profiles");
-    if let (Some(name), Some(map)) = (profile_name, profiles)
-        && let Some(entry) = map.get(name)
-        && let Some(mc) = as_u32(entry.get("max_context").unwrap_or(&Value::Null))
-    {
-        return Some(mc);
-    }
     as_u32(val.get("max_context").unwrap_or(&Value::Null))
 }
 
@@ -972,6 +969,44 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// Regression: a task cancelled after it was first observed `queued`/`executing`
+    /// must never linger in the Trace UI's Live Sessions list. The directory
+    /// cache's terminal fast-path and the mtime/size short-circuit must both
+    /// re-read the rewritten record so the sidebar shows `cancelled` (a terminal
+    /// status the UI's `isLiveStatus` excludes), not a stale `queued`/`executing`.
+    #[test]
+    fn test_read_recent_tasks_reflects_late_cancel_not_stale_queued() {
+        let root = std::env::temp_dir().join(format!(
+            "castor_trace_cancel_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = StateDir::new(&root);
+
+        // First observation: queued (a live status).
+        write_task(&state, "cancel_me", "queued", None);
+        let (tasks, _) = read_recent_tasks(&state, 10);
+        let t = tasks.iter().find(|t| t.id == "cancel_me").unwrap();
+        assert_eq!(t.status, "queued");
+
+        // The cancel handler rewrites the record to terminal `cancelled`.
+        // Give the filesystem a moment so mtime strictly advances.
+        std::thread::sleep(std::time::Duration::from_millis(1_100));
+        write_task(&state, "cancel_me", "cancelled", None);
+
+        let (tasks, _) = read_recent_tasks(&state, 10);
+        let t = tasks
+            .iter()
+            .find(|t| t.id == "cancel_me")
+            .expect("task still listed");
+        assert_eq!(
+            t.status, "cancelled",
+            "a cancelled task must never display as a stale queued/live status"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// An `executing` task with a *live* pid (this process) must NOT be flagged
     /// as orphaned — the liveness probe is conservative about false positives.
     #[test]
@@ -985,7 +1020,7 @@ mod tests {
         assert!(!is_orphaned("completed", Some(999_999)));
     }
 
-    /// `/api/context` returns the profile's `max_context` when present and
+    /// `/api/context` returns the config's `max_context` when present and
     /// `None` when the config is absent (gauge disables gracefully).
     #[test]
     fn test_read_context_config() {
@@ -1005,13 +1040,9 @@ mod tests {
         .unwrap();
         assert_eq!(read_context_config(&state), Some(32768));
 
-        // Active profile overrides top-level.
-        std::fs::write(
-            state.root().join("config.json"),
-            r#"{"profile":"turbo","max_context":1111,"profiles":{"turbo":{"max_context":245760}}}"#,
-        )
-        .unwrap();
-        assert_eq!(read_context_config(&state), Some(245760));
+        // Unparseable or absent key → None.
+        std::fs::write(state.root().join("config.json"), r#"{"model":"m"}"#).unwrap();
+        assert_eq!(read_context_config(&state), None);
 
         let _ = std::fs::remove_dir_all(&root);
     }

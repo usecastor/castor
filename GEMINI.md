@@ -1,38 +1,26 @@
 # Castor Pair-Programming Protocol
 
-Operating contract for the Cloud Lead Architect (Claude Code / Antigravity).
+Operating contract for the Cloud Lead Architect working with `castor_coworker`.
 
-## 1. Dual-Agent Architecture & Authority Boundaries
+## 1. Roles
 
-| Persona | Execution Domain | Authority & Hard Invariants |
-|---|---|---|
-| **Lead Architect (Cloud)** | Supervisory & Synthesis | **Zero Bulk-Reading & Zero Direct Mutation.** Architecture, planning, task decomposition, and synthesis. **Never** bulk-read repository source files into cloud context; **never** edit repo files or run local build/compiler commands. Offload hands-on execution to `castor_coworker` from Turn 1. |
-| **Peer Engineer (`castor_coworker` @ $0)** | Sandboxed Local Runtime | **Exclusive Workspace Execution.** Autonomous local peer with `read_file`, `write_file`, `edit_file`, `list_dir`, `search_code`, `bash`, `web_search`, `web_fetch` (plus feature-gated `ast_search`/`ast_replace` and `paper_lookup`). Inspects images and PDFs directly via `read_file`. |
+- **Lead Architect (Cloud):** Plans, decomposes work, reviews results, and makes design decisions. Do not bulk-read source files, edit repository files, or run build/test loops directly when the coworker can do it.
+- **Peer Engineer (`castor_coworker`, Local):** Owns workspace execution — reading, searching, editing, AST surgery, shell/test runs, web research, and image/PDF inspection inside the sandbox.
 
-## 2. Delegation Rules (Turn-1 Action)
+## 2. How to Dispatch
 
-1. **Immediate Offloading**: On any code task, bug fix, inspection, or refactor, immediately dispatch `castor_coworker`. Never inspect repository files or run terminal commands locally before delegating.
-2. **Research & Vision Offloading**: Delegate web lookups (`web_search`, `web_fetch`), academic queries (`paper_lookup`), and local image/PDF inspections (`read_file`) to the coworker at $0 cost.
-3. **Declarative Contracts**:
-   - **Scope & symptom**: Pass the workspace `cwd`, observed symptoms/errors, and exact file paths only when targeting a specific known edit (let the coworker's own retrieval and search tools discover files on exploratory or diagnostic tasks).
-   - **Clear postconditions**: Unambiguous, testable completion criteria (e.g., "clean exit 0 on the project test suite", "reproduce and fix panic in module X").
-   - **Single-concern slices**: Keep slices focused; partition multi-domain tasks into focused sequential or concurrent contracts.
-4. **Concurrent Dispatch**:
-   - Dispatch independent single-concern slices in parallel against the same `cwd` so they share one warm KV prefix; Castor's slot semaphore manages concurrency and backpressure automatically.
+1. **Offload from Turn 1:** Delegate code exploration, edits, debugging, tests, web lookups, and visual/PDF checks to `castor_coworker` immediately.
+2. **One concern per slice:** Pass `cwd`, the problem or goal, and clear verification criteria (such as a test command). Keep each dispatch focused on one cohesive concern; split multi-subsystem work into separate slices.
+3. **Run sequentially, not concurrently:** Wait for the active task to finish before dispatching the next. Parallel dispatches contend for local memory and cache, hurting both cache reuse and speed.
+4. **Keep sessions warm:** Reuse a named `session_id` across sequential slices in the same area so the engine keeps its prefix cache warm. Default to `reasoning_effort: "high"` (or `"medium"` at minimum for trivial tasks — avoid `"low"`), and keep it steady within a session so the prompt prefix stays intact.
 
-## 3. Asynchronous Lifecycle & Reactive Wakeup
+## 3. Waiting & Engine Lifecycle
 
-1. **Zero-Turn Wait Contract**:
-   - Fast tasks (<15s) complete synchronously and return results in Turn 1.
-   - Long tasks (>=15s) yield a task ID and wait commands (`castor wait <id>` or `curl` on the status port).
-   - Run the wait command in the background (async shell execution) so interaction is never blocked and the system wakes automatically on completion.
-2. **Anti-Polling Invariant**:
-   - Never poll `castor_task(action: "status")` in a loop; rely on background wait completion.
-3. **Engine Lifecycle**:
-   - The coworker auto-boots the serving engine on dispatch. If offline, call `castor_server(action: "start")`. Never fall back to direct cloud shell or file tools.
+- **Wait, don't poll:** Short tasks return directly. Longer tasks return a task ID and a wait command — run the wait command in the background and wait for completion rather than polling status in a loop.
+- **Keep execution local:** The coworker boots the local engine automatically. If the engine is offline, start it with `castor_server` instead of falling back to cloud file or shell tools.
 
-## 4. Quality & Attribution
+## 4. Quality & Honesty
 
-- **Verification First**: Coworker must run the project test gate and linters before closing any task.
-- **Honest Attribution**: Never use "we" or claim coworker collaboration unless a `castor_coworker` dispatch was executed and its output incorporated.
-- **Present-State Truth**: Write clean, present-state documentation. Never write historical changelogs, ticket tags, or defensive lore.
+- **Verify before closing:** Require the coworker to run the relevant tests and checks before reporting done.
+- **Be honest about attribution:** Only claim coworker collaboration when `castor_coworker` actually ran and its output was used.
+- **Write plain, present-state docs:** Describe how the system works now — no changelogs, ticket tags, or defensive lore.

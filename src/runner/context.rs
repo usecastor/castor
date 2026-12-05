@@ -230,7 +230,7 @@ pub(crate) fn prior_session_summary_block(history: &[Message]) -> Option<String>
 }
 
 pub(crate) fn mask_watermark_tokens(max_context: usize) -> usize {
-    (max_context as u64 * 60 / 100) as usize
+    (max_context as u64 * 85 / 100) as usize
 }
 
 /// Compute an explicit per-turn `max_tokens` ceiling when `max_context > 0`.
@@ -750,12 +750,18 @@ mod tests {
     }
 
     #[test]
-    fn watermark_helpers_match_60_85_90_percent() {
-        assert_eq!(mask_watermark_tokens(1_000), 600);
+    fn watermark_helpers_match_85_85_90_percent() {
+        // RED (audit fix #4): the Tier-1 mask watermark must sit at 85% —
+        // the 60% trigger fired at ~155K on 262K contexts and nuked the KV
+        // prefix 9 times across the v2-* trace corpus.
+        assert_eq!(mask_watermark_tokens(1_000), 850);
         assert_eq!(compaction_watermark_tokens(1_000), 850);
         assert_eq!(in_flight_ceiling_tokens(1_000), 900);
         assert_eq!(mask_watermark_tokens(0), 0);
         assert_eq!(compaction_watermark_tokens(0), 0);
+        // 262K context: 85% = 222,822 — all 9 observed 155K mask events would
+        // NOT fire, while the 90% ceiling (235,929) still guards overflow.
+        assert_eq!(mask_watermark_tokens(262_144), 222_822);
     }
 
     #[test]

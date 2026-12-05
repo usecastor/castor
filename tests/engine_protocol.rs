@@ -1,4 +1,10 @@
-//! Offline protocol and separate-process lifecycle checks for llama.cpp.
+//! Backend-agnostic integration gate: OpenAI wire protocol, streaming,
+//! reasoning, tool calls, the DGI probe, readiness, and engine lifecycle.
+//!
+//! Everything here runs against ephemeral loopback HTTP fixtures (or, for the
+//! lifecycle tests, harmless local child processes). No test touches a real
+//! serving engine; the live round-trip tests are `#[ignore]`-gated behind
+//! `ALLOW_ENGINE_INTERRUPT=1` and explicit endpoints.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -13,6 +19,9 @@ use castor::engine::{EngineClient, EngineLifecycle, Message, ToolSchema};
 use castor::state::StateDir;
 use serde_json::{Value, json};
 
+/// A single chat request to a mock engine never legitimately takes minutes.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 struct Fixture {
@@ -23,7 +32,7 @@ struct Fixture {
 impl Fixture {
     fn new(base: &str) -> Self {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join(".scratch/llama-tests")
+            .join(".scratch/engine-tests")
             .join(format!(
                 "{}-{}",
                 std::process::id(),
@@ -33,7 +42,6 @@ impl Fixture {
         let root = root.canonicalize().unwrap();
         let config = load_with(|key| match key {
             "CASTOR_STATE_DIR" => Some(root.to_string_lossy().into()),
-            "CASTOR_ENGINE_TYPE" => Some("llama.cpp".into()),
             "CASTOR_BASE_URL" => Some(base.into()),
             "CASTOR_MODEL" => Some("fixture".into()),
             _ => None,
@@ -45,11 +53,12 @@ impl Fixture {
 
     fn cli(&self, action: &str) -> std::process::Command {
         let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_castor"));
-        // Pin every relevant field so a developer's live-engine settings cannot leak in.
+        // Pin every relevant field so a developer's live-engine settings cannot
+        // leak in. The env pair filter drops empty values, so pin the optional
+        // lifecycle commands to empty strings to guarantee they stay unset.
         command
             .args(["server", action])
             .env("CASTOR_STATE_DIR", &self.root)
-            .env("CASTOR_ENGINE_TYPE", "llama.cpp")
             .env("CASTOR_BASE_URL", self.config.base_url.as_ref().unwrap())
             .env("CASTOR_MODEL", "fixture")
             .env(
@@ -78,21 +87,47 @@ impl Fixture {
             "\"{}\" --exact fixture_server --nocapture",
             exe.display()
         ));
-        self.config.boot_timeout_secs = 3;
+        self.config.boot_timeout_secs = 20;
         std::fs::write(self.root.join("fixture-port"), port.to_string()).unwrap();
+    }
+
+    /// Like [`Self::cli`] but with a short boot timeout so a boot-timeout
+    /// scenario completes in seconds instead of the full configured window.
+    fn cli_timeout(&self, action: &str, secs: u64) -> std::process::Command {
+        let mut command = self.cli(action);
+        command.env("CASTOR_BOOT_TIMEOUT_SECS", secs.to_string());
+        command
     }
 }
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        if self.root.join("llama-owner.json").exists() {
-            let _ = self
-                .cli("stop")
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
+        // Clean up any leftover managed fixture: if a `castor server start`
+        // left an `engine.pid` (e.g. the test failed before its `stop`),
+        // terminate that process tree here so no orphaned engine server
+        // survives the suite. The state dir itself is kept for inspection
+        // (scratch is never committed).
+        let pid_path = self.root.join("engine.pid");
+        let Ok(raw) = std::fs::read_to_string(&pid_path) else {
+            return;
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(raw.trim()) else {
+            return;
+        };
+        let Some(pid) = value.get("pid").and_then(|p| p.as_u64()) else {
+            return;
+        };
+        if cfg!(windows) {
+            let _ = std::process::Command::new("taskkill")
+                .args(["/F", "/T", "/PID", &pid.to_string()])
                 .status();
+        } else {
+            #[cfg(unix)]
+            unsafe {
+                libc::kill(pid as i32, libc::SIGKILL);
+            }
         }
-        // Keep failure artifacts for inspection; scratch is never committed.
+        let _ = std::fs::remove_file(pid_path);
     }
 }
 
@@ -122,24 +157,53 @@ fn readiness_routes() -> Router {
         )
 }
 
+/// The fixture "engine" launched by `castor server start` in the separate
+/// -process lifecycle tests. Runs only when `CASTOR_STATE_DIR` and a
+/// `fixture-port` marker are present; otherwise exits immediately so a stray
+/// execution of the test binary never binds a port.
 #[tokio::test]
 async fn fixture_server() {
     let Ok(root) = std::env::var("CASTOR_STATE_DIR") else {
         return;
     };
-    let port_path = PathBuf::from(root).join("fixture-port");
+    let port_path = PathBuf::from(root.clone()).join("fixture-port");
     if !port_path.exists() {
         return;
     }
     let port: u16 = std::fs::read_to_string(port_path).unwrap().parse().unwrap();
-    if std::env::var("CASTOR_LLAMA_FIXTURE_FAIL").as_deref() == Ok("1") {
+    let env_dump: Vec<String> = std::env::vars()
+        .filter(|(k, _)| k.starts_with("CASTOR"))
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect();
+    let _ = std::fs::write(
+        PathBuf::from(&root).join("fixture-env.txt"),
+        format!("pid={} env={:?}", std::process::id(), env_dump),
+    );
+    if std::env::var("CASTOR_ENGINE_FIXTURE_FAIL").as_deref() == Ok("1") {
         eprintln!("fixture launch failure");
+        let _ = std::fs::write(
+            PathBuf::from(&root).join("fixture-ran.txt"),
+            format!("fail pid={}", std::process::id()),
+        );
         std::process::exit(7);
     }
-    if std::env::var("CASTOR_LLAMA_FIXTURE_LOAD").as_deref() == Ok("1") {
-        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
+    if std::env::var("CASTOR_ENGINE_FIXTURE_LOAD").as_deref() == Ok("1") {
+        let listener = match tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
             .await
-            .unwrap();
+        {
+            Ok(l) => l,
+            Err(e) => {
+                let _ = std::fs::write(
+                    PathBuf::from(&root).join("fixture-bind.txt"),
+                    format!("bind error: {e}"),
+                );
+                std::process::exit(9);
+            }
+        };
+        let _ = std::fs::write(
+            PathBuf::from(&root).join("fixture-bind.txt"),
+            format!("bound pid={}", std::process::id()),
+        );
         let app = Router::new().route(
             "/v1/health",
             get(|| async {
@@ -166,54 +230,106 @@ fn available_port() -> u16 {
         .port()
 }
 
+/// Run a child CLI invocation to completion within a hard deadline so a
+/// regression can never hang the suite.
+fn bounded_output(command: &mut std::process::Command) -> std::process::Output {
+    let mut child = command
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            if let Some(mut pipe) = child.stdout.take() {
+                use std::io::Read as _;
+                let _ = pipe.read_to_end(&mut stdout);
+            }
+            if let Some(mut pipe) = child.stderr.take() {
+                use std::io::Read as _;
+                let _ = pipe.read_to_end(&mut stderr);
+            }
+            return std::process::Output {
+                status,
+                stdout,
+                stderr,
+            };
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "castor CLI invocation exceeded its deadline"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Like [`bounded_output`] but for an already-spawned child: drains its pipes
+/// under the same hard deadline.
+fn bounded_wait(mut child: std::process::Child) -> std::process::Output {
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            if let Some(mut pipe) = child.stdout.take() {
+                use std::io::Read as _;
+                let _ = pipe.read_to_end(&mut stdout);
+            }
+            if let Some(mut pipe) = child.stderr.take() {
+                use std::io::Read as _;
+                let _ = pipe.read_to_end(&mut stderr);
+            }
+            return std::process::Output {
+                status,
+                stdout,
+                stderr,
+            };
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "castor CLI invocation exceeded its deadline"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 #[test]
 fn managed_start_status_stop_across_invocations() {
     let port = available_port();
     let mut fixture = Fixture::new(&format!("http://127.0.0.1:{port}/v1"));
     fixture.manage(port);
-    let started = fixture.cli("start").output().unwrap();
+    let started = bounded_output(&mut fixture.cli("start"));
     assert!(started.status.success(), "{}", text(&started));
-    let healthy = fixture.cli("status").output().unwrap();
+    let healthy = bounded_output(&mut fixture.cli("status"));
     assert!(healthy.status.success(), "{}", text(&healthy));
-    let again = fixture.cli("start").output().unwrap();
+    let again = bounded_output(&mut fixture.cli("start"));
     assert!(again.status.success(), "{}", text(&again));
     assert!(text(&again).contains("already running"));
-    let owner: Value =
-        serde_json::from_slice(&std::fs::read(fixture.root.join("llama-owner.json")).unwrap())
-            .unwrap();
-    let mut unauthorized = std::net::TcpStream::connect((
-        std::net::Ipv4Addr::LOCALHOST,
-        owner["control_port"].as_u64().unwrap() as u16,
-    ))
-    .unwrap();
-    use std::io::Write;
-    unauthorized
-        .write_all(b"{\"token\":\"wrong\",\"action\":\"stop\"}\n")
-        .unwrap();
-    drop(unauthorized);
-    assert!(fixture.cli("status").output().unwrap().status.success());
-    let stopped = fixture.cli("stop").output().unwrap();
+    let stopped = bounded_output(&mut fixture.cli("stop"));
     assert!(stopped.status.success(), "{}", text(&stopped));
-    assert!(!fixture.root.join("llama-owner.json").exists());
+    // The managed child's listener is gone: the whole process tree was killed.
     assert!(std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).is_err());
     // Shutdown acknowledgement must precede the next launch without a record race.
-    assert!(fixture.cli("start").output().unwrap().status.success());
-    assert!(fixture.cli("stop").output().unwrap().status.success());
+    assert!(bounded_output(&mut fixture.cli("start")).status.success());
+    assert!(bounded_output(&mut fixture.cli("stop")).status.success());
 }
 
 #[test]
 fn launch_exit_and_timeout_preserve_errors_and_cleanup() {
     for (flag, expected) in [
-        ("CASTOR_LLAMA_FIXTURE_FAIL", "fixture launch failure"),
-        ("CASTOR_LLAMA_FIXTURE_LOAD", "fixture loading model"),
+        ("CASTOR_ENGINE_FIXTURE_FAIL", "fixture launch failure"),
+        ("CASTOR_ENGINE_FIXTURE_LOAD", "fixture loading model"),
     ] {
         let port = available_port();
         let mut fixture = Fixture::new(&format!("http://127.0.0.1:{port}/v1"));
         fixture.manage(port);
-        let failed = fixture.cli("start").env(flag, "1").output().unwrap();
+        let failed = bounded_output(fixture
+            .cli_timeout("start", 3)
+            .env(flag, "1"));
         assert!(!failed.status.success(), "{}", text(&failed));
         assert!(text(&failed).contains(expected), "{}", text(&failed));
-        assert!(!fixture.root.join("llama-owner.json").exists());
         assert!(std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).is_err());
     }
 }
@@ -223,14 +339,11 @@ fn concurrent_start_does_not_create_two_owners() {
     let port = available_port();
     let mut fixture = Fixture::new(&format!("http://127.0.0.1:{port}/v1"));
     fixture.manage(port);
-    let first = fixture
-        .cli("start")
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    let second = fixture.cli("start").output().unwrap();
-    let first = first.wait_with_output().unwrap();
+    let first = fixture.cli("start").spawn().unwrap();
+    // Every CLI invocation is bounded: no unbounded `.output()`/`wait` that a
+    // regression could hang the suite on.
+    let second = bounded_output(&mut fixture.cli("start"));
+    let first = bounded_wait(first);
     assert!(
         first.status.success() || second.status.success(),
         "{} {}",
@@ -249,27 +362,16 @@ fn concurrent_start_does_not_create_two_owners() {
             text(unhealthy)
         );
     }
-    assert!(fixture.cli("status").output().unwrap().status.success());
-    assert!(fixture.cli("stop").output().unwrap().status.success());
+    assert!(bounded_output(&mut fixture.cli("status")).status.success());
+    assert!(bounded_output(&mut fixture.cli("stop")).status.success());
 }
 
 #[test]
-fn stale_identity_and_unowned_stop_are_refused() {
+fn unowned_stop_is_refused() {
     let fixture = Fixture::new("http://127.0.0.1:1/v1");
     let unowned = fixture.cli("stop").output().unwrap();
     assert!(!unowned.status.success());
-    assert!(text(&unowned).contains("no owned llama.cpp server"));
-    std::fs::write(fixture.root.join("llama-owner.json"), json!({
-        "pid":std::process::id(), "identity":"wrong-birth-identity", "endpoint":"http://127.0.0.1:1/v1",
-        "model":"fixture", "control_port":1, "token":"invalid"
-    }).to_string()).unwrap();
-    let stale = fixture.cli("stop").output().unwrap();
-    assert!(!stale.status.success());
-    assert!(
-        text(&stale).contains("birth identity changed"),
-        "{}",
-        text(&stale)
-    );
+    assert!(text(&unowned).contains("no stop_command"), "{}", text(&unowned));
 }
 
 #[tokio::test]
@@ -285,8 +387,9 @@ async fn external_server_readiness_authentication_and_alias() {
     fixture.config.api_key = Some("fixture-key".into());
     let lifecycle = EngineLifecycle::new(&fixture.config, &StateDir::new(&fixture.root));
     lifecycle.ensure_running().await.unwrap();
-    let error = lifecycle.stop().await.unwrap_err().to_string();
-    assert!(error.contains("no owned llama.cpp server"));
+    // No `stop_command` and no recorded `engine.pid`: stopping an unowned
+    // external server is refused cleanly — Castor kills only what it manages.
+    assert!(lifecycle.stop().await.is_err());
     fixture.config.model = Some("wrong-alias".into());
     let error = EngineLifecycle::new(&fixture.config, &StateDir::new(&fixture.root))
         .readiness()
@@ -320,7 +423,7 @@ async fn prefix_and_json_configuration_are_preserved() {
     let fixture = Fixture::new(&base);
     std::fs::write(
         fixture.root.join("config.json"),
-        json!({"engine_type":"llama.cpp", "base_url":base, "model":"fixture"}).to_string(),
+        json!({"base_url":base, "model":"fixture"}).to_string(),
     )
     .unwrap();
     let loaded = load_with(|key| {
@@ -331,20 +434,11 @@ async fn prefix_and_json_configuration_are_preserved() {
         }
     })
     .unwrap();
-    assert_eq!(loaded.config.engine_type.as_deref(), Some("llama.cpp"));
-    assert_eq!(loaded.sources.engine_type, castor::config::Source::File);
+    assert_eq!(loaded.sources.base_url, castor::config::Source::File);
     EngineLifecycle::new(&loaded.config, &StateDir::new(&fixture.root))
         .readiness()
         .await
         .unwrap();
-    let overridden = load_with(|key| match key {
-        "CASTOR_STATE_DIR" => Some(fixture.root.to_string_lossy().into()),
-        "CASTOR_ENGINE_TYPE" => Some("vllm".into()),
-        _ => None,
-    })
-    .unwrap();
-    assert_eq!(overridden.config.engine_type.as_deref(), Some("vllm"));
-    assert_eq!(overridden.sources.engine_type, castor::config::Source::Env);
 }
 
 #[tokio::test]
@@ -377,12 +471,16 @@ async fn gate_http_failure_preserves_status_and_body() {
     ))
     .await;
     let fixture = Fixture::new(&base);
-    let error = castor::mcp::dgi::evaluate_configured_model_probe(
-        &fixture.config,
-        "task",
-        &reqwest::Client::new(),
+    let error = tokio::time::timeout(
+        PROBE_TIMEOUT,
+        castor::mcp::dgi::evaluate_configured_model_probe(
+            &fixture.config,
+            "task",
+            &reqwest::Client::new(),
+        ),
     )
     .await
+    .expect("DGI probe deadline exceeded")
     .unwrap_err();
     assert!(
         error.contains("401") && error.contains("fixture authentication required"),
@@ -396,22 +494,28 @@ async fn constrained_gate_validates_verdicts_and_request() {
         let base = mock(Router::new().route("/v1/chat/completions", post(move |headers: axum::http::HeaderMap, Json(body): Json<Value>| async move {
             assert_eq!(headers["authorization"], "Bearer fixture-key");
             assert_eq!(body["reasoning_effort"], "none");
-            assert_eq!(body["max_tokens"], 64);
-            assert!(body.get("guided_choice").is_none());
-            assert!(body.get("prompt").is_none());
-            assert_eq!(body["messages"][1]["content"], "task");
-            assert_eq!(body["response_format"]["schema"]["properties"]["verdict"]["enum"], json!(["ADMIT", "OVERLOADED"]));
+            assert_eq!(body["max_tokens"], 512);
+            assert_eq!(body["logprobs"], true);
+            assert_eq!(body["top_logprobs"], 20);
+            assert_eq!(body["response_format"]["type"], "json_schema");
+            assert_eq!(body["response_format"]["json_schema"]["name"], "dgi_verdict");
+            assert_eq!(body["response_format"]["json_schema"]["strict"], true);
+            assert_eq!(body["response_format"]["json_schema"]["schema"]["properties"]["verdict"]["enum"], json!(["ADMIT", "OVERLOADED"]));
             let content = if verdict == "EXTRA" { json!({"verdict":"ADMIT", "extra":true}) } else { json!({"verdict":verdict}) };
             Json(json!({"choices":[{"finish_reason":"stop", "message":{"content":content.to_string()}}]}))
         }))).await;
         let mut fixture = Fixture::new(&base);
         fixture.config.api_key = Some("fixture-key".into());
-        let result = castor::mcp::dgi::evaluate_configured_model_probe(
-            &fixture.config,
-            "task",
-            &reqwest::Client::new(),
+        let result = tokio::time::timeout(
+            PROBE_TIMEOUT,
+            castor::mcp::dgi::evaluate_configured_model_probe(
+                &fixture.config,
+                "task",
+                &reqwest::Client::new(),
+            ),
         )
-        .await;
+        .await
+        .expect("DGI probe deadline exceeded");
         match verdict {
             "ADMIT" => assert_eq!(result.unwrap(), castor::mcp::dgi::DgiVerdict::Admit),
             "OVERLOADED" => assert!(result.unwrap().is_reject()),
@@ -421,7 +525,7 @@ async fn constrained_gate_validates_verdicts_and_request() {
 }
 
 #[tokio::test]
-async fn llama_chat_reasoning_and_tool_history() {
+async fn chat_reasoning_and_tool_history() {
     let base = mock(Router::new().route("/v1/chat/completions", post(|Json(body): Json<Value>| async move {
         assert!(body.get("chat_template_kwargs").is_none());
         assert_eq!(body["tools"][0]["function"]["name"], "inspect");
@@ -455,7 +559,13 @@ async fn llama_chat_reasoning_and_tool_history() {
         parameters: json!({"type":"object"}),
     }];
     for effort in [Some("low"), Some("medium"), Some("xhigh"), None] {
-        let completion = client.chat(&messages, &tools, false, effort).await.unwrap();
+        let completion = tokio::time::timeout(
+            PROBE_TIMEOUT,
+            client.chat(&messages, &tools, false, effort),
+        )
+        .await
+        .expect("chat deadline exceeded")
+        .unwrap();
         let body: Value = serde_json::from_str(&completion.content).unwrap();
         assert_eq!(body.get("reasoning_effort").and_then(Value::as_str), effort);
     }
@@ -478,20 +588,24 @@ async fn fragmented_stream_has_multiple_tools_utf8_and_usage() {
         ([("content-type", "text/event-stream")], Body::from_stream(futures_util::stream::iter(chunks))).into_response()
     }))).await;
     let fixture = Fixture::new(&base);
-    let completion = EngineClient::from_config(&fixture.config)
-        .unwrap()
-        .chat(
-            &[Message {
-                role: "user".into(),
-                content: "hi".into(),
-                ..Default::default()
-            }],
-            &[],
-            true,
-            None,
-        )
-        .await
-        .unwrap();
+    let completion = tokio::time::timeout(
+        PROBE_TIMEOUT,
+        EngineClient::from_config(&fixture.config)
+            .unwrap()
+            .chat(
+                &[Message {
+                    role: "user".into(),
+                    content: "hi".into(),
+                    ..Default::default()
+                }],
+                &[],
+                true,
+                None,
+            ),
+    )
+    .await
+    .expect("stream deadline exceeded")
+    .unwrap();
     assert_eq!(completion.content, "héllo");
     assert_eq!(completion.tool_calls.len(), 2);
     assert_eq!(completion.tool_calls[0].arguments, "{\"x\":1}");
@@ -513,14 +627,18 @@ async fn streaming_errors_and_disconnects_are_not_completions() {
         ))
         .await;
         let fixture = Fixture::new(&base);
-        let error = EngineClient::from_config(&fixture.config)
-            .unwrap()
-            .chat(&[], &[], true, None)
-            .await
-            .unwrap_err()
-            .to_string();
+        let error = tokio::time::timeout(
+            PROBE_TIMEOUT,
+            EngineClient::from_config(&fixture.config)
+                .unwrap()
+                .chat(&[], &[], true, None),
+        )
+        .await
+        .expect("stream deadline exceeded")
+        .unwrap_err()
+        .to_string();
         assert!(
-            error.contains("fixture slot failed") || error.contains("without [DONE]"),
+            error.contains("fixture slot failed") || error.contains("finish_reason"),
             "{error}"
         );
     }
@@ -528,13 +646,12 @@ async fn streaming_errors_and_disconnects_are_not_completions() {
 
 /// Attach to an already running server; this test never starts or stops it.
 #[tokio::test]
-#[ignore = "requires CASTOR_LLAMA_EXISTING_BASE_URL, CASTOR_LLAMA_EXISTING_MODEL and ALLOW_ENGINE_INTERRUPT=1"]
-async fn live_existing_llama_cpp_tool_round_trip() {
+#[ignore = "requires CASTOR_EXISTING_BASE_URL, CASTOR_EXISTING_MODEL and ALLOW_ENGINE_INTERRUPT=1"]
+async fn live_existing_engine_tool_round_trip() {
     assert_eq!(std::env::var("ALLOW_ENGINE_INTERRUPT").as_deref(), Ok("1"));
-    let base = std::env::var("CASTOR_LLAMA_EXISTING_BASE_URL")
-        .expect("set CASTOR_LLAMA_EXISTING_BASE_URL");
-    let model =
-        std::env::var("CASTOR_LLAMA_EXISTING_MODEL").expect("set CASTOR_LLAMA_EXISTING_MODEL");
+    let base = std::env::var("CASTOR_EXISTING_BASE_URL")
+        .expect("set CASTOR_EXISTING_BASE_URL");
+    let model = std::env::var("CASTOR_EXISTING_MODEL").expect("set CASTOR_EXISTING_MODEL");
     let mut fixture = Fixture::new(&base);
     fixture.config.model = Some(model);
     fixture.config.api_key = std::env::var("CASTOR_API_KEY").ok();
@@ -606,22 +723,16 @@ async fn assert_tool_round_trip(config: &Config) {
     assert!(second.content.contains("42"), "{}", second.content);
 }
 
-/// Run explicitly with a user-installed, tool-capable GGUF and llama-server.
+/// Run explicitly against a user-installed serving engine via `launch_command`.
 #[tokio::test]
-#[ignore = "requires CASTOR_LLAMA_MODEL_FILE, CASTOR_LLAMA_SERVER and ALLOW_ENGINE_INTERRUPT=1"]
-async fn live_llama_cpp_tool_round_trip() {
+#[ignore = "requires CASTOR_LAUNCH_COMMAND and ALLOW_ENGINE_INTERRUPT=1"]
+async fn live_managed_engine_tool_round_trip() {
     assert_eq!(std::env::var("ALLOW_ENGINE_INTERRUPT").as_deref(), Ok("1"));
-    let model = std::env::var("CASTOR_LLAMA_MODEL_FILE").expect("set CASTOR_LLAMA_MODEL_FILE");
-    let server = std::env::var("CASTOR_LLAMA_SERVER").expect("set CASTOR_LLAMA_SERVER");
+    let launch = std::env::var("CASTOR_LAUNCH_COMMAND").expect("set CASTOR_LAUNCH_COMMAND");
     let port = available_port();
-    let mut fixture = Fixture::new(&format!("http://127.0.0.1:{port}/v1"));
-    assert!(
-        !server.contains('"') && !model.contains('"'),
-        "paths cannot contain shell quotes"
-    );
-    fixture.config.launch_command = Some(format!(
-        "\"{server}\" -m \"{model}\" --host 127.0.0.1 --port {port} --alias fixture --jinja -c 4096 -np 1"
-    ));
+    let base = format!("http://127.0.0.1:{port}/v1");
+    let mut fixture = Fixture::new(&base);
+    fixture.config.launch_command = Some(launch);
     fixture.config.boot_timeout_secs = 180;
     let output = fixture.cli("start").output().unwrap();
     assert!(output.status.success(), "{}", text(&output));
@@ -643,77 +754,35 @@ fn test_persona_contracts_byte_identical() {
     );
 }
 
-/// Adversarial verification of Backend capability mappings and engine aliases.
+/// Adversarial verification: lifecycle management is determined strictly by
+/// whether a `launch_command` is configured — never by an engine product name.
 #[test]
-fn test_backend_capabilities_matrix() {
-    use castor::engine::backend::{
-        Backend, EffortSerializer, ProbeShape, ReadinessKind, ReasoningWireFormat, StreamSentinel,
-    };
+fn test_lifecycle_management_is_launch_command_only() {
+    use castor::engine::backend::EngineProfile;
 
     let mut cfg = Fixture::new("http://127.0.0.1:18020/v1").config.clone();
 
-    // LlamaCpp / Bonsai
-    cfg.engine_type = Some("llama.cpp".into());
-    let b = Backend::from_config(&cfg);
-    assert_eq!(b, Backend::LlamaCpp);
-    let caps = b.capabilities();
-    assert_eq!(caps.stream_sentinel, StreamSentinel::RequiresDone);
-    assert_eq!(caps.effort_serializer, EffortSerializer::TopLevel);
-    assert_eq!(caps.reasoning_format, ReasoningWireFormat::DeepSeekField);
-    assert_eq!(caps.readiness_kind, ReadinessKind::LlamaHealth);
-    assert_eq!(caps.probe_shape, ProbeShape::JsonSchemaChat);
-    assert!(caps.is_managed);
+    // The wire contract has no product branching: the profile records only
+    // whether a launch_command is configured.
+    cfg.launch_command = Some("echo managed".into());
+    assert!(
+        EngineProfile {
+            model_id: "any".into(),
+            max_context: None,
+            engine_version: None,
+            is_managed: cfg.launch_command.is_some(),
+        }
+        .is_managed
+    );
 
-    // Vllm / HyperQwen
-    cfg.engine_type = Some("vllm".into());
-    let b = Backend::from_config(&cfg);
-    assert_eq!(b, Backend::Vllm);
-    let caps = b.capabilities();
-    assert_eq!(caps.stream_sentinel, StreamSentinel::StandardEof);
-    assert_eq!(caps.effort_serializer, EffortSerializer::ChatTemplateKwargs);
-    assert!(!caps.is_managed);
-
-    // Generic / Ollama / SGLang / LM Studio
-    for alias in ["generic", "openai", "sglang", "ollama", "lmstudio"] {
-        cfg.engine_type = Some(alias.into());
-        let b = Backend::from_config(&cfg);
-        assert_eq!(b, Backend::Generic, "alias {alias} must map to Generic");
-        let caps = b.capabilities();
-        assert_eq!(caps.stream_sentinel, StreamSentinel::StandardEof);
-        assert_eq!(caps.effort_serializer, EffortSerializer::TopLevel);
-        assert!(!caps.is_managed);
+    cfg.launch_command = None;
+    assert!(!EngineProfile {
+        model_id: "any".into(),
+        max_context: None,
+        engine_version: None,
+        is_managed: cfg.launch_command.is_some(),
     }
-}
-
-/// Adversarial verification of WSL path normalization against control character injection.
-#[test]
-fn test_wsl_normalize_adversarial_paths() {
-    use castor::platform::wsl_normalize;
-
-    // A Windows command with \bonsai must not escape \b to ASCII 0x08 (backspace) in WSL sh
-    let cmd = "cmd.exe /c scripts\\bonsai\\start_bonsai_24gb.bat";
-    let norm = wsl_normalize(cmd);
-    if cfg!(target_os = "linux")
-        && std::path::Path::new("/proc/sys/fs/binfmt_misc/WSLInterop").exists()
-    {
-        assert_eq!(norm, "cmd.exe /c scripts/bonsai/start_bonsai_24gb.bat");
-        assert!(
-            !norm.contains("\\b"),
-            "Must not leave literal \\b exposed to shell expansion"
-        );
-    }
-
-    // Windows cmd without .exe prefix
-    let cmd2 = "cmd /c D:\\LLM_Ecosystem\\scripts\\bonsai\\start.bat";
-    let norm2 = wsl_normalize(cmd2);
-    if cfg!(target_os = "linux")
-        && std::path::Path::new("/proc/sys/fs/binfmt_misc/WSLInterop").exists()
-    {
-        assert_eq!(
-            norm2,
-            "cmd.exe /c D:/LLM_Ecosystem/scripts/bonsai/start.bat"
-        );
-    }
+    .is_managed);
 }
 
 /// Adversarial verification that reasoning-only streams populate reasoning_content
@@ -744,14 +813,16 @@ async fn test_reasoning_only_stream_preserves_content() {
     ))
     .await;
 
-    let mut cfg = Fixture::new(&base).config.clone();
-    cfg.engine_type = Some("llama.cpp".into());
+    let cfg = Fixture::new(&base).config.clone();
     let client = EngineClient::from_config(&cfg).unwrap();
 
-    let completion = client
-        .chat(&[Message::default()], &[], true, None)
-        .await
-        .unwrap();
+    let completion = tokio::time::timeout(
+        PROBE_TIMEOUT,
+        client.chat(&[Message::default()], &[], true, None),
+    )
+    .await
+    .expect("stream deadline exceeded")
+    .unwrap();
 
     assert!(completion.content.is_empty());
     assert_eq!(

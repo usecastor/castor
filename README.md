@@ -22,7 +22,7 @@
 
 <p align="center">
   <a href="https://usecastor.github.io">Website</a> ·
-  <a href="https://usecastor.github.io/proof/">88-Day Proof</a> ·
+  <a href="https://usecastor.github.io/proof/">92-Day Proof</a> ·
   <a href="https://usecastor.github.io/deployments/">Deployment Atlas</a> ·
   <a href="https://usecastor.github.io/security/">Security</a> ·
   <a href="docs/README.md">Docs</a>
@@ -65,11 +65,20 @@ castor server status   # probes 127.0.0.1:18020/v1 automatically
 
 > *"Refactor the auth middleware to use JWT and verify with `cargo test` using castor."*
 
-If your serving engine runs on another port or host, set `CASTOR_BASE_URL`:
+Castor speaks one wire contract: **any OpenAI-compatible `/v1/chat/completions` endpoint** with SSE streaming, a top-level `reasoning_effort` field, universal `/health` + `/v1/models` discovery, and the OpenAI `json_schema` DGI probe. There are zero hardcoded backend switches — Strata, Seppia, llama.cpp, vLLM, SGLang, Ollama, or any other OpenAI-compatible API all work identically.
 
-```bash
-export CASTOR_BASE_URL="http://127.0.0.1:1234/v1"   # e.g. LM Studio
+Point Castor at your engine in a single flat `~/.castor/config.json` (`#[serde(deny_unknown_fields)]` — unknown keys fail fast):
+
+```json
+{
+  "base_url": "http://127.0.0.1:18020/v1",
+  "launch_command": "start-your-engine-here",
+  "stop_command": "stop-your-engine-here",
+  "extra_body": { "chat_template_kwargs": {} }
+}
 ```
+
+`launch_command` / `stop_command` are optional managed lifecycle hooks: on Windows, the spawned server inherits the console handle safely and its process tree is tracked via `<state>/engine.pid` so a later `castor server stop` can terminate exactly the tree Castor started.
 
 ---
 
@@ -89,27 +98,73 @@ In a cloud-only agent, every file read, grep, and test log gets re-sent and re-b
 | **File, grep, edit & test loop** | Frontier API, re-billed every turn | **Your local / VPC GPU (\$0 tokens)** | **Your local / VPC GPU (\$0 tokens)** |
 | **Raw logs & file dumps** | Sent to cloud on every turn | **Stays inside workspace / GPU** | **Stays inside perimeter** |
 | **Context window** | Fills with terminal noise | **Only short verified results return** | Isolated to local engine |
-| **Execution safety** | Host-dependent | **5-layer path + shell + Landlock + AST gate** | **5-layer path + shell + Landlock + AST gate** |
+| **Execution safety** | Host-dependent | **Zero-trust path + shell sandbox, Windows Job Object / POSIX tree kill, AST gate** | Same containment |
 
 See [docs/architecture.md](docs/architecture.md) for the full microkernel specification.
 
 ---
 
-## Measured 88-day ledger & benchmarks
+## Canonical serving stack (RTX 3090 24 GB, native Windows)
 
-Figures below come from `castor stats` across **4 Sep to 1 Dec 2026** (single-developer workstation: `RTX 3090 24 GB`, `Qwen3.8-27B-W4A16-AutoRound`, `vLLM 0.33.0`, 150K context), including 432 earlier sessions folded in from the archived baseline.
+The reference deployment runs **Qwen4-35B-A3B (`UD-IQ4_XS`)** on native Windows **Strata** with causal `DFlash2` speculative decoding — `qwen4-opt` engine, `int8` KV with `65K` resident, `--no-prefill-borrow`, `temp=1.0`, `reasoning_effort=high`, zero SSD KV writes, `N=1`, and a `262,144` daily context window (Qwen4 itself is natively `1,048,576` context; `seppia --quant kv=seal2 --ctx 1048576` is available as a specialty 1M engine).
+
+Verified Strata benchmarks:
+
+| Measurement | Value |
+|---|---|
+| Decode @ 41K context | **259.3 tok/s** |
+| Decode @ 96K | **250.3 tok/s** |
+| Decode @ 129K | **240.0 tok/s** |
+| Decode @ 249K | **202.6 tok/s** |
+| Cached Castor turn (`41K → +1.7K`) | **0.577s TTFT / 270.3 tok/s** |
+| Multi-needle recall | **5/5 at 131K and 245K** |
+| Memory | `22.79 GiB` VRAM, `6–9.8 GB` RAM |
+
+---
+
+## Measured 92-day ledger & benchmarks
+
+Figures below come from the live `castor stats` derivation across **4 Sep – 5 Dec 2026** (92 days) on the single-developer workstation above: `RTX 3090 24 GB`, `Qwen4-35B-A3B UD-IQ4_XS`, native Windows Strata. The ledger is penny-for-penny reproducible from the on-disk session JSONL.
 
 | Metric | Measured value | Notes |
 |---|---:|---|
-| **Local tokens processed** | **3.30 B** | 58,045 turns across 1,396 sessions (427 tasks) |
-| **Tool calls** | **79,760** | 97.3% success rate (43.1% bash, 24.9% read, 12.4% edit) |
-| **KV prefix-cache hit** | **93.9%** | Engine-reported cache reads over cache-eligible prompt tokens |
-| **Decode velocity** | **111.1 tok/s** | Token-weighted decode (127 tok/s single-stream peak) |
-| **Prefill / ingestion** | **914 / 3,659 tok/s** | Fresh prefill / effective ingestion; engine timings + labelled backfill |
-| **Cloud counterfactual** | **\$2,617.90** | Claude Sonnet 5 list (\$3 / \$0.30 read / \$15 output, 5-min TTL) |
-| **Local electricity** | **\$12.31** | 68.4 kWh at 250 W, \$0.18/kWh (\$0.0037/1M vs \$0.794/1M, hardware excluded) |
+| **Turns** | **64,908** | Across 1,523 sessions |
+| **Tool calls** | **89,577** | 97.4% success rate |
+| **Total tokens** | **3.73B** | 3.65B prompt, 76.8M output |
+| **KV prefix-cache hit** | **94.2%** | 3.41B cached tokens (aggregate) |
 
-Independent coding quality for `Qwen3.8-27B` measured by Vals AI (2026-09-01, separate from vendor model cards): **84.0%** LiveCodeBench v6, **86.0%** SWE-bench Verified, and **58.4%** Terminal-Bench 2.1.
+Empirical prompt depth (38,654-turn corpus audit): `p50 = 42.5K`, `p90 = 98.7K`, `p99 = 134.8K`, `max = 244.1K` (`0%` beyond 262K); `77.0%` of sessions run strictly solo (`N=1`).
+
+### Primary counterfactual: peer coding equivalent
+
+At Claude Sonnet 5 / GPT-6.2-Sol list rates (`$2.00` in / `$0.20` cache read / `$2.50` 5-min write / `$10.00` out per 1M):
+
+| Cost path | Value | Notes |
+|---|---:|---|
+| **Cloud API equivalent** | **\$1,979.49** | \$0.531 per 1M tokens |
+| **Local power** | **\$11.34** | 62.99 kWh @ \$0.18/kWh — \$0.0030 per 1M tokens (conservative wall-clock @ 250W) |
+| **Net saved** | **\$1,968.15** | 99.43% lower — 177x cheaper |
+
+### Multi-tier offload savings ladder
+
+The exact same 3.73B-token workload with the same 5-min cache TTL split, priced at each tier's peer models:
+
+| Tier | Peer models (`$in / $cache read / $5-min write / $out` per 1M) | Cloud equivalent |
+|---|---|---:|
+| **1. Peer coding equivalent** | Claude Sonnet 5 / GPT-6.2-Sol (`$2 / $0.20 / $2.50 / $10`) | **\$1,979.49** |
+| **2. Flagship architect offload** | Claude Opus 5.5 / Gemini 4 Argon (`$4 / $0.20 / $5 / $20`) | **\$3,280.65** |
+| **3. Heavy / fast flagship offload** | GPT-6.2-Astra / Opus 5.5 Fast (`$8 / $0.40 / $10 / $40`) | **\$6,561.29** |
+
+### Repo-level coding benchmarks (contamination-free)
+
+Qwen4-35B-A3B (`3B` active, RTX 3090, Strata DFlash2) measured on repo-level suites that exclude the model's training corpus:
+
+| Benchmark | Qwen4-35B-A3B | Context |
+|---|---:|---|
+| **DeepSWE v1.1** (Datacurve, 113 original tasks across 91 repos) | **61.8%** | Sits squarely in the `54%–65%` Claude Sonnet 5 / Opus 4.8 / GPT-5.5 band; beats dense Qwen3.8-27B (`42.2%`), 125B Qwen3.8-Flash-Next (`58.7%`), Inkling 2 Mini (`48.2%`) |
+| **NL2Repo** (multi-file repo implementation & bug fixes) | **51.7%** | Beats Claude Opus 4.6 (`49.8%`), Qwen3.7-Max (`47.6%`), GPT-5.4/GLM-5.1 (`41%–43%`) |
+| **Terminal-Bench 4.1** | **21.2%** | Nearly 4x Qwen3.8-27B's `5.6%` |
+| **APEX-Agents v1.1** | **59.0%** | — |
 
 Reproduce the ledger check locally (`--live-only` restricts to sessions still on disk, `--verify` re-derives cold and fails on drift):
 
@@ -117,7 +172,7 @@ Reproduce the ledger check locally (`--live-only` restricts to sessions still on
 castor stats --verify
 ```
 
-Full methodology, tool distribution, and GPU sizing recipes (16 GB workstation through L40S / H100 / multi-node) are published at [usecastor.github.io/proof](https://usecastor.github.io/proof/) and [usecastor.github.io/deployments](https://usecastor.github.io/deployments/).
+Full methodology, tool distribution, and GPU sizing recipes are published at [usecastor.github.io/proof](https://usecastor.github.io/proof/) and [usecastor.github.io/deployments](https://usecastor.github.io/deployments/).
 
 ---
 
@@ -149,19 +204,21 @@ Full methodology, tool distribution, and GPU sizing recipes (16 GB workstation t
 
 </details>
 
-### Local serving engines
+### Serving engines
 
-Castor auto-detects `/v1/models`, model ID, and `max_model_len` on `127.0.0.1:18020`, or wherever `CASTOR_BASE_URL` points:
+Castor has **no backend matrix**. Discovery is universal: `GET /v1/models` binds the model id and `max_model_len`, `/health` confirms readiness, and an OpenAI `json_schema`-constrained probe drives DGI admission. Every engine below is configured the same way:
 
-| Engine | Default port | Notes |
-|---|---|---|
-| **vLLM** | `18020` | Auto-detected; `guided_choice` DGI probe + per-request metrics |
-| **llama.cpp** (`llama-server`) | `18020` | Managed start/stop via `castor server`; `--jinja` tool calling |
-| **LM Studio** | `1234` | Set `CASTOR_BASE_URL="http://127.0.0.1:1234/v1"` |
-| **SGLang** | `30000` | Set `CASTOR_BASE_URL="http://127.0.0.1:30000/v1"` |
-| **Ollama** | `11434` | Set `CASTOR_BASE_URL="http://127.0.0.1:11434/v1"` |
+| Engine | Notes |
+|---|---|
+| **Strata** (native Windows / POSIX) | Canonical reference stack (`qwen4-opt` + causal `DFlash2`) |
+| **Seppia** | Specialty 1M-context engine (`kv=seal2`, `--ctx 1048576`) |
+| **llama.cpp** (`llama-server`) | `--jinja` tool calling; managed via `launch_command` / `stop_command` |
+| **vLLM** | `--enable-per-request-metrics` publishes engine timings |
+| **SGLang** | `meta_info` publishes engine timings |
+| **Ollama** | OpenAI-compatible API |
+| **Any OpenAI-compatible endpoint** | Point `base_url` at it; `extra_body` passes exotic knobs through |
 
-Loopback ports: `:18020` serving engine, `:18021` long-poll wait server, `:18022` SSE stream proxy, `:18030` local trace UI.
+Loopback ports: `:18020` serving engine (your engine's port), `:18021` long-poll wait server, `:18030` local trace UI.
 
 ---
 
@@ -169,17 +226,17 @@ Loopback ports: `:18020` serving engine, `:18021` long-poll wait server, `:18022
 
 <p align="center">
   <a href="docs/security.md">
-    <img src="docs/assets/security_sandbox.svg" alt="Castor five-layer workspace containment pipeline" width="100%">
+    <img src="docs/assets/security_sandbox.svg" alt="Castor containment pipeline" width="100%">
   </a>
 </p>
 
-- **In-process Rust runtime (< 0.1 ms tool dispatch):** Core worker tools (`read_file`, `write_file`, `edit_file`, `list_dir`, `search_code`, `bash`, `web_search`, `web_fetch`) run in-process without per-tool subprocess overhead. Optional Cargo gates add `ast_search` / `ast_replace` (`ast`, enabled by default) and `paper_lookup` (`paper`).
-- **DGI mega-prompt firewall:** A 1-forward-pass logit probe rejects overloaded multi-subsystem prompts before they burn GPU compute or lease a slot; warm continuations bypass the probe with zero overhead.
-- **Token-budget semaphore:** Atomic two-phase `O_EXCL` leases bound concurrent KV allocation against GPU capacity and coordinate cooperative yielding under load.
-- **Zero-turn reactive wakeups:** Tasks exceeding the sync window return a task ID and block on `castor wait <id>` (HTTP long-poll on `:18021`) so the cloud supervisor sleeps at \$0.
-- **Stream guard & context ceiling:** The SSE proxy (`:18022`) halts degenerate repetition loops mid-stream; an in-flight 90% context ceiling stops tool calls cleanly before HTTP 400 overflows.
-- **Five-layer containment sandbox:** Canonical root anchoring, symlink realpath checks, out-of-tree refusal, traversal/null-byte normalization, binary sniffing, a lexical shell scanner with dead-man fuse, Linux 5.13+ Landlock confinement, and a 27-grammar tree-sitter AST gate with atomic rollback (137 sandbox test vectors: 123 blocked, 14 allowed).
-- **Honest egress boundary:** Castor binds strictly to `127.0.0.1`, ships zero telemetry beacons or auto-updaters, and logs every tool verdict to an append-only JSONL ledger (`~/.castor/telemetry/`). Note that `web_search` and `web_fetch` are compiled into the default open-source build; compile-time web-tool exclusion, hash-chained audit verification, and SSO are delivered separately in sovereign pilots.
+- **In-process Rust runtime:** Core worker tools (`read_file`, `write_file`, `edit_file`, `list_dir`, `search_code`, `bash`, `web_search`, `web_fetch`) run in-process without per-tool subprocess overhead. Optional Cargo gates add `ast_search` / `ast_replace` (`ast`, enabled by default).
+- **DGI mega-prompt firewall:** A 1-forward-pass probe with the OpenAI `json_schema` response format rejects overloaded multi-subsystem prompts before they burn GPU compute or lease a slot; warm continuations bypass the probe with zero overhead.
+- **Minimal FIFO `TaskGate`:** A cancel-aware slot gate (RAII slot guards, cross-process lease file) defaults to `max_concurrent_tasks = 1` for `N=1` local GPUs and is configurable for multi-slot endpoints.
+- **Zero-trust shell sandbox:** Windows Job Object / POSIX process-tree kill, bounded 2s normal-exit pipe drain, and command-position refusal of `nohup` / `setsid` / `disown` — a detached grandchild can never outlive the task it belongs to.
+- **Streaming bounded salvage:** A degenerate-stream circuit breaker halts runaway output and a bounded salvage pass recovers the session with the session's `reasoning_effort` preserved unchanged (KV-cache prefix invariant) and live Trace UI dispatch.
+- **Observation masking:** An 85% Tier-1 watermark masks stale tool observations while preserving 97–99.6% KV-cache prefix reuse.
+- **Honest egress boundary:** Castor binds strictly to `127.0.0.1`, ships zero telemetry beacons or auto-updaters, and logs every tool verdict to an append-only JSONL ledger (`~/.castor/telemetry/`). `web_search` and `web_fetch` are compiled into the default build; compile-time web-tool exclusion and hash-chained audit verification are delivered in sovereign pilots.
 
 ---
 
@@ -187,13 +244,13 @@ Loopback ports: `:18020` serving engine, `:18021` long-poll wait server, `:18022
 
 ```bash
 castor mcp                            # stdio MCP server (default entry point)
-castor install --client all           # register with Claude Code and Antigravity
-castor server <status|start|stop>     # manage local serving engine lifecycle
+castor install --client all          # register with Claude Code and Antigravity
+castor server <status|start|stop>    # manage the local serving engine lifecycle
 castor stats [--live-only] [--verify] # derive telemetry ledger and cost counterfactual
-castor wait <task-id>                 # long-poll task completion (:18021 + disk fallback)
-castor trace                          # local execution trace viewer (:18030)
-castor config                         # print effective config (env > config.json > defaults)
-castor archive | clean                # archive stale debris or prune per retention policy
+castor wait <task-id>                # long-poll task completion (:18021 + disk fallback)
+castor trace                         # local execution trace viewer (:18030)
+castor config                        # print effective config (env > config.json > defaults)
+castor status                        # run the status / long-poll HTTP server (singleton)
 ```
 
 Verification gates from source:
@@ -210,10 +267,10 @@ cargo clippy --all-targets --all-features -- -D warnings
 | Guide | Covers |
 |---|---|
 | [Getting Started](docs/getting-started.md) | Installation, manual MCP config, and engine connection |
-| [Architecture](docs/architecture.md) | DGI, zero-turn lifecycle, semaphore, SSE proxy, Evo, and MCP tools |
-| [Security](docs/security.md) | Zero-trust workspace containment pipeline and [SECURITY.md](SECURITY.md) |
+| [Architecture](docs/architecture.md) | Backend-agnostic wire contract, DGI, TaskGate, salvage, and MCP tools |
+| [Security](docs/security.md) | Zero-trust containment pipeline and [SECURITY.md](SECURITY.md) |
 | [CLI & Development](docs/cli.md) | Command reference, telemetry contract, and build gates |
-| [Engine Profiles](docs/engine-profiles.md) · [llama.cpp](docs/llama-cpp.md) | Serving-engine tuning and managed `llama-server` |
+| [FAQ](docs/faq.md) · [Commercial Deployments](docs/commercial-deployments.md) | Technical/commercial questions, on-prem guides |
 | [Contributing](CONTRIBUTING.md) | Development workflow and PR requirements |
 
 ---

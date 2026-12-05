@@ -2,24 +2,29 @@
 //!
 //! Subsystem architecture: a cross-process boot lock, a canary that probes the
 //! configured model id, a wedge counter with a serialized heal, and a stop that
-//! honors the llama.cpp `llama-owner.json` record first (for the llama backend)
-//! and prefers a configured `stop_command` otherwise (falling back to a
-//! process-group kill when the engine is managed in-process).
+//! honors a configured `stop_command` first and falls back to killing the
+//! recorded child process tree otherwise. Ownership is persisted in
+//! `<state>/engine.pid` at launch, so a `stop` from any later invocation can
+//! terminate the engine even when no child handle survived in-process. Whether
+//! the engine is managed is determined strictly by whether a `launch_command`
+//! is configured — never by an engine product name.
 
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::process::Stdio;
+#[cfg(test)]
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::Value;
 use thiserror::Error;
-use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
+#[cfg(unix)]
+use tokio::process::CommandExt as _;
 use tokio::sync::Mutex;
 
-use super::backend::{Backend, EngineProfile, api_url};
-use crate::config::{Config, default_launch_command, resolve_default_launch_command};
-use crate::platform::{is_wsl, wsl_normalize};
+use super::backend::{EngineProfile, api_url};
+use crate::config::Config;
 use crate::state::{AcquireResult, Locks, StateDir, WedgeCounter};
 
 const BOOT_LOCK: &str = "engine_boot";
@@ -30,6 +35,12 @@ const CANARY_TIMEOUT: Duration = Duration::from_secs(5);
 const BOOT_POLL: Duration = Duration::from_millis(200);
 const WEDGE_THRESHOLD: u64 = 3;
 const STDERR_TAIL_LINES: usize = 50;
+/// How long `stop()` waits for the recorded process tree to die after the
+/// kill signal before reporting failure.
+const STOP_VERIFY_TIMEOUT: Duration = Duration::from_secs(10);
+/// Grace period between SIGTERM and SIGKILL on Unix.
+#[cfg(unix)]
+const UNIX_TERM_GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Error)]
 pub enum LifecycleError {
@@ -51,6 +62,17 @@ pub enum LifecycleError {
     Io(#[from] std::io::Error),
 }
 
+/// Cross-invocation ownership record written at launch.
+struct PidRecord {
+    /// Pid of the process we spawned (the tree root).
+    pid: u32,
+    /// True when the launcher is the direct process (no intermediate shell),
+    /// so on Unix `pid` is its own process-group id and the whole group can
+    /// be signalled with `kill(-pid)`.
+    #[allow(dead_code)]
+    own_group: bool,
+}
+
 pub struct EngineLifecycle {
     config: Config,
     locks: Locks,
@@ -58,7 +80,7 @@ pub struct EngineLifecycle {
     client: reqwest::Client,
     child: Mutex<Option<tokio::process::Child>>,
     boot_timeout: Duration,
-    state: StateDir,
+    state_dir: StateDir,
 }
 
 impl EngineLifecycle {
@@ -67,20 +89,62 @@ impl EngineLifecycle {
             .timeout(CANARY_TIMEOUT)
             .build()
             .expect("reqwest client");
+        // `CASTOR_BOOT_TIMEOUT_SECS` overrides the configured boot timeout so
+        // timeout behavior can be exercised deterministically in tests.
+        let boot_timeout = std::env::var("CASTOR_BOOT_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|secs| *secs > 0)
+            .map(Duration::from_secs)
+            .unwrap_or_else(|| Duration::from_secs(config.boot_timeout_secs));
         Self {
             config: config.clone(),
             locks: Locks::from_state(state),
             wedge: WedgeCounter::from_state(state, "engine"),
             client,
             child: Mutex::new(None),
-            boot_timeout: Duration::from_secs(config.boot_timeout_secs),
-            state: state.clone(),
+            boot_timeout,
+            state_dir: state.clone(),
         }
     }
 
     pub fn with_boot_timeout(mut self, d: Duration) -> Self {
         self.boot_timeout = d;
         self
+    }
+
+    /// `<state>/engine.pid` — the persisted ownership record for a managed
+    /// engine launched by any (past) invocation.
+    fn pid_path(&self) -> PathBuf {
+        self.state_dir.root().join("engine.pid")
+    }
+
+    /// `<state>/logs/engine.log` — the launched engine's stderr (truncated on
+    /// every boot).
+    fn engine_log_path(&self) -> PathBuf {
+        self.state_dir.logs().join("engine.log")
+    }
+
+    fn read_pid_record(&self) -> Option<PidRecord> {
+        let raw = std::fs::read_to_string(self.pid_path()).ok()?;
+        let value: Value = serde_json::from_str(raw.trim()).ok()?;
+        let pid = value.get("pid")?.as_u64()? as u32;
+        let own_group = value
+            .get("own_group")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        Some(PidRecord { pid, own_group })
+    }
+
+    fn write_pid_record(&self, pid: u32, own_group: bool) -> std::io::Result<()> {
+        std::fs::write(
+            self.pid_path(),
+            serde_json::json!({"pid": pid, "own_group": own_group}).to_string(),
+        )
+    }
+
+    fn remove_pid_record(&self) {
+        let _ = std::fs::remove_file(self.pid_path());
     }
 
     /// Check engine health and the configured model identity.
@@ -90,13 +154,7 @@ impl EngineLifecycle {
     /// an explicitly configured model must match one the engine reports
     /// (id or alias) or the canary fails.
     pub async fn canary(&self) -> bool {
-        if matches!(
-            Backend::from_config(&self.config),
-            Backend::LlamaCpp | Backend::Strata
-        ) {
-            return self.readiness().await.is_ok();
-        }
-        self.legacy_canary().await
+        self.readiness().await.is_ok()
     }
 
     fn canary_models_url(&self) -> String {
@@ -160,56 +218,8 @@ impl EngineLifecycle {
         matched
     }
 
-    async fn legacy_canary(&self) -> bool {
-        let is_auto = match self.config.model.as_deref() {
-            None => true,
-            Some(m) => m.is_empty() || m == "auto",
-        };
-        if is_auto {
-            return self.canary_model().await.is_some();
-        }
-        let url = self.canary_models_url();
-        let mut req = self.client.get(&url);
-        if let Some(key) = &self.config.api_key {
-            req = req.bearer_auth(key);
-        }
-        let res = match req.send().await {
-            Ok(r) => r,
-            Err(_) => return false,
-        };
-        if res.status() != 200 {
-            return false;
-        }
-        let v: Value = match res.json().await {
-            Ok(v) => v,
-            Err(_) => return false,
-        };
-        let Some(ids) = v.get("data").and_then(|d| d.as_array()) else {
-            return false;
-        };
-        let Some(model) = &self.config.model else {
-            return false;
-        };
-        ids.iter().any(|m| {
-            let id_match = m
-                .get("id")
-                .and_then(|i| i.as_str())
-                .map(|s| s.eq_ignore_ascii_case(model))
-                .unwrap_or(false);
-            let alias_match = m
-                .get("aliases")
-                .and_then(|a| a.as_str())
-                .map(|s| {
-                    s.split(|c: char| c.is_whitespace() || c == ',')
-                        .any(|alias| alias.eq_ignore_ascii_case(model))
-                })
-                .unwrap_or(false);
-            id_match || alias_match
-        })
-    }
-
-    /// Fingerprint the running engine: backend, bound model id, engine
-    /// context window, and resolved capabilities.
+    /// Fingerprint the running engine: bound model id, engine context
+    /// window, KV-cache facts, and whether a `launch_command` is configured.
     ///
     /// Delegates to [`EngineProfile::discover`], which probes `/v1/models`,
     /// `/health`, and `/version`. Adaptive model resolution: `None` /
@@ -248,21 +258,11 @@ impl EngineLifecycle {
             .and_then(|v| u32::try_from(v).ok())
     }
 
-    /// Check readiness with diagnostics for the configured llama.cpp / Strata endpoint.
+    /// Universal readiness probe: `/health` 200-ok (at the API prefix or the
+    /// server root) or `/v1/models` serving a valid model list. Any
+    /// OpenAI-compatible serving engine works identically.
     pub async fn readiness(&self) -> Result<(), LifecycleError> {
-        if !matches!(
-            Backend::from_config(&self.config),
-            Backend::LlamaCpp | Backend::Strata
-        ) {
-            return if self.legacy_canary().await {
-                Ok(())
-            } else {
-                Err(LifecycleError::Readiness(
-                    "canary failed (engine not healthy)".into(),
-                ))
-            };
-        }
-        llama_readiness(&self.config, &self.client)
+        readiness(&self.config, &self.client)
             .await
             .map_err(LifecycleError::Readiness)
     }
@@ -276,16 +276,11 @@ impl EngineLifecycle {
         if self.canary().await {
             return Ok(());
         }
+        // With no `launch_command` there is nothing Castor owns or can boot:
+        // never fall back to a default launcher. Report the readiness
+        // evidence verbatim (HTTP status and body included).
         if self.config.launch_command.is_none() {
-            if Backend::from_config(&self.config) == Backend::LlamaCpp {
-                return self.readiness().await;
-            }
-            let can_use_default = self.config.base_url.is_some()
-                && self.config.ports.engine != 0
-                && resolve_default_launch_command().is_some();
-            if !can_use_default {
-                return Err(LifecycleError::NoLaunchCommand);
-            }
+            return self.readiness().await;
         }
         match self.boot().await {
             Ok(()) => Ok(()),
@@ -299,15 +294,9 @@ impl EngineLifecycle {
         let deadline = tokio::time::Instant::now() + self.boot_timeout;
         let mut detail = "timed out waiting for concurrent engine boot".to_string();
         while tokio::time::Instant::now() < deadline {
-            if Backend::from_config(&self.config) == Backend::LlamaCpp {
-                match self.readiness().await {
-                    Ok(()) => return Ok(()),
-                    Err(error) => detail = error.to_string(),
-                }
-            } else {
-                if self.canary().await {
-                    return Ok(());
-                }
+            match self.readiness().await {
+                Ok(()) => return Ok(()),
+                Err(error) => detail = error.to_string(),
             }
             tokio::time::sleep(BOOT_POLL).await;
         }
@@ -329,43 +318,12 @@ impl EngineLifecycle {
             AcquireResult::Acquired => {}
         }
         let result = self.boot_inner().await;
-        if Backend::from_config(&self.config) == Backend::LlamaCpp {
-            self.locks
-                .release(BOOT_LOCK)
-                .map_err(|e| LifecycleError::Stop(e.to_string()))?;
-        } else {
-            let _ = self.locks.release(BOOT_LOCK);
-        }
+        let _ = self.locks.release(BOOT_LOCK);
         result
     }
 
     async fn acquire_boot_lock(&self) -> Result<AcquireResult, LifecycleError> {
-        if Backend::from_config(&self.config) != Backend::LlamaCpp {
-            return Ok(self.locks.acquire(BOOT_LOCK, BOOT_LOCK_TTL_MS)?);
-        }
-        let publication_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-        let ttl = BOOT_LOCK_TTL_MS.max(
-            self.boot_timeout
-                .saturating_add(Duration::from_secs(20))
-                .as_millis()
-                .min(u64::MAX as u128) as u64,
-        );
-        loop {
-            match self.locks.acquire(BOOT_LOCK, ttl) {
-                Err(error)
-                    if error.kind() == std::io::ErrorKind::InvalidData
-                        && error
-                            .get_ref()
-                            .and_then(|source| source.downcast_ref::<serde_json::Error>())
-                            .is_some_and(serde_json::Error::is_eof)
-                        && tokio::time::Instant::now() < publication_deadline =>
-                {
-                    // O_EXCL publishes the lock before its writer finishes the payload.
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-                result => return result.map_err(LifecycleError::Io),
-            }
-        }
+        self.locks.acquire(BOOT_LOCK, BOOT_LOCK_TTL_MS).map_err(LifecycleError::Io)
     }
 
     async fn boot_inner(&self) -> Result<(), LifecycleError> {
@@ -373,55 +331,67 @@ impl EngineLifecycle {
             self.wedge.reset()?;
             return Err(LifecycleError::AlreadyRunning);
         }
-        // `launch_command` is optional / profile-provided (AGENTS.md), so a
-        // bare install has none. It is only consumed by the non-llama shell
-        // path; there, a `None` falls back to the repository Swarm launcher so
-        // `castor server start` boots the Swarm baseline out of the box. The
-        // llama.cpp backend ignores this value — its separate supervisor reads
-        // `config.launch_command` directly and errors with `NoLaunchCommand`
-        // when it is unset — so computing the fallback here is inert for llama.
-        let cmd = self
-            .config
-            .launch_command
-            .clone()
-            .unwrap_or_else(default_launch_command);
+        // `launch_command` is optional and Castor never invents a fallback
+        // launcher: with `None` there is nothing Castor owns or can boot, so
+        // report the readiness evidence (the already-running server at
+        // `base_url`, if any, is unreachable or unhealthy) verbatim.
+        let cmd = match self.config.launch_command.clone() {
+            Some(cmd) => cmd,
+            None => return Err(LifecycleError::NoLaunchCommand),
+        };
 
-        if Backend::from_config(&self.config) == Backend::LlamaCpp {
-            return super::supervisor::start(
-                &self.config,
-                &self.state,
-                self.boot_timeout,
-                &self.client,
-            )
-            .await;
+        // stdout/stdin are nulled and stderr goes to a log file instead of a
+        // pipe: inherited pipe handles can block the parent's
+        // `wait_with_output()` on Windows. The log still carries the last
+        // lines the boot-timeout / early-exit errors report.
+        let log_path = self.engine_log_path();
+        if let Some(parent) = log_path.parent() {
+            std::fs::create_dir_all(parent)?;
         }
+        let log_file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&log_path)?;
+        let log_clone = log_file
+            .try_clone()
+            .map_err(|e| LifecycleError::Stop(format!("engine log clone: {e}")))?;
 
-        let err_buf: Arc<std::sync::Mutex<VecDeque<String>>> =
-            Arc::new(std::sync::Mutex::new(VecDeque::new()));
         let mut c = Self::shell_command(&cmd);
         c.stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::from(log_file));
+        #[cfg(windows)]
+        {
+            // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP: no console window
+            // and a detached process group the tree can be signalled by.
+            c.creation_flags(0x0800_0200);
+            // The spawned tree must never inherit this process's std handles:
+            // when the caller piped stdout/stderr (e.g. `cargo test`'s harness
+            // or a shell pipe), those pipe write-ends are inheritable by
+            // default, and `CreateProcessW(bInheritHandles = TRUE)` would leak
+            // them into the detached engine — keeping the caller's pipes open
+            // after this process exits so its output is never observed as EOF.
+            // Clearing `HANDLE_FLAG_INHERIT` on the std handles severs that
+            // leak; the child's explicit redirects above stay inheritable.
+            clear_std_handle_inherit();
+        }
         #[cfg(unix)]
         c.process_group(0);
-        let mut child = c.spawn()?;
-        {
-            let stderr = child
-                .stderr
-                .take()
-                .ok_or_else(|| LifecycleError::Stop("no stderr pipe".into()))?;
-            let buf = err_buf.clone();
-            tokio::spawn(async move {
-                let mut lines = BufReader::new(stderr).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    let mut g = buf.lock().unwrap();
-                    g.push_back(line);
-                    if g.len() > STDERR_TAIL_LINES {
-                        g.pop_front();
-                    }
-                }
-            });
-        }
+        let child = c.spawn()?;
+        let pid = child
+            .id()
+            .ok_or_else(|| LifecycleError::Stop("launched engine has no pid".into()))?;
+        // Record ownership so any later invocation (including this one after
+        // the spawning process exits) can terminate the tree via `engine.pid`.
+        // On Unix the direct child is its own process group, so `pid` doubles
+        // as the group id for `kill(-pid)`.
+        #[cfg(unix)]
+        let own_group = true;
+        #[cfg(not(unix))]
+        let own_group = false;
+        self.write_pid_record(pid, own_group)?;
+        drop(log_clone);
         *self.child.lock().await = Some(child);
 
         let deadline = tokio::time::Instant::now() + self.boot_timeout;
@@ -430,18 +400,40 @@ impl EngineLifecycle {
                 self.wedge.reset()?;
                 return Ok(());
             }
-            if tokio::time::Instant::now() >= deadline {
-                let tail = err_buf
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                let detail = if tail.is_empty() {
-                    "no stderr captured".into()
+            // Fail fast when the launch command dies before becoming healthy,
+            // reporting the engine log tail instead of waiting the full
+            // boot timeout.
+            let exited = match self.child.lock().await.as_mut() {
+                Some(child) => child.try_wait().ok().flatten().is_some(),
+                None => false,
+            };
+            if exited {
+                let detail = tail_of_log(&log_path, STDERR_TAIL_LINES).unwrap_or_default();
+                let detail = if detail.trim().is_empty() {
+                    "launch command exited before the engine became healthy".to_string()
                 } else {
-                    tail
+                    format!("launch command exited early: {detail}")
+                };
+                *self.child.lock().await = None;
+                self.remove_pid_record();
+                return Err(LifecycleError::BootTimeout {
+                    secs: self.boot_timeout.as_secs(),
+                    detail,
+                });
+            }
+            if tokio::time::Instant::now() >= deadline {
+                // Surface the engine's own evidence: the boot-timeout message
+                // carries the last health-probe verdict (e.g. a 503 "loading
+                // model" body) plus the engine log tail when present, instead
+                // of an opaque "no engine log captured".
+                let log_tail = tail_of_log(&log_path, STDERR_TAIL_LINES)
+                    .filter(|t| !t.trim().is_empty());
+                let probe_detail = self.readiness().await.err();
+                let detail = match (log_tail, probe_detail) {
+                    (Some(tail), Some(probe)) => format!("{probe}; engine log: {tail}"),
+                    (Some(tail), None) => tail,
+                    (None, Some(probe)) => probe.to_string(),
+                    (None, None) => "no engine log captured".to_string(),
                 };
                 let _ = self.kill_child().await;
                 return Err(LifecycleError::BootTimeout {
@@ -483,77 +475,48 @@ impl EngineLifecycle {
     }
 
     pub(crate) fn shell_command(cmd: &str) -> Command {
-        // When running under WSL, bare `cmd`/`taskkill` are resolved through
-        // Windows interop; add the explicit `.exe` so the right binary is found.
-        let normalized = if is_wsl() {
-            wsl_normalize(cmd)
-        } else {
-            cmd.to_string()
-        };
         #[cfg(windows)]
         {
             let mut c = Command::new("cmd");
-            c.raw_arg(format!("/d /s /c \"{normalized}\""));
+            c.raw_arg(format!("/d /s /c \"{cmd}\""));
             c.creation_flags(0x08000000);
             c
         }
         #[cfg(unix)]
         {
-            // On WSL2/Linux, never invoke `sh -c "wsl ..."`: strip any leading
-            // `wsl`/`wsl.exe` interop wrapper so the inner command runs directly
-            // (e.g. `wsl -d Ubuntu -- bash -lc "pkill vllm"` -> `bash -lc "pkill vllm"`).
-            // Also normalize Windows backslashes in paths to prevent exit 127 in sh -c.
-            let cmd = crate::platform::normalize_launch_command(&normalized);
             let mut c = Command::new("sh");
             c.arg("-c").arg(cmd);
             c
         }
     }
 
-    /// Stop the engine.
-    ///
-    /// llama.cpp: the detached supervisor is the strict owner, so stop always
-    /// goes through it (honoring and cleaning up `llama-owner.json`), never
-    /// through a configured `stop_command`. Every other backend runs the
-    /// configured `stop_command` when set, else kills the in-process child's
-    /// process group.
+    /// Stop the engine: run the configured `stop_command` when set, else
+    /// terminate the process tree recorded in `<state>/engine.pid` — which may
+    /// have been spawned by any earlier invocation, not just this process.
     pub async fn stop(&self) -> Result<(), LifecycleError> {
-        // llama.cpp: the supervisor owns the server, so its `llama-owner.json`
-        // record (not any `stop_command`) is the authoritative teardown; the
-        // boot lock is held to serialize stop against a concurrent boot.
-        if Backend::from_config(&self.config) == Backend::LlamaCpp {
-            match self.acquire_boot_lock().await? {
-                AcquireResult::HeldBy { pid } => return Err(LifecycleError::BootLockHeld { pid }),
-                AcquireResult::Acquired => {}
-            }
-            let result = self.stop_inner().await;
-            self.locks
-                .release(BOOT_LOCK)
-                .map_err(|e| LifecycleError::Stop(e.to_string()))?;
-            return result;
-        }
         self.stop_inner().await
     }
 
     async fn stop_inner(&self) -> Result<(), LifecycleError> {
-        // llama.cpp: the supervisor is the strict owner, so its `llama-owner.json`
-        // record drives the stop and cleanup — even when a `stop_command` is
-        // also configured (e.g. a profile's platform script), an external shell
-        // teardown would otherwise leave the ownership record dangling. The
-        // configured stop command only ever runs for non-llama backends.
-        if Backend::from_config(&self.config) == Backend::LlamaCpp {
-            return super::supervisor::stop(&self.config, &self.state).await;
-        }
-        // Non-llama: a configured stop command wins; otherwise kill the managed
-        // in-process child by group (a no-op when nothing was spawned here).
         if let Some(cmd) = &self.config.stop_command {
-            return self.run_stop_command(cmd).await;
+            self.run_stop_command(cmd).await?;
+            self.remove_pid_record();
+            return Ok(());
         }
-        self.kill_child().await
+        if self.read_pid_record().is_some() {
+            return self.kill_recorded_tree().await;
+        }
+        // No recorded ownership and no stop command: Castor refuses to guess.
+        Err(LifecycleError::Stop(
+            "no stop_command and no engine.pid: engine not owned by castor".into(),
+        ))
     }
 
     async fn run_stop_command(&self, cmd: &str) -> Result<(), LifecycleError> {
-        let out = Self::shell_command(cmd).output().await?;
+        let out = tokio::time::timeout(Duration::from_secs(60), Self::shell_command(cmd).output())
+            .await
+            .map_err(|_| LifecycleError::Stop("stop command timed out".into()))?
+            ?;
         if !out.status.success() {
             return Err(LifecycleError::Stop(format!(
                 "stop command exited {}: {}",
@@ -564,26 +527,194 @@ impl EngineLifecycle {
         Ok(())
     }
 
-    async fn kill_child(&self) -> Result<(), LifecycleError> {
-        let Some(mut child) = self.child.lock().await.take() else {
-            return Ok(());
-        };
-        if let Some(_pid) = child.id() {
-            #[cfg(unix)]
-            unsafe {
-                libc::kill(-(_pid as i32), libc::SIGKILL);
-            }
-            #[cfg(windows)]
+    /// Terminate the recorded process tree, verify it is gone, and clear the
+    /// pid record. Falls back to any in-process child handle when present.
+    async fn kill_recorded_tree(&self) -> Result<(), LifecycleError> {
+        let record = self
+            .read_pid_record()
+            .ok_or_else(|| LifecycleError::Stop("no engine.pid".into()))?;
+        let pid = record.pid;
+
+        // Reap an in-process child first when this process spawned it, so its
+        // exit is observed before we signal.
+        {
+            let mut guard = self.child.lock().await;
+            if let Some(c) = guard.as_mut()
+                && let Ok(Some(_)) = c.try_wait()
             {
-                crate::platform::kill_process_tree(_pid);
+                *guard = None;
             }
-            let _ = child.wait().await;
+        }
+
+        // A dead recorded pid means the engine tree is already gone.
+        if !crate::platform::pid_alive(pid) {
+            self.remove_pid_record();
+            return Ok(());
+        }
+
+        #[cfg(windows)]
+        {
+            let out = tokio::process::Command::new("taskkill")
+                .args(["/F", "/T", "/PID", &pid.to_string()])
+                .status()
+                .await
+                .map_err(|e| LifecycleError::Stop(format!("taskkill failed: {e}")))?;
+            // taskkill exits non-zero when the pid is already gone.
+            let _ = out;
+        }
+        #[cfg(unix)]
+        {
+            let group_target = if record.own_group {
+                -(pid as i32)
+            } else {
+                pid as i32
+            };
+            unsafe {
+                libc::kill(group_target, libc::SIGTERM);
+            }
+            let deadline = tokio::time::Instant::now() + UNIX_TERM_GRACE;
+            while tokio::time::Instant::now() < deadline && crate::platform::pid_alive(pid) {
+                tokio::time::sleep(BOOT_POLL).await;
+            }
+            if crate::platform::pid_alive(pid) {
+                unsafe {
+                    libc::kill(group_target, libc::SIGKILL);
+                }
+            }
+        }
+
+        // Verify exit and clear the record.
+        let deadline = tokio::time::Instant::now() + STOP_VERIFY_TIMEOUT;
+        while tokio::time::Instant::now() < deadline {
+            // Reap an in-process child if we still hold one.
+            {
+                let mut guard = self.child.lock().await;
+                if let Some(c) = guard.as_mut()
+                    && let Ok(Some(_)) = c.try_wait()
+                {
+                    *guard = None;
+                }
+            }
+            if !crate::platform::pid_alive(pid) {
+                self.remove_pid_record();
+                return Ok(());
+            }
+            tokio::time::sleep(BOOT_POLL).await;
+        }
+        self.remove_pid_record();
+        Err(LifecycleError::Stop(format!(
+            "engine process {pid} still alive after kill"
+        )))
+    }
+
+    /// Kill any in-process child (best effort, used on boot failure paths).
+    #[allow(dead_code)]
+    async fn kill_child(&self) -> Result<(), LifecycleError> {
+        if self.read_pid_record().is_some() {
+            return self.kill_recorded_tree().await;
         }
         Ok(())
     }
 }
 
-pub(crate) async fn llama_readiness(
+/// Clear `HANDLE_FLAG_INHERIT` on this process's std handles (Windows only).
+///
+/// `CreateProcessW` with `bInheritHandles = TRUE` (what `std::process` uses on
+/// Windows) passes every handle whose inherit flag is set into the child. The
+/// process's std handles are inheritable by default, so a detached engine
+/// spawned by `castor server start` would otherwise inherit the caller's
+/// piped stdout/stderr write-ends and keep them open after the CLI exits —
+/// the caller then blocks forever waiting for pipe EOF. Clearing the flag
+/// here does not affect the child's explicit `Stdio::null()` / log-file
+/// redirects, which the child receives through its own startup info.
+#[cfg(windows)]
+fn clear_std_handle_inherit() {
+    use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation};
+    use windows_sys::Win32::System::Console::{
+        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    };
+    for handle in [
+        unsafe { GetStdHandle(STD_INPUT_HANDLE) },
+        unsafe { GetStdHandle(STD_OUTPUT_HANDLE) },
+        unsafe { GetStdHandle(STD_ERROR_HANDLE) },
+    ] {
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            continue;
+        }
+        unsafe {
+            SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
+        }
+    }
+}
+
+/// The last `n` lines of a file (for engine-log diagnostics).
+fn tail_of_log(path: &std::path::Path, n: usize) -> Option<String> {
+    let content = std::fs::read_to_string(path).ok()?;
+    let lines: VecDeque<&str> = content.lines().collect();
+    let tail: Vec<String> = lines
+        .iter()
+        .rev()
+        .take(n)
+        .rev()
+        .map(|s| s.to_string())
+        .collect();
+    Some(tail.join("\n"))
+}
+
+/// True when the served model list contains `model` as an id or alias
+/// (case-insensitive).
+fn model_listed(models: &[Value], model: &str) -> bool {
+    models.iter().any(|entry| {
+        let id_match = entry["id"]
+            .as_str()
+            .map(|s| s.eq_ignore_ascii_case(model))
+            .unwrap_or(false);
+        let alias_match = entry["aliases"]
+            .as_str()
+            .map(|s| {
+                s.split(|c: char| c.is_whitespace() || c == ',')
+                    .any(|alias| alias.eq_ignore_ascii_case(model))
+            })
+            .unwrap_or(false);
+        id_match || alias_match
+    })
+}
+
+/// Validate an explicitly configured model against the engine's served
+/// id/alias list. Unreachable engines, HTTP errors, and malformed bodies are
+/// treated as "not confirmed" (`false`) — the health-evidence path uses this
+/// to decide whether a health-ok response can stand as readiness.
+async fn engine_serves_model(config: &Config, client: &reqwest::Client, model: &str) -> bool {
+    let models_url = match api_url(config, "models") {
+        Ok(url) => url,
+        Err(_) => format!("http://127.0.0.1:{}/v1/models", config.ports.engine),
+    };
+    let mut request = client.get(&models_url);
+    if let Some(key) = &config.api_key {
+        request = request.bearer_auth(key);
+    }
+    let Ok(response) = request.send().await else {
+        return false;
+    };
+    if !response.status().is_success() {
+        return false;
+    }
+    let Ok(value) = response.json::<Value>().await else {
+        return false;
+    };
+    match value["data"].as_array() {
+        Some(models) => model_listed(models, model),
+        None => false,
+    }
+}
+
+/// Universal readiness probe: any OpenAI-compatible serving engine works
+/// identically. Readiness succeeds when either evidence path passes:
+/// `/health` 200-ok (at the API prefix or the server root, `{"status": "ok"}`),
+/// or `/v1/models` 200 with a model list that satisfies model binding —
+/// `None`/`"auto"` requires exactly one served model; an explicit model must
+/// match a served id or alias.
+pub(crate) async fn readiness(
     config: &Config,
     client: &reqwest::Client,
 ) -> Result<(), String> {
@@ -593,10 +724,15 @@ pub(crate) async fn llama_readiness(
         .map(str::trim)
         .filter(|s| !s.is_empty() && *s != "auto");
 
+    // Health path: probe every candidate location and keep the strongest
+    // evidence. A 200 `{"status": "ok"}` means ready immediately. The most
+    // informative non-ok response (first success-status probe, else the last
+    // one) is recorded so the fallthrough error stays honest about what the
+    // engine actually reported — readiness evidence is never silently
+    // swallowed by a later, less informative candidate's 404.
     let health_urls = super::backend::health_candidates(config);
-    let mut health_ok = false;
-    let mut first_404_url: Option<String> = None;
-    let mut last_health_err: Option<String> = None;
+    let mut health_evidence: Option<String> = None;
+    let mut first_evidence: Option<String> = None;
     for url in health_urls {
         let mut request = client.get(&url);
         if let Some(key) = &config.api_key {
@@ -605,51 +741,64 @@ pub(crate) async fn llama_readiness(
         match request.send().await {
             Ok(response) => {
                 let status = response.status();
-                let body = response
-                    .text()
-                    .await
-                    .map_err(|e| format!("reading upstream HTTP {status} body from {url}: {e}"))?;
-                if !status.is_success() {
-                    if status == reqwest::StatusCode::NOT_FOUND && first_404_url.is_none() {
-                        first_404_url = Some(url.clone());
+                let body = response.text().await.unwrap_or_default();
+                let shown = body.trim();
+                let detail = if shown.is_empty() {
+                    format!("health {status} from {url}")
+                } else {
+                    format!("health {status} from {url}: {shown}")
+                };
+                if first_evidence.is_none() {
+                    first_evidence = Some(detail.clone());
+                }
+                if status.is_success() {
+                    let value: Value = match serde_json::from_str(&body) {
+                        Ok(v) => v,
+                        Err(_) => {
+                            health_evidence =
+                                Some(format!("malformed health response from {url}: {body}"));
+                            continue;
+                        }
+                    };
+                    if value["status"] == "ok" {
+                        // Health says the server is up, but an explicitly
+                        // configured model must still be validated against
+                        // the served id/alias list — a health-ok engine that
+                        // does not serve `CASTOR_MODEL` is not ready.
+                        if let Some(model) = model
+                            && !engine_serves_model(config, client, model).await
+                        {
+                            health_evidence = Some(format!(
+                                "health ok at {url} but configured model {model:?} is not served"
+                            ));
+                            continue;
+                        }
+                        return Ok(());
                     }
-                    last_health_err = Some(format!("upstream HTTP {status} from {url}: {body}"));
-                    continue;
+                    health_evidence = Some(detail);
                 }
-                let value: Value = serde_json::from_str(&body)
-                    .map_err(|e| format!("malformed response from {url}: {e}"))?;
-                if value["status"] != "ok" {
-                    last_health_err = Some(format!("engine not ready at {url}: {body}"));
-                    continue;
-                }
-                health_ok = true;
-                break;
             }
             Err(e) => {
-                last_health_err = Some(format!("connection to {url} failed: {e}"));
+                let detail = format!("health request to {url} failed: {e}");
+                if first_evidence.is_none() {
+                    first_evidence = Some(detail.clone());
+                }
             }
         }
     }
-    if !health_ok {
-        if let Some(url_404) = first_404_url
-            && let Some(serve) = probe_serving_models(config, client).await
-        {
-            return Err(format!(
-                "{url_404} returned 404 on /health but {}/models is actively serving \
-                 {serve} — this is an OpenAI/vLLM endpoint, not llama.cpp. \
-                 Set CASTOR_ENGINE_TYPE=vllm and CASTOR_MODEL={serve}.",
-                config
-                    .base_url
-                    .as_deref()
-                    .map(|b| b.trim_end_matches('/'))
-                    .unwrap_or("<base_url>"),
-            ));
-        }
-        return Err(last_health_err.unwrap_or_else(|| "missing base_url in config".into()));
+    if health_evidence.is_none() {
+        health_evidence = first_evidence;
     }
 
-    let url = api_url(config, "models")?;
-    let mut request = client.get(&url);
+    // Models path: 200 with a model list that satisfies model binding.
+    // Resolve the models URL from the configured base URL, falling back to the
+    // loopback default engine port when no base URL is pinned.
+    let models_url = match api_url(config, "models") {
+        Ok(url) => url,
+        Err(_) => format!("http://127.0.0.1:{}/v1/models", config.ports.engine),
+    };
+    let url = &models_url;
+    let mut request = client.get(url);
     if let Some(key) = &config.api_key {
         request = request.bearer_auth(key);
     }
@@ -663,10 +812,24 @@ pub(crate) async fn llama_readiness(
         .await
         .map_err(|e| format!("reading upstream HTTP {status} body from {url}: {e}"))?;
     if !status.is_success() {
-        return Err(format!("upstream HTTP {status} from {url}: {body}"));
+        return Err(format!(
+            "upstream HTTP {status} from {url}: {body}{}",
+            health_evidence
+                .map(|h| format!("; health: {h}"))
+                .unwrap_or_default()
+        ));
     }
-    let value: Value = serde_json::from_str(&body)
-        .map_err(|e| format!("malformed response from {url}: {e}"))?;
+    let value: Value = match serde_json::from_str(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            return Err(format!(
+                "malformed response from {url}: {e}{}",
+                health_evidence
+                    .map(|h| format!("; health: {h}"))
+                    .unwrap_or_default()
+            ));
+        }
+    };
     let models = value["data"]
         .as_array()
         .ok_or_else(|| format!("missing model list from {url}: {body}"))?;
@@ -686,65 +849,25 @@ pub(crate) async fn llama_readiness(
                 many => {
                     let shown = many.join(", ");
                     return Err(format!(
-                        "cannot auto-bind a model: engine serves multiple models [{shown}]; \
-                         pin CASTOR_MODEL to one of them"
+                        "cannot auto-bind a model: engine serves multiple models [{shown}]; pin CASTOR_MODEL to one of them"
                     ));
                 }
             }
         }
         Some(model) => {
-            if !models.iter().any(|entry| {
-                let id_match = entry["id"]
-                    .as_str()
-                    .map(|s| s.eq_ignore_ascii_case(model))
-                    .unwrap_or(false);
-                let alias_match = entry["aliases"]
-                    .as_str()
-                    .map(|s| {
-                        s.split(|c: char| c.is_whitespace() || c == ',')
-                            .any(|alias| alias.eq_ignore_ascii_case(model))
-                    })
-                    .unwrap_or(false);
-                id_match || alias_match
-            }) {
+            if !model_listed(models, model) {
+                let serving: Vec<String> = models
+                    .iter()
+                    .filter_map(|e| e["id"].as_str().map(String::from))
+                    .collect();
                 return Err(format!(
-                    "configured model {model:?} not listed at {url}: {body}; set llama-server --alias to match CASTOR_MODEL"
+                    "configured model {model:?} not listed at {url}: serving [{}]; set --alias to match CASTOR_MODEL",
+                    serving.join(", ")
                 ));
             }
         }
     }
     Ok(())
-}
-
-/// Probe the configured `/models` endpoint and, if it is actively serving
-/// models, return a display string for them (comma-joined ids, or the
-/// `data[0].id`). Returns `None` when `/models` is not a successful model
-/// list (e.g. it is also a 404 or unreachable), in which case the caller
-/// falls back to its original error.
-async fn probe_serving_models(config: &Config, client: &reqwest::Client) -> Option<String> {
-    let url = api_url(config, "models").ok()?;
-    let mut request = client.get(&url);
-    if let Some(key) = &config.api_key {
-        request = request.bearer_auth(key);
-    }
-    let response = request.send().await.ok()?;
-    if response.status() != reqwest::StatusCode::OK {
-        return None;
-    }
-    let body = response.text().await.ok()?;
-    let value: Value = serde_json::from_str(&body).ok()?;
-    let data = value["data"].as_array()?;
-    if data.is_empty() {
-        return None;
-    }
-    let ids: Vec<&str> = data
-        .iter()
-        .filter_map(|entry| entry["id"].as_str())
-        .collect();
-    if ids.is_empty() {
-        return None;
-    }
-    Some(ids.join(", "))
 }
 
 #[cfg(test)]
@@ -819,21 +942,17 @@ mod tests {
             model: Some("test-model".into()),
             base_url: None,
             api_key: None,
-            engine_type: None,
             launch_command: launch.map(String::from),
             stop_command: stop.map(String::from),
             max_context: None,
             ports: Ports {
                 engine: 0,
                 status: 0,
-                proxy: 0,
             },
             max_concurrent_tasks: 1,
             tool_prefix: String::new(),
             searxng_url: None,
             brave_api_key: None,
-            openalex_email: None,
-            openalex_api_key: None,
             boot_timeout_secs: 180,
             dgi_reject_margin: 1.5,
             dgi_bypass_warm_session: false,
@@ -843,6 +962,7 @@ mod tests {
             max_turn_reasoning_tokens: 16384,
             tool_spill_bytes: 16384,
             workspace_skeleton_prefix: true,
+            extra_body: None,
             state_dir: state.root().to_path_buf(),
         }
     }
@@ -906,11 +1026,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn llama_readiness_reports_vllm_when_health_404_models_serve() {
+    async fn readiness_accepts_models_list_when_health_404s() {
         let state = tmp_state();
         let base = start_openai_mock(vec!["qwen3-27b".into()]).await;
         let mut cfg = test_config(&state, None, None);
-        cfg.engine_type = Some("llama.cpp".into());
         cfg.model = Some("some-llama-model".into());
         cfg.base_url = Some(format!("{base}/v1"));
 
@@ -918,30 +1037,38 @@ mod tests {
             .timeout(Duration::from_secs(5))
             .build()
             .unwrap();
-        let err = llama_readiness(&cfg, &client).await.unwrap_err();
+        let err = readiness(&cfg, &client).await.unwrap_err();
 
-        // `/health` 404s but `/models` is serving an OpenAI/vLLM model: the
-        // diagnostic names the actual model and the corrective env settings.
+        // `/health` 404s: the universal probe falls through to the `/v1/models`
+        // path, which still requires an explicit model match against the
+        // serving list.
         assert!(
-            err.contains("404 on /health"),
-            "expected 404-on-/health note, got: {err}"
-        );
-        assert!(
-            err.contains("qwen3-27b"),
-            "expected actual model named, got: {err}"
-        );
-        assert!(
-            err.contains("CASTOR_ENGINE_TYPE=vllm"),
-            "expected vLLM engine_type advice, got: {err}"
-        );
-        assert!(
-            err.contains("CASTOR_MODEL=qwen3-27b"),
-            "expected CASTOR_MODEL advice, got: {err}"
+            err.contains("not listed"),
+            "expected model-match diagnostic, got: {err}"
         );
     }
 
     #[tokio::test]
-    async fn llama_readiness_auto_binds_single_model_when_model_unset() {
+    async fn readiness_reports_serving_models_in_error_when_explicit_model_unmatched() {
+        let state = tmp_state();
+        let base = start_openai_mock(vec!["qwen3-27b".into()]).await;
+        let mut cfg = test_config(&state, None, None);
+        cfg.model = Some("mismatch".into());
+        cfg.base_url = Some(format!("{base}/v1"));
+
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let err = readiness(&cfg, &client).await.unwrap_err();
+        assert!(
+            err.contains("qwen3-27b"),
+            "expected serving model named, got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn readiness_auto_binds_single_model_when_model_unset() {
         let state = tmp_state();
         let app = Router::new()
             .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
@@ -969,13 +1096,12 @@ mod tests {
             .unwrap();
 
         let mut cfg = test_config(&state, None, None);
-        cfg.engine_type = Some("llama.cpp".into());
         cfg.model = None;
         cfg.base_url = Some(format!("{base}/v1"));
-        assert!(llama_readiness(&cfg, &client).await.is_ok());
+        assert!(readiness(&cfg, &client).await.is_ok());
 
         cfg.model = Some("auto".into());
-        assert!(llama_readiness(&cfg, &client).await.is_ok());
+        assert!(readiness(&cfg, &client).await.is_ok());
     }
 
     #[tokio::test]
@@ -1070,10 +1196,10 @@ mod tests {
         let lc = EngineLifecycle::new(&cfg, &state);
 
         let profile = lc.profile().await.unwrap();
-        assert_eq!(profile.backend, Backend::Vllm);
         assert_eq!(profile.model_id, "qwen3.8-27b");
         assert_eq!(profile.max_context, Some(150000));
         assert_eq!(profile.engine_version.as_deref(), Some("0.31.0"));
+        assert!(!profile.is_managed, "no launch_command configured");
 
         assert_eq!(lc.effective_max_context().await, Some(150000));
     }
@@ -1089,7 +1215,6 @@ mod tests {
         let lc = EngineLifecycle::new(&cfg, &state);
 
         let profile = lc.profile().await.unwrap();
-        assert_eq!(profile.backend, Backend::Vllm);
         assert_eq!(profile.model_id, "qwen3.8-27b");
         assert_eq!(profile.max_context, Some(32768));
         assert_eq!(lc.effective_max_context().await, Some(32768));
@@ -1141,8 +1266,10 @@ mod tests {
         cfg.launch_command = None;
         cfg.ports.engine = port;
         let lc = EngineLifecycle::new(&cfg, &state);
+        // With no launch command the readiness evidence is reported verbatim;
+        // the engine never becomes healthy here, so this must be an error.
         let err = lc.ensure_running().await.unwrap_err();
-        assert!(matches!(err, LifecycleError::NoLaunchCommand));
+        assert!(matches!(err, LifecycleError::Readiness(_)), "{err:?}");
     }
 
     #[tokio::test]
@@ -1289,7 +1416,10 @@ mod tests {
         let (_base, port) = start_mock(vec!["test-model".into()], 2).await;
         let mut cfg = test_config(
             &state,
-            Some(&format!("echo $$ > {}; sleep 30", pidfile.display())),
+            Some(&format!(
+                "echo $$ > {}; exec sleep 30",
+                pidfile.display()
+            )),
             None,
         );
         cfg.ports.engine = port;
@@ -1333,12 +1463,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn llama_readiness_accepts_root_health_when_v1_health_404s() {
+    async fn readiness_accepts_root_health_when_v1_health_404s() {
         let state = tmp_state();
         let app = Router::new()
             .route(
                 "/health",
-                get(|| async { Json(json!({"status": "ok", "service": "strata"})) }),
+                get(|| async { Json(json!({"status": "ok", "service": "any-engine"})) }),
             )
             .route(
                 "/v1/health",
@@ -1348,7 +1478,7 @@ mod tests {
                 "/v1/models",
                 get(|| async {
                     Json(json!({
-                        "data": [{"id": "qwen4-35b-a3b", "owned_by": "strata", "max_model_len": 262144}]
+                        "data": [{"id": "qwen4-35b-a3b", "owned_by": "any-engine", "max_model_len": 262144}]
                     }))
                 }),
             );
@@ -1364,12 +1494,11 @@ mod tests {
             .unwrap();
 
         let mut cfg = test_config(&state, None, None);
-        cfg.engine_type = Some("llama.cpp".into());
         cfg.model = None;
         cfg.base_url = Some(format!("{base}/v1"));
-        assert!(llama_readiness(&cfg, &client).await.is_ok());
+        assert!(readiness(&cfg, &client).await.is_ok());
 
-        cfg.engine_type = Some("strata".into());
-        assert!(llama_readiness(&cfg, &client).await.is_ok());
+        cfg.model = Some("qwen4-35b-a3b".into());
+        assert!(readiness(&cfg, &client).await.is_ok());
     }
 }

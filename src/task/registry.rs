@@ -23,7 +23,7 @@ use tokio::sync::{Mutex, broadcast};
 
 use crate::platform::now_epoch_ms as now_ms;
 use crate::state::StateDir;
-use crate::task::semaphore::{TaskSemaphore, pid_alive};
+use crate::task::semaphore::{TaskGate, pid_alive};
 
 /// Hard cap on the elastic turn budget.
 pub const MAX_ELASTIC_TURNS: u32 = 200;
@@ -591,24 +591,63 @@ impl TaskRegistry {
             .unwrap_or(0)
     }
 
-    /// Reap orphaned **slot** leases: delete any `<state>/tasks/slots/slot_N.json`
-    /// whose owner pid is dead (including zombies) or whose bound task has
-    /// reached a terminal state (completed / failed / cancelled).
-    ///
-    /// This is the zombie-slot reaper. A worker that dies (panic, kill, crash)
-    /// after marking its task terminal but before releasing its slot leaves the
-    /// lease file on disk; while that worker's pid still exists the plain
-    /// dead-owner check would not reclaim the slot, deadlocking every other
-    /// tenant. Checking the bound task's terminal state reclaims such slots
-    /// promptly. A live worker whose task is still active is never reaped, so a
-    /// healthy long-running task is never false-positived.
-    ///
-    /// Returns the number of slot leases removed. Idempotent.
+    /// Reap stale **slot** files: delete any `<state>/tasks/slots/slot_N.json`
+    /// whose owner pid is dead (including zombies). A live owner's slot is
+    /// never reaped. Returns the number of slot files removed. Idempotent.
     pub async fn reap_slots(&self) -> usize {
         let state = self.state.clone();
-        tokio::task::spawn_blocking(move || TaskSemaphore::new(&state, 1).reap_slots())
+        tokio::task::spawn_blocking(move || TaskGate::new(&state, 1).reap_slots())
             .await
             .unwrap_or(0)
+    }
+
+    /// Cancel a task unconditionally: stamp terminal `cancelled`, set
+    /// `ended_at`, persist to the disk mirror, and wake terminal waiters.
+    ///
+    /// Unlike [`Self::transition`], cancelling is idempotent: a task that is
+    /// already `cancelled` returns `Ok` with its current record (a repeat
+    /// cancel is a no-op, not an error), and a task that reached a *different*
+    /// terminal state first (its worker completed/failed while the cancel was
+    /// in flight) keeps that state — the operator request simply no-ops.
+    /// Only `NotFound` is an error.
+    pub async fn cancel(&self, id: &str, reason: Option<String>) -> Result<TaskRecord, RegistryError>
+    {
+        let now = now_ms();
+        let mut map = self.inner.tasks.lock().await;
+        // Disk mirror first: the cancelling process is frequently a different
+        // process than the worker, so the on-disk record is the truth.
+        if let Ok(raw) = fs::read_to_string(self.task_path(id))
+            && let Ok(rec) = serde_json::from_str::<TaskRecord>(&raw)
+        {
+            map.insert(id.to_string(), rec);
+        }
+        let rec = map
+            .get_mut(id)
+            .ok_or_else(|| RegistryError::NotFound { id: id.to_string() })?;
+
+        if rec.status == TaskStatus::Cancelled {
+            let snapshot = rec.clone();
+            return Ok(snapshot);
+        }
+        if rec.status.is_terminal() {
+            // A different terminal state won the race; keep it untouched.
+            let snapshot = rec.clone();
+            return Ok(snapshot);
+        }
+
+        rec.status = TaskStatus::Cancelled;
+        rec.reason = reason;
+        rec.heartbeat = now;
+        rec.ended_at = Some(now);
+        let snapshot = rec.clone();
+        drop(map);
+        self.save_to_disk(&snapshot)?;
+        // Wake any waiters on the terminal transition (per-task broadcast).
+        let txs = self.inner.terminal_txs.lock().await;
+        if let Some(tx) = txs.get(id) {
+            let _ = tx.send(now);
+        }
+        Ok(snapshot)
     }
 
     /// Extend the turn budget of an active task by `n` turns.
@@ -734,6 +773,79 @@ mod tests {
         let from_disk: TaskRecord = serde_json::from_str(&raw).unwrap();
         assert_eq!(from_disk.status, TaskStatus::Completed);
         assert!(from_disk.ended_at.is_some());
+    }
+
+    /// Cancel semantics: a `queued` or `executing` task cancelled by request
+    /// must land in terminal `cancelled` with `ended_at` stamped, immediately
+    /// visible on the disk mirror (the Trace UI reads disk, not this process's
+    /// memory), and a repeat cancel must be an idempotent no-op rather than an
+    /// error.
+    #[tokio::test]
+    async fn cancel_marks_queued_and_executing_tasks_cancelled_immediately() {
+        for status in [TaskStatus::Queued, TaskStatus::Executing] {
+            let state = tmp_state();
+            let reg = TaskRegistry::new(&state);
+            let tid = reg.create("p", "/tmp", "s").await.unwrap();
+            if status == TaskStatus::Executing {
+                let _ = reg
+                    .transition(&tid, TaskStatus::Executing, None)
+                    .await
+                    .unwrap();
+            }
+
+            let before = now_ms();
+            let rec = reg
+                .cancel(&tid, Some("Cancelled by request.".into()))
+                .await
+                .unwrap();
+            assert_eq!(rec.status, TaskStatus::Cancelled, "{status:?} must cancel");
+            assert_eq!(rec.reason.as_deref(), Some("Cancelled by request."));
+            assert!(
+                rec.ended_at.is_some() && rec.ended_at.unwrap() >= before,
+                "cancel must stamp ended_at"
+            );
+
+            // Disk mirror (what the Trace UI reads) must show terminal
+            // cancelled immediately — never a lingering queued/executing card.
+            let raw = fs::read_to_string(reg.task_path(&tid)).unwrap();
+            let from_disk: TaskRecord = serde_json::from_str(&raw).unwrap();
+            assert_eq!(from_disk.status, TaskStatus::Cancelled);
+            assert!(from_disk.ended_at.is_some());
+            assert!(from_disk.status.is_terminal());
+
+            // Repeat cancel: idempotent no-op, never an error, never a
+            // regression back to queued.
+            let again = reg.cancel(&tid, None).await.unwrap();
+            assert_eq!(again.status, TaskStatus::Cancelled);
+
+            // A different terminal state that won the race is preserved.
+            let _ = std::fs::remove_dir_all(state.root());
+        }
+    }
+
+    /// A cancel racing a worker's own terminal transition must never error out
+    /// the MCP handler and never resurrect a terminal task: whichever terminal
+    /// state lands first wins, and both operations return `Ok`.
+    #[tokio::test]
+    async fn cancel_after_worker_terminal_state_is_ok_and_preserves_state() {
+        let state = tmp_state();
+        let reg = TaskRegistry::new(&state);
+        let id = reg.create("p", "/tmp", "s").await.unwrap();
+        let _ = reg
+            .transition(&id, TaskStatus::Executing, None)
+            .await
+            .unwrap();
+        // Worker completes while the cancel is in flight.
+        let _ = reg
+            .transition(&id, TaskStatus::Completed, Some("done".into()))
+            .await
+            .unwrap();
+
+        let rec = reg.cancel(&id, Some("Cancelled by request.".into())).await;
+        assert!(rec.is_ok(), "cancel after terminal must not error");
+        let rec = rec.unwrap();
+        assert_eq!(rec.status, TaskStatus::Completed);
+        assert!(rec.ended_at.is_some());
     }
 
     #[tokio::test]
@@ -1044,7 +1156,7 @@ mod tests {
   "pid": null,
   "reason": null,
   "prompt": "Audit and rewrite comments/docstrings in src/task/semaphore.rs...",
-  "cwd": "/mnt/d/LLM_Ecosystem"
+  "cwd": "D:/LLM_Ecosystem"
 }"#;
         let task_file = state.tasks().join(format!("{task_id}.json"));
         std::fs::create_dir_all(state.tasks()).unwrap();
@@ -1061,106 +1173,60 @@ mod tests {
         assert!(rec.ended_at.is_some());
     }
 
-    /// The slot reaper must reclaim orphaned slot leases two ways:
-    /// (a) the bound task has reached a terminal state (a worker that died
-    /// after marking its task terminal but before releasing its slot), and
-    /// (b) the owner pid is dead. A live worker whose task is still active must
-    /// never be reclaimed.
+    /// The slot reaper reclaims slot files whose owner pid is dead (crashed
+    /// workers, zombies); a live owner's slot is never reclaimed.
     #[tokio::test]
-    async fn reap_slots_reclaims_terminal_task_and_dead_owner_leases() {
-        use crate::task::semaphore::{Lease, TaskSemaphore};
+    async fn reap_slots_reclaims_dead_owner_slot_files_only() {
+        use crate::task::semaphore::{Slot, TaskGate};
 
         let state = tmp_state();
         let reg = TaskRegistry::new(&state);
-        let sem = TaskSemaphore::new(&state, 4);
+        let gate = TaskGate::new(&state, 4);
         let now = now_ms();
         let me = std::process::id() as u32;
         let dead = dead_pid();
 
-        // Create a real completed task (disk mirror present + terminal).
-        let done = reg.create("p", "/tmp", "s").await.unwrap();
-        let _ = reg
-            .transition(&done, TaskStatus::Executing, None)
-            .await
-            .unwrap();
-        let _ = reg
-            .transition(&done, TaskStatus::Completed, None)
-            .await
-            .unwrap();
-
-        // Slot 0: bound to a *terminal* task, owned by a LIVE pid (ourself).
-        // The dead-owner rule alone would NOT reclaim this, but the
-        // terminal-task rule must.
+        // Slot 0: owned by a DEAD pid (a crashed worker that never released).
         fs::write(
-            sem.slot_path(0),
-            serde_json::to_string(&Lease {
-                tenant: me,
-                task_id: done.clone(),
-                at: now,
-                hb: now,
-                context_tokens: 0,
-            })
-            .unwrap(),
-        )
-        .unwrap();
-
-        // Slot 1: bound to an *active* (executing) task, owned by a live pid.
-        // Must NOT be reclaimed (the live-worker invariant).
-        let active = reg.create("p", "/tmp", "s").await.unwrap();
-        let _ = reg
-            .transition(&active, TaskStatus::Executing, None)
-            .await
-            .unwrap();
-        let _ = reg.update(&active, |r| r.pid = Some(me)).await.unwrap();
-        fs::write(
-            sem.slot_path(1),
-            serde_json::to_string(&Lease {
-                tenant: me,
-                task_id: active.clone(),
-                at: now,
-                hb: now,
-                context_tokens: 0,
-            })
-            .unwrap(),
-        )
-        .unwrap();
-
-        // Slot 2: bound to a *nonexistent* task, owned by a DEAD pid.
-        // The dead-owner rule must reclaim it (and the missing task record
-        // must not be mistaken for terminal).
-        fs::write(
-            sem.slot_path(2),
-            serde_json::to_string(&Lease {
+            gate.slot_path(0),
+            serde_json::to_string(&Slot {
                 tenant: dead,
                 task_id: "task_ghost_never_created".into(),
                 at: now,
-                hb: now,
-                context_tokens: 0,
             })
             .unwrap(),
         )
         .unwrap();
 
-        let reaped = reg.reap_slots().await;
+        // Slot 1: owned by a LIVE pid (ourself) — must be kept.
+        fs::write(
+            gate.slot_path(1),
+            serde_json::to_string(&Slot {
+                tenant: me,
+                task_id: "task_live_owner".into(),
+                at: now,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
         assert_eq!(
-            reaped, 2,
-            "only slot 0 (terminal task) and slot 2 (dead owner) should be reclaimed"
+            reg.reap_slots().await,
+            1,
+            "only slot 0 (dead owner) should be reclaimed"
         );
         assert!(
-            !sem.slot_path(0).exists(),
-            "terminal-task slot must be reclaimed"
-        );
-        assert!(
-            sem.slot_path(1).exists(),
-            "live-worker / active-task slot must be kept"
-        );
-        assert!(
-            !sem.slot_path(2).exists(),
+            !gate.slot_path(0).exists(),
             "dead-owner slot must be reclaimed"
+        );
+        assert!(
+            gate.slot_path(1).exists(),
+            "live-owner slot must be kept"
         );
 
         // Idempotent: a second pass reaps nothing.
         assert_eq!(reg.reap_slots().await, 0);
+        let _ = fs::remove_file(gate.slot_path(1));
     }
 
     #[tokio::test]

@@ -1,9 +1,9 @@
 [package]
 name = "castor"
-version = "1.6.0"
+version = "2.0.0"
 edition = "2024"
 license = "AGPL-3.0-only"
-description = "Castor: Rust MCP toolchain, proxy, and evo engine"
+description = "Castor: Rust MCP toolchain"
 repository = "https://github.com/usecastor/castor"
 homepage = "https://usecastor.github.io"
 keywords = ["mcp", "model-context-protocol", "agent-harness", "rust", "pair-programming"]
@@ -16,16 +16,11 @@ path = "src/lib.rs"
 [features]
 default = ["mcp", "ast"]
 mcp = []
-evals = []
-evo = ["evals"]
 # Capability gates. The default build enables `mcp` and `ast` out of the box
 # (opt-out via `--no-default-features`), providing in-memory AST syntax
 # validation guards for file writes and structural AST surgery (ast_search /
-# ast_replace). `paper` adds the OpenAlex `paper_lookup` tool. `full` enables
-# everything.
+# ast_replace).
 ast = ["dep:ast-grep-core", "dep:ast-grep-language"]
-paper = []
-full = ["mcp", "evo", "evals", "ast", "paper"]
 
 [[bin]]
 name = "castor"
@@ -42,12 +37,10 @@ tokio = { version = "1.53.1", features = ["full"] }
 axum = "0.8.9"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
-toml = "1.1.6"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["json", "env-filter"] }
 clap = { version = "4.6.7", features = ["derive"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "stream", "json"] }
-encoding_rs = "0.8.42"
 futures-util = "0.3"
 thiserror = "2.0.21"
 regex = "1"
@@ -62,7 +55,6 @@ dunce = "1.0"
 # Atomic persistence: `NamedTempFile::new_in` + fsync + rename for `atomic_write`.
 tempfile = "3"
 base64 = "0.23"
-getrandom = { version = "0.2", features = ["std"] }
 unicode-normalization = "0.1"
 infer = "0.16"
 content_inspector = "0.2.4"
@@ -79,7 +71,7 @@ mimalloc = { version = "0.1", default-features = false }
 landlock = "0.4"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_System_Threading", "Win32_Foundation", "Win32_System_JobObjects"] }
+windows-sys = { version = "0.61", features = ["Win32_System_Threading", "Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Console"] }
 
 [profile.release]
 opt-level = 3

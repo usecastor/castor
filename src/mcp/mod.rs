@@ -21,7 +21,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::state::StateDir;
-use crate::task::semaphore::TaskSemaphore;
+use crate::task::semaphore::TaskGate;
 
 /// Default tool-name prefix (matches `config::Config::tool_prefix` default).
 pub const DEFAULT_TOOL_PREFIX: &str = "castor";
@@ -44,7 +44,7 @@ pub struct CoworkerParams {
     /// Named persistent session ID (maintains KV-cache and conversation context across turns).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
-    /// Per-dispatch reasoning-effort tier (xhigh | medium | low).
+    /// Per-dispatch reasoning-effort tier (xhigh | high | medium | low). Prefer "high" for normal work ("medium" at minimum for trivial tasks; avoid "low").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
     /// Optional stdio extensions (e.g. `["uvx free-search-mcp"]`).
@@ -85,11 +85,10 @@ fn now_epoch_ms() -> u64 {
     crate::platform::now_epoch_ms()
 }
 
-/// Valid reasoning-effort tiers for the configured local serving engine
-/// (OpenAI-compatible). The served template 400s on any other value
-/// (`off`, `high`, `minimal`, …), so the schema fails fast here instead of
-/// letting the upstream reject a dispatched session mid-run.
-pub const REASONING_EFFORT_TIERS: [&str; 3] = ["xhigh", "medium", "low"];
+/// Valid reasoning-effort tiers for OpenAI-compatible serving engines
+/// (including Qwen4 on Strata, which supports `xhigh`, `high`, and `low`, and
+/// maps `medium` to `high`). Reject unknown values early before dispatch.
+pub const REASONING_EFFORT_TIERS: [&str; 4] = ["xhigh", "high", "medium", "low"];
 
 /// Validate a per-dispatch `reasoning_effort` value against
 /// [`REASONING_EFFORT_TIERS`].
@@ -140,27 +139,14 @@ impl CastorMcpServer {
     pub fn tools(&self) -> Vec<Tool> {
         let empty = std::sync::Arc::new(serde_json::Map::new());
         // The coworker description is feature-aware: the default build exposes
-        // the lean 8-tool surface; `ast` adds structural AST surgery and
-        // `paper` adds OpenAlex `paper_lookup`. Git and Python run via `bash`.
-        let coworker_desc = if cfg!(feature = "ast") && cfg!(feature = "paper") {
-            "Autonomous Senior Peer Engineer (Castor Microkernel). Executes single-concern \
-             slices across a sandboxed environment: structural AST search/replace \
-             (ast_search, ast_replace), file I/O with native image & PDF inspection \
-             (read_file, write_file, edit_file, list_dir, search_code), Git & Python via the \
-             isolated shell (bash), academic & web research (paper_lookup, web_search, \
-             web_fetch)."
-        } else if cfg!(feature = "ast") {
+        // the lean 8-tool surface; `ast` adds structural AST surgery. Git and
+        // Python run via `bash`.
+        let coworker_desc = if cfg!(feature = "ast") {
             "Autonomous Senior Peer Engineer (Castor Microkernel). Executes single-concern \
              slices across a sandboxed environment: structural AST search/replace \
              (ast_search, ast_replace), file I/O with native image & PDF inspection \
              (read_file, write_file, edit_file, list_dir, search_code), Git & Python via the \
              isolated shell (bash), and web research (web_search, web_fetch)."
-        } else if cfg!(feature = "paper") {
-            "Autonomous Senior Peer Engineer (Castor Microkernel). Executes single-concern \
-             slices across a sandboxed environment: file I/O with native image & PDF \
-             inspection (read_file, write_file, edit_file, list_dir, search_code), Git & \
-             Python via the isolated shell (bash), and academic & web research \
-             (paper_lookup, web_search, web_fetch)."
         } else {
             "Autonomous Senior Peer Engineer (Castor Microkernel). Executes single-concern \
              slices across a lean 8-tool sandboxed environment: file I/O with native image & \
@@ -407,7 +393,7 @@ impl CastorMcpServer {
             }
         }
         let status_port = crate::task::wait::active_status_port(&state, loaded.config.ports.status);
-        let (wait_cmd_win, wait_cmd_wsl) = wait_commands(status_port, &task_id);
+        let wait_cmd = wait_command(status_port, &task_id);
         let status_cmd = format!(
             "{}_task(action: \"status\", task_id: \"{task_id}\")",
             self.prefix
@@ -421,7 +407,7 @@ impl CastorMcpServer {
              > **Castor Engine Status: ACTIVELY EXECUTING**\n\
              > Task `{task_id}` dispatched to background worker.\n\
              - **CLI Wait (Fallback)**: `castor wait {task_id}`\n\
-             - **Wait Command**: `{wait_cmd_win}` (WSL: `{wait_cmd_wsl}`)\n\
+             - **Wait Command**: `{wait_cmd}`\n\
              - **Status Command**: `{status_cmd}`"
         );
 
@@ -456,7 +442,7 @@ impl CastorMcpServer {
         let state = StateDir::from_config(&loaded.config);
         let _ = state.ensure();
         let registry = crate::task::registry::TaskRegistry::new(&state);
-        let sem = TaskSemaphore::new(&state, loaded.config.max_concurrent_tasks as usize);
+        let gate = TaskGate::new(&state, loaded.config.max_concurrent_tasks as usize);
 
         match params.action.as_str() {
             "list" => {
@@ -474,7 +460,7 @@ impl CastorMcpServer {
                 CallToolResult::success(vec![ContentBlock::text(out)])
             }
             "cancel_all" => {
-                sem.clear_reclaimable();
+                let _ = gate.reap_slots();
                 let tasks = registry.list().await;
                 let mut count = 0;
                 for t in tasks {
@@ -482,18 +468,16 @@ impl CastorMcpServer {
                         if let Some(pid) = t.pid {
                             crate::platform::kill_process_tree(pid);
                         }
+                        // Idempotent cancel: never errors on a task whose
+                        // worker reached a different terminal state first.
                         let _ = registry
-                            .transition(
-                                &t.id,
-                                crate::task::registry::TaskStatus::Cancelled,
-                                Some("Cancelled by request.".into()),
-                            )
+                            .cancel(&t.id, Some("Cancelled by request.".into()))
                             .await;
                         count += 1;
                     }
                 }
-                // Reap any slots whose bound tasks just became terminal.
-                sem.clear_reclaimable();
+                // Reap any stale slots left behind by killed workers.
+                let _ = gate.reap_slots();
                 CallToolResult::success(vec![ContentBlock::text(format!(
                     "Cancelled {count} active/queued task(s)."
                 ))])
@@ -541,14 +525,14 @@ impl CastorMcpServer {
                     }
                     crate::task::registry::TaskStatus::Queued
                     | crate::task::registry::TaskStatus::Executing => {
-                        let (wait_win, wait_wsl) = wait_commands(status_port, &rec.id);
+                        let wait = wait_command(status_port, &rec.id);
                         let mut text = format!("[task] id={} status={}", rec.id, rec.status);
                         if let Some(live) = format_live_turn_status(&state, &rec) {
                             text.push('\n');
                             text.push_str(&live);
                         }
                         text.push_str(&format!(
-                            "\nWait (CLI fallback): castor wait {}\nWait (Windows): {wait_win}\nWait (WSL): {wait_wsl}",
+                            "\nWait (CLI fallback): castor wait {}\nWait: {wait}",
                             rec.id
                         ));
                         text
@@ -557,7 +541,7 @@ impl CastorMcpServer {
                 CallToolResult::success(vec![ContentBlock::text(text)])
             }
             "cancel" | "kill" => {
-                sem.clear_reclaimable();
+                let _ = gate.reap_slots();
                 let task_id = match params.task_id {
                     Some(ref id) => id,
                     None => {
@@ -577,16 +561,16 @@ impl CastorMcpServer {
                 if let Some(pid) = rec.pid {
                     crate::platform::kill_process_tree(pid);
                 }
+                // Idempotent cancel: stamps terminal `cancelled` + `ended_at`
+                // on the disk mirror (what the Trace UI reads) even if the
+                // worker races to a different terminal state concurrently, and
+                // a repeat cancel is a no-op rather than an AlreadyTerminal
+                // error the UI would surface as a stuck live session.
                 let _ = registry
-                    .transition(
-                        task_id,
-                        crate::task::registry::TaskStatus::Cancelled,
-                        Some("Cancelled by request.".into()),
-                    )
+                    .cancel(task_id, Some("Cancelled by request.".into()))
                     .await;
-                // Reap any slot whose bound task just became terminal (the
-                // killed worker's own slot, left unreleased).
-                sem.clear_reclaimable();
+                // Reap any stale slot left behind by the killed worker.
+                let _ = gate.reap_slots();
                 CallToolResult::success(vec![ContentBlock::text(format!(
                     "Task '{task_id}' cancelled."
                 ))])
@@ -719,7 +703,7 @@ impl ServerHandler for CastorMcpServer {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_server_info(
             rmcp::model::Implementation::new("castor", env!("CARGO_PKG_VERSION"))
-                .with_description("Castor: Rust MCP toolchain, proxy, and evo engine"),
+                .with_description("Castor: Rust MCP toolchain"),
         )
     }
 
@@ -779,57 +763,37 @@ fn daemons_disabled() -> bool {
     std::env::var("CASTOR_DISABLE_DAEMONS").as_deref() == Ok("1")
 }
 
-/// Ensure both the status server (`:18021`) and stream proxy (`:18022`) are
-/// alive before dispatching or returning wait instructions. Uses fast HTTP
-/// probes when both are already healthy and self-heals either daemon if down.
+/// Ensure the status server (`:18021`) is alive before dispatching or
+/// returning wait instructions. Uses a fast HTTP probe when it is already
+/// healthy and self-heals the daemon if down.
 async fn ensure_daemons_alive(state: &StateDir, config: &crate::config::Config) {
     if daemons_disabled() {
         return;
     }
-    let status_fut = async {
-        let active = crate::task::wait::active_status_port(state, config.ports.status);
-        let ok = crate::task::wait::probe_status_port_for_state(state, active).await
-            || (active != config.ports.status
-                && crate::task::wait::probe_status_port_for_state(state, config.ports.status)
-                    .await);
-        if !ok {
-            crate::task::wait::ensure_status_server(state, config.ports.status).await;
-        }
-    };
-    let proxy_fut = async {
-        let active = crate::proxy::active_proxy_port(state, config.ports.proxy);
-        let ok = crate::proxy::probe_port(active).await
-            || (active != config.ports.proxy && crate::proxy::probe_port(config.ports.proxy).await);
-        if !ok {
-            let upstream_root = crate::proxy::resolve_upstream_root(config, None);
-            crate::proxy::ensure_proxy_server_for_upstream(
-                state,
-                config.ports.proxy,
-                &upstream_root,
-            )
-            .await;
-        }
-    };
-    tokio::join!(status_fut, proxy_fut);
+    let active = crate::task::wait::active_status_port(state, config.ports.status);
+    let ok = crate::task::wait::probe_status_port_for_state(state, active).await
+        || (active != config.ports.status
+            && crate::task::wait::probe_status_port_for_state(state, config.ports.status).await);
+    if !ok {
+        crate::task::wait::ensure_status_server(state, config.ports.status).await;
+    }
 }
 
-/// Build the user-facing long-poll wait commands (Windows `curl.exe` and
-/// WSL `curl`) for a dispatched task, paired with `castor wait <id>` as the
-/// CLI fallback when HTTP is unreachable.
+/// Build the user-facing long-poll wait command for a dispatched task,
+/// paired with `castor wait <id>` as the CLI fallback when HTTP is
+/// unreachable. The binary is `curl.exe` on Windows and bare `curl` on
+/// POSIX (matched to the host platform, no cross-environment bridging).
 ///
-/// Both embed an explicit `?timeout_s=3600` (1 hour). Without it the status
+/// It embeds an explicit `?timeout_s=3600` (1 hour). Without it the status
 /// server falls back to its 30 s default and returns
 /// `{status:"executing", timed_out:true}` with HTTP 200 (curl exits 0) while
 /// the task is still running — a false "done" signal that makes callers
 /// believe the task finished early.
-pub fn wait_commands(status_port: u16, task_id: &str) -> (String, String) {
-    let win = format!(
-        "curl.exe -fsS --max-time 3600 --retry 10 --retry-delay 2 --retry-connrefused --retry-all-errors --keepalive-time 30 http://127.0.0.1:{status_port}/task/{task_id}/wait?timeout_s=3600"
-    );
-    let wsl = format!(
-        "curl -fsS --max-time 3600 --retry 10 --retry-delay 2 --retry-connrefused --retry-all-errors --keepalive-time 30 http://127.0.0.1:{status_port}/task/{task_id}/wait?timeout_s=3600"
-    );
-    (win, wsl)
+pub fn wait_command(status_port: u16, task_id: &str) -> String {
+    let curl = if cfg!(windows) { "curl.exe" } else { "curl" };
+    format!(
+        "{curl} -fsS --max-time 3600 --retry 10 --retry-delay 2 --retry-connrefused --retry-all-errors --keepalive-time 30 http://127.0.0.1:{status_port}/task/{task_id}/wait?timeout_s=3600"
+    )
 }
 
 /// Build a live status line for an active (queued/executing) task from its
@@ -912,8 +876,16 @@ pub fn format_live_turn_status(
                 if let Some(c) = m.get("cached_tokens").and_then(|v| v.as_u64()) {
                     cached_tokens = Some(c);
                 }
-                if let Some(t) = m.get("ttft_ms").and_then(|v| v.as_u64()) {
-                    ttft_ms = Some(t);
+                if let Some(t) = m
+                    .get("ttft_ms")
+                    .and_then(|v| v.as_f64())
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                {
+                    // Audit fix #3: the ledger writer emits fractional f64
+                    // (e.g. 916.5416); `as_u64()` returns None for non-integral
+                    // floats, which made live status print `ttft_ms=-` on every
+                    // real turn. Accept both int and float shapes.
+                    ttft_ms = Some(t.round() as u64);
                 }
                 if let Some(x) = m.get("tokens_per_sec").and_then(|v| v.as_f64()) {
                     tokens_per_sec = Some(x);
@@ -977,7 +949,7 @@ mod tests {
 
     #[test]
     fn validate_reasoning_effort_accepts_known_tiers_and_absence() {
-        for tier in ["xhigh", "medium", "low", "  xhigh  "] {
+        for tier in ["xhigh", "high", "medium", "low", "  high  ", "  xhigh  "] {
             assert!(
                 validate_reasoning_effort(Some(tier)).is_ok(),
                 "tier {tier:?} must be accepted (whitespace trimmed)"
@@ -992,7 +964,7 @@ mod tests {
     fn validate_reasoning_effort_rejects_wrong_case() {
         // The served template's valid set is lowercase; an uppercase tier
         // would 400 mid-run, so fail fast at dispatch.
-        for tier in ["XHIGH", "Medium", "LOW"] {
+        for tier in ["XHIGH", "High", "Medium", "LOW"] {
             let msg = validate_reasoning_effort(Some(tier)).unwrap_err();
             assert!(msg.contains(tier), "error must name the bad value: {msg}");
         }
@@ -1000,11 +972,14 @@ mod tests {
 
     #[test]
     fn validate_reasoning_effort_rejects_invalid_tiers_with_clear_error() {
-        for tier in ["bogus", "high", "off", "none", "minimal", "max", "xhigh2"] {
+        for tier in ["bogus", "off", "none", "minimal", "max", "xhigh2"] {
             let msg = validate_reasoning_effort(Some(tier)).unwrap_err(); // must reject
             assert!(msg.contains(tier), "error must name the bad value: {msg}");
             assert!(
-                msg.contains("xhigh") && msg.contains("medium") && msg.contains("low"),
+                msg.contains("xhigh")
+                    && msg.contains("high")
+                    && msg.contains("medium")
+                    && msg.contains("low"),
                 "error must name the valid set: {msg}"
             );
         }
@@ -1032,6 +1007,7 @@ mod tests {
             .unwrap_or("");
         assert!(
             field_desc.contains("xhigh")
+                && field_desc.contains("high")
                 && field_desc.contains("medium")
                 && field_desc.contains("low"),
             "the field description must advertise the valid tier set: {field_desc}"
@@ -1040,29 +1016,31 @@ mod tests {
 
     #[test]
     fn wait_command_embeds_explicit_long_poll_timeout() {
-        let (win, wsl) = wait_commands(8788, "task_abc123");
+        let cmd = wait_command(8788, "task_abc123");
 
-        for (name, cmd) in [("win", &win), ("wsl", &wsl)] {
-            assert!(
-                cmd.contains("http://127.0.0.1:8788/task/task_abc123/wait"),
-                "{name} wait command must hit the status wait endpoint: {cmd}"
-            );
-            assert!(
-                cmd.contains("?timeout_s=3600"),
-                "{name} wait command must pass an explicit ?timeout_s=3600 (1 h) so a \
-                 still-running task is not misreported as done via the 30 s default: {cmd}"
-            );
-            assert!(
-                cmd.contains("--retry 10")
-                    && cmd.contains("--retry-connrefused")
-                    && cmd.contains("--retry-all-errors")
-                    && cmd.contains("--keepalive-time 30"),
-                "{name} wait command must retry all errors and send keepalive probes: {cmd}"
-            );
+        assert!(
+            cmd.contains("http://127.0.0.1:8788/task/task_abc123/wait"),
+            "wait command must hit the status wait endpoint: {cmd}"
+        );
+        assert!(
+            cmd.contains("?timeout_s=3600"),
+            "wait command must pass an explicit ?timeout_s=3600 (1 h) so a \
+             still-running task is not misreported as done via the 30 s default: {cmd}"
+        );
+        assert!(
+            cmd.contains("--retry 10")
+                && cmd.contains("--retry-connrefused")
+                && cmd.contains("--retry-all-errors")
+                && cmd.contains("--keepalive-time 30"),
+            "wait command must retry all errors and send keepalive probes: {cmd}"
+        );
+        // The binary matches the host platform: `curl.exe` on Windows,
+        // bare `curl` on POSIX.
+        if cfg!(windows) {
+            assert!(cmd.starts_with("curl.exe"), "{cmd}");
+        } else {
+            assert!(cmd.starts_with("curl "), "{cmd}");
         }
-        // Windows flavor uses the .exe binary; WSL uses the bare curl.
-        assert!(win.starts_with("curl.exe"));
-        assert!(wsl.starts_with("curl "));
     }
 
     // ------------------------------------------------------------------
@@ -1475,7 +1453,7 @@ mod tests {
         writeln!(f, r#"{{"type":"tool_result","turn":2,"name":"read_file"}}"#).unwrap();
         writeln!(
             f,
-            r#"{{"type":"dispatch","turn":3,"metrics":{{"prompt_tokens":250,"cached_tokens":180,"ttft_ms":95,"tokens_per_sec":42.0,"reasoning_tokens":33}}}}"#
+            r#"{{"type":"dispatch","turn":3,"metrics":{{"prompt_tokens":250,"cached_tokens":180,"ttft_ms":95.4,"tokens_per_sec":42.0,"reasoning_tokens":33}}}}"#
         )
         .unwrap();
         writeln!(f, r#"{{"type":"tool_result","turn":4,"name":"bash"}}"#).unwrap();
