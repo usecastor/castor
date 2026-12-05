@@ -44,7 +44,7 @@ pub struct CoworkerParams {
     /// Named persistent session ID (maintains KV-cache and conversation context across turns).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
-    /// Per-dispatch reasoning-effort tier (xhigh | medium | low).
+    /// Per-dispatch reasoning-effort tier (xhigh | high | medium | low). Prefer "high" for normal work ("medium" at minimum for trivial tasks; avoid "low").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
     /// Optional stdio extensions (e.g. `["uvx free-search-mcp"]`).
@@ -85,11 +85,10 @@ fn now_epoch_ms() -> u64 {
     crate::platform::now_epoch_ms()
 }
 
-/// Valid reasoning-effort tiers for the configured local serving engine
-/// (OpenAI-compatible). The served template 400s on any other value
-/// (`off`, `high`, `minimal`, …), so the schema fails fast here instead of
-/// letting the upstream reject a dispatched session mid-run.
-pub const REASONING_EFFORT_TIERS: [&str; 3] = ["xhigh", "medium", "low"];
+/// Valid reasoning-effort tiers for OpenAI-compatible serving engines
+/// (including Qwen4 on Strata, which supports `xhigh`, `high`, and `low`, and
+/// maps `medium` to `high`). Reject unknown values early before dispatch.
+pub const REASONING_EFFORT_TIERS: [&str; 4] = ["xhigh", "high", "medium", "low"];
 
 /// Validate a per-dispatch `reasoning_effort` value against
 /// [`REASONING_EFFORT_TIERS`].
@@ -950,7 +949,7 @@ mod tests {
 
     #[test]
     fn validate_reasoning_effort_accepts_known_tiers_and_absence() {
-        for tier in ["xhigh", "medium", "low", "  xhigh  "] {
+        for tier in ["xhigh", "high", "medium", "low", "  high  ", "  xhigh  "] {
             assert!(
                 validate_reasoning_effort(Some(tier)).is_ok(),
                 "tier {tier:?} must be accepted (whitespace trimmed)"
@@ -965,7 +964,7 @@ mod tests {
     fn validate_reasoning_effort_rejects_wrong_case() {
         // The served template's valid set is lowercase; an uppercase tier
         // would 400 mid-run, so fail fast at dispatch.
-        for tier in ["XHIGH", "Medium", "LOW"] {
+        for tier in ["XHIGH", "High", "Medium", "LOW"] {
             let msg = validate_reasoning_effort(Some(tier)).unwrap_err();
             assert!(msg.contains(tier), "error must name the bad value: {msg}");
         }
@@ -973,11 +972,14 @@ mod tests {
 
     #[test]
     fn validate_reasoning_effort_rejects_invalid_tiers_with_clear_error() {
-        for tier in ["bogus", "high", "off", "none", "minimal", "max", "xhigh2"] {
+        for tier in ["bogus", "off", "none", "minimal", "max", "xhigh2"] {
             let msg = validate_reasoning_effort(Some(tier)).unwrap_err(); // must reject
             assert!(msg.contains(tier), "error must name the bad value: {msg}");
             assert!(
-                msg.contains("xhigh") && msg.contains("medium") && msg.contains("low"),
+                msg.contains("xhigh")
+                    && msg.contains("high")
+                    && msg.contains("medium")
+                    && msg.contains("low"),
                 "error must name the valid set: {msg}"
             );
         }
@@ -1005,6 +1007,7 @@ mod tests {
             .unwrap_or("");
         assert!(
             field_desc.contains("xhigh")
+                && field_desc.contains("high")
                 && field_desc.contains("medium")
                 && field_desc.contains("low"),
             "the field description must advertise the valid tier set: {field_desc}"

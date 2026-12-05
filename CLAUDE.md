@@ -12,7 +12,7 @@ Operating contract for the Cloud Lead Architect working with `castor_coworker`.
 1. **Offload from Turn 1:** Delegate code exploration, edits, debugging, tests, web lookups, and visual/PDF checks to `castor_coworker` immediately.
 2. **One concern per slice:** Pass `cwd`, the problem or goal, and clear verification criteria (such as a test command). Keep each dispatch focused on one cohesive concern; split multi-subsystem work into separate slices.
 3. **Run sequentially, not concurrently:** Wait for the active task to finish before dispatching the next. Parallel dispatches contend for local memory and cache, hurting both cache reuse and speed.
-4. **Keep sessions warm:** Reuse a named `session_id` across sequential slices in the same area so the engine keeps its prefix cache warm. Keep `reasoning_effort` steady within a session so the prompt prefix stays intact.
+4. **Keep sessions warm:** Reuse a named `session_id` across sequential slices in the same area so the engine keeps its prefix cache warm. Default to `reasoning_effort: "high"` (or `"medium"` at minimum for trivial tasks — avoid `"low"`), and keep it steady within a session so the prompt prefix stays intact.
 
 ## 3. Waiting & Engine Lifecycle
 
