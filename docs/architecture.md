@@ -184,9 +184,10 @@ Verified Strata benchmarks: **259.3 tok/s** @ 41K, **250.3 tok/s** @ 96K, **240.
 Castor turns; **5/5** multi-needle recall at both `131K` and `245K`; `22.79 GiB` VRAM,
 `6–9.8 GB` RAM.
 
-The 91-day production ledger (`4 Sep – 4 Dec 2026`): **64,489 turns**, **1,517 sessions**
-(585 tasks, 76.8% completed), **251h 30m** runtime, **89,024 tool calls** (97.4% success),
-**3.70B tokens** (3.62B prompt, 3.38B cached = **94.2%** aggregate cache hit),
-**76.66M output tokens**. Cloud counterfactual (**Claude Sonnet 5**, 5-min cache TTL):
-**$1,970.23** vs **$11.32** local power (62.9 kWh @ $0.18/kWh) — **$1,958.91 saved**
-(99.43% lower, 174x cheaper).
+The 92-day production ledger (`4 Sep – 5 Dec 2026`, live `castor stats`): **64,908 turns**,
+**1,523 sessions**, **89,577 tool calls** (97.4% success), **3.73B tokens** (3.65B prompt,
+3.41B cached = **94.2%** cache hit), **76.8M output tokens**. Primary peer-equivalent
+counterfactual (Claude Sonnet 5 / GPT-6.2-Sol, 5-min cache TTL): **$1,979.49** cloud API
+vs **$11.34** local power (62.99 kWh @ $0.18/kWh) — **$1,968.15 saved** (99.43% lower,
+177x cheaper). The same workload priced at flagship tiers models to **$3,280.65**
+(Claude Opus 5.5 / Gemini 4 Argon) and **$6,561.29** (GPT-6.2-Astra / Opus 5.5 Fast).
