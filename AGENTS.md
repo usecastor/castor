@@ -1,246 +1,99 @@
-# AGENTS.md - Castor Operating Contract
+# AGENTS.md — Castor Repository Contract
 
-Canonical machine-readable contract for any agent or human reading, editing,
-testing, or releasing this repository.
+Canonical engineering contract for humans and agents working on `usecastor/castor`.
 
 Precedence: `AGENTS.md` > `CLAUDE.md` / `GEMINI.md` > `CONTRIBUTING.md` > `README.md`.
-If two documents disagree, this file wins and the discrepancy is a bug.
+For the Lead Architect ↔ Coworker delegation protocol, see `CLAUDE.md` / `GEMINI.md` (kept strictly byte-identical; not duplicated here).
 
 ---
 
-## 0. What Castor Is
+## 1. Architecture
 
-Castor is a local-first agent microkernel written in Rust (2024 edition). A
-cloud Lead Architect calls three MCP tools; a locally served, OpenAI-compatible
-peer model performs the file, shell, and search work inside a zero-trust
-sandbox.
+Castor is a local-first agent microkernel written in Rust (2024 edition). A cloud Lead Architect calls three MCP tools (`castor_coworker`, `castor_task`, `castor_server`); a local OpenAI-compatible engine performs sandboxed file, shell, AST, and search work.
 
 ```
 Lead Architect (cloud)
-    |  MCP over stdio - castor_coworker, castor_task, castor_server
+    |  MCP over stdio
     v
 castor  (Rust MCP server; :18021 wait, :18030 trace)
     v
-Any OpenAI-compatible engine (:18020) -> Strata | Seppia | llama.cpp | vLLM | SGLang | Ollama | ...
+Any OpenAI-compatible engine (:18020) — Strata, Seppia, llama.cpp, vLLM, SGLang, Ollama, ...
 ```
 
-Castor speaks one wire contract — `/v1/chat/completions` with SSE streaming,
-top-level `reasoning_effort`, universal `/health` + `/v1/models` discovery, and
-an OpenAI `json_schema` DGI probe. There are zero hardcoded backend switches.
+One wire contract everywhere: `/v1/chat/completions` with SSE streaming, top-level `reasoning_effort`, universal `/health` + `/v1/models` discovery, and an OpenAI `json_schema` DGI probe. Zero hardcoded backend switches.
 
-The crate is a dual-target lib + bin. `bin/castor.js` is a thin npm/npx shim.
+Dual-target lib + bin crate; `bin/castor.js` is a thin npm/npx shim. Crate features: `default = ["mcp", "ast"]`.
 
 ---
 
-## 1. Personas and Hard Limits
+## 2. Build & Verify
 
-| Persona | Runtime | Mandate | Limits |
-|---|---|---|---|
-| **Lead Architect** | Cloud orchestrator | Architecture, decomposition, supervision, synthesis. Dispatch independent single-concern slices against the same workspace so they share one warm KV prefix. | Never bulk-read source into cloud context. Never author repo code directly. Concurrency is bounded by the FIFO TaskGate (`max_concurrent_tasks`, default 1). Never substitute local shell/file edits when the coworker is unavailable. |
-| **Execution Coworker** | Local engine inside the Castor runtime | Exploration, editing, git and Python via `bash`, AST surgery, visual/PDF inspection, web research. | Never authors high-level plans. Never escapes the workspace root. Tool refusals are binding. |
-
-Honest attribution: claim coworker collaboration only when a `castor_coworker`
-call was dispatched and its output incorporated.
-
----
-
-## 2. Build, Run, Verify
-
-Prerequisites: Rust >= 1.85, Node >= 22 (optional shim), Git. No GPU is needed
-for the offline test gate.
+Prerequisites: Rust >= 1.85, Git, Node >= 22 (optional shim). No GPU is required for the offline suite.
 
 ```bash
 cargo build
-cargo run -- mcp                 # MCP server on stdio
-./target/debug/castor install --client all
+cargo run -- mcp
 ./target/debug/castor server status
-./target/debug/castor stats      # telemetry card
 ./target/debug/castor stats --verify
 ```
 
-Verification gates (all must pass before a commit):
+Required gates before committing:
 
 ```bash
 cargo fmt --check
-cargo clippy --all-targets --all-features -- -D warnings
-cargo test --all-features
+cargo clippy --all-targets -- -D warnings
+cargo test --all-targets
 ```
 
-The offline suite is deterministic and never starts, probes, or restarts a
-serving engine. Live GPU suites are `#[ignore]`-gated and require
-`ALLOW_ENGINE_INTERRUPT=1`.
+Offline tests never start or interrupt a running serving engine. Live GPU tests are `#[ignore]`-gated and require `ALLOW_ENGINE_INTERRUPT=1`.
 
 ---
 
 ## 3. Configuration
 
 Precedence: `CASTOR_*` environment > `$CASTOR_STATE_DIR/config.json` > defaults.
-One flat file; unknown keys in `config.json` fail fast (`deny_unknown_fields`).
-There are no profiles, no `CASTOR_PROFILE`, and no `engine_type` — discovery is
-universal OpenAI (`/v1/models` + `/health`).
+Single flat file with `deny_unknown_fields` — no profiles, no `CASTOR_PROFILE`, no `engine_type`.
 
-| Variable | Default | Meaning |
+| Variable | Default | Purpose |
 |---|---|---|
-| `CASTOR_MODEL` | auto | Model id; bound to the engine's single served model when unset. |
-| `CASTOR_BASE_URL` | `http://127.0.0.1:18020/v1` | OpenAI-compatible endpoint. |
+| `CASTOR_MODEL` | auto | Model ID (auto-binds when the engine serves one model). |
+| `CASTOR_BASE_URL` | `http://127.0.0.1:18020/v1` | OpenAI-compatible API base URL. |
 | `CASTOR_API_KEY` | `local-token` | Bearer token sent to the engine. |
-| `CASTOR_MAX_CONTEXT` | auto | Context ceiling; adopted from `max_model_len` when unset. |
-| `CASTOR_MAX_CONCURRENT_TASKS` | `1` | FIFO TaskGate execution slots (N=1 local GPUs). |
-| `CASTOR_LAUNCH_COMMAND` / `CASTOR_STOP_COMMAND` | unset | Optional managed engine lifecycle. |
+| `CASTOR_MAX_CONTEXT` | auto | Context window (adopted from `max_model_len` when unset). |
+| `CASTOR_MAX_CONCURRENT_TASKS` | `1` | FIFO `TaskGate` slots (default sequential `N=1`). |
+| `CASTOR_LAUNCH_COMMAND` / `CASTOR_STOP_COMMAND` | unset | Optional managed engine start/stop commands. |
 | `CASTOR_BOOT_TIMEOUT_SECS` | `180` | Engine boot deadline. |
-| `CASTOR_TURN_TIMEOUT_SECS` | `600` | Per-turn watchdog. |
-| `CASTOR_MAX_TURN_REASONING_TOKENS` | `16384` | Reasoning budget per turn; `0` disables. |
-| `CASTOR_PORT_ENGINE` / `STATUS` | `18020` / `18021` | Serving and wait ports. |
-| `CASTOR_STATE_DIR` | `~/.castor` | Tasks, sessions, leases, logs, telemetry, archive. |
+| `CASTOR_TURN_TIMEOUT_SECS` | `600` | Per-turn watchdog timeout. |
+| `CASTOR_MAX_TURN_REASONING_TOKENS` | `16384` | Per-turn reasoning cap (`0` disables). |
+| `CASTOR_PORT_ENGINE` / `STATUS` | `18020` / `18021` | Engine and status/wait ports. |
+| `CASTOR_STATE_DIR` | `~/.castor` | Tasks, sessions, locks, logs, telemetry. |
 | `CASTOR_TOOL_PREFIX` | `castor` | MCP tool namespace. |
-| `CASTOR_TOOL_SPILL_BYTES` | `8192` | Max tool output before spilling to disk. |
-| `CASTOR_WORKSPACE_SKELETON` | `true` | Prepend the deterministic workspace skeleton. |
-| `CASTOR_DGI_REJECT_MARGIN` | `0.75` | DGI log-odds admission margin. |
-| `CASTOR_DGI_BYPASS_WARM_SESSION` | `true` | Bypass DGI for resumed warm sessions. |
+| `CASTOR_TOOL_SPILL_BYTES` | `8192` | Tool output size before spilling to disk. |
+| `CASTOR_WORKSPACE_SKELETON` | `true` | Include deterministic workspace skeleton. |
+| `CASTOR_DGI_REJECT_MARGIN` | `0.75` | DGI log-odds rejection threshold. |
+| `CASTOR_DGI_BYPASS_WARM_SESSION` | `true` | Skip DGI on resumed warm sessions. |
 | `CASTOR_REASONING_OPEN_TAG` / `CLOSE_TAG` | `think` tags | Reasoning delimiters stripped from content. |
-| `CASTOR_SEARXNG_URL` / `CASTOR_BRAVE_API_KEY` | `http://127.0.0.1:8888` / unset | Search backends. |
-| `CASTOR_SYNC_TIMEOUT_SECS` | `15` | Zero-turn sync window; `0` backgrounds immediately. |
+| `CASTOR_SEARXNG_URL` / `CASTOR_BRAVE_API_KEY` | `http://127.0.0.1:8888` / unset | Web search backends. |
+| `CASTOR_SYNC_TIMEOUT_SECS` | `15` | Sync completion window before backgrounding (`0` always backgrounds). |
 
-File-only keys: `extra_body` (extra top-level JSON merged into every
-chat-completion request body) and `ports`.
-
-Features: `default = ["mcp", "ast"]` — nothing else.
+File-only keys: `extra_body` (extra top-level JSON merged into chat requests without clobbering core fields) and `ports`.
 
 ---
 
-## 4. Architecture Invariants
+## 4. Core Invariants
 
-### 4.1 Warm KV Prefix
-`build_worker_system_prompt` produces a byte-identical prefix per canonicalized
-workspace: static persona + `[Workspace]` root + top-level skeleton. Prompt
-specific retrieval attaches to the user turn. Resumed sessions preserve the
-prefix. Never inject a timestamp, session id, or prompt text into the system
-prompt.
-
-### 4.2 FIFO TaskGate
-Concurrency is a minimal FIFO slot gate (`src/task/semaphore.rs`): cancel-aware
-queued waits (waiters re-read their task record while queued) and RAII slot
-guards release on every exit path. `max_concurrent_tasks` defaults to `1`
-(the `N=1` local GPU era) and is configurable for multi-slot endpoints. Never
-add a manual concurrency knob.
-
-### 4.3 Runner
-- Reasoning-budget exhaustion is a distinct terminal status, followed by a
-  salvage pass. Task records never report a salvaged session as a clean
-  completion; the `stats` card may fold salvage into its completed bucket for
-  brevity, while `stats.json` keeps the separate counter.
-- Stall/timeout retries preserve the message prefix and the original reasoning
-  effort; the nudge is appended at the tail. Never mutate
-  `chat_template_kwargs` mid-session.
-- Tool refusals (`Access denied`, `Execution blocked`, `binary file`) are
-  binding; do not route around them.
-
-### 4.4 Streaming Salvage & Observation Masking
-A degenerate-stream circuit breaker halts runaway output; the bounded salvage
-pass (`src/runner/salvage.rs`) preserves the session `reasoning_effort`
-(KV-cache prefix invariant) and dispatches to the live Trace UI (`:18030`). An
-85% Tier-1 observation mask masks stale tool observations while preserving
-97–99.6% KV-cache prefix reuse; resumed histories roll over at the
-ceiling-aligned watermark with a `[Prior Session Summary]` block.
-
-### 4.5 Telemetry Contract
-The session ledger (`<state>/sessions/*/events.jsonl`) plus terminal task
-records are the only authority. `stats.json` is a projection rewritten on every
-derivation.
-
-- The projection cache is keyed by `(size, mtime)` for sessions **and** task
-  records. A `final` event is not proof that a ledger will not grow: resumed
-  dispatches append after it.
-- Cache-read tokens are counted only when the engine reports them. Never
-  synthesize a cache hit from a previous prompt, a ratio, or a model family.
-- Decode and prefill speed are engine-reported only:
-  `llama.cpp` `timings{prompt_n,prompt_ms,cache_n,predicted_n,predicted_ms}`
-  and SGLang `meta_info{...,request_received_ts,prefill_finished_ts,e2e_latency}`.
-  vLLM publishes `metrics{time_to_first_token_ms, queue_time_ms,
-  generation_time_ms}` when started with `--enable-per-request-metrics`.
-  Plain OpenAI-compatible servers publish none.
-  Client `ttft_ms` / `total_ms` / `tokens_per_sec` are end-to-end
-  observations, never hardware metrics.
-- Sessions recorded before engine timings existed are backfilled from engine-measured
-  request traces. Native engine timings always win, and the sidecar records the method.
-- `inference_compute_ms` is the sum of per-request prefill + decode. It can
-  exceed session wall clock when slots overlap and is labelled accordingly.
-- Cost uses a list price with a 5-minute cache TTL. Benchmark: Claude
-  Sonnet 5 ($2.00 uncached prompt, $0.20 cache read, $2.50 cache write,
-  $10.00 output per MTok). Cache tokens whose previous turn is older than the
-  TTL are billed as writes.
-- Task totals include every terminal status on disk, including statuses the
-  registry does not model. The denominator is the full histogram.
-- `castor stats --verify` re-derives with the cache disabled and exits non-zero
-  on drift.
-- Totals cover the whole recorded history by default, including the
-  historical baseline; `--live-only` restricts the derivation to ledgers on
-  disk. Local power is always estimated from session wall clock, using engine
-  compute time when available and the full active draw otherwise.
-
-### 4.6 Archive, Never Delete
-State maintenance moves stale dispatch JobSpecs, log/scratch debris older than 14
-days, and superseded telemetry artifacts into `<state>/archive/<epoch-ms>/`.
-Session ledgers and terminal task records stay.
+- **Warm KV prefix:** `build_worker_system_prompt` produces a byte-identical prefix per canonical workspace. Never inject timestamps, session IDs, or prompt text into the system prompt. Keep `reasoning_effort` unchanged across retries and salvage passes so token-0 prefixes stay cached.
+- **Sequential FIFO gate (`src/task/semaphore.rs`):** `TaskGate` serializes local GPU execution (`max_concurrent_tasks = 1` default) with cancel-aware waiting, `task_id`-verified RAII slot release, and PID-liveness stale reclaim.
+- **Runner & salvage:** Reasoning-budget exhaustion transitions to a bounded streaming salvage pass that emits live `dispatch` telemetry and preserves session `reasoning_effort`. Tier-1 observation masking triggers at 85% of context ceiling. Tool refusals are binding.
+- **Sandbox & shell (`src/tools/`):** Core tools are `read_file`, `write_file`, `edit_file`, `list_dir`, `search_code`, `bash`, `web_search`, `web_fetch`, `finish`, plus `ast_search`/`ast_replace`. Shell execution bounds normal-exit pipe drains, kills the full process tree on exit/timeout, and refuses process-detachment utilities (`nohup`, `setsid`, `disown`). Never weaken containment or scanner rules without explicit approval.
+- **Telemetry authority (`src/telemetry/`):** Session ledgers (`sessions/*/events.jsonl`) and terminal task records are the sole source of truth; `stats.json` is a derived projection verified by `castor stats --verify`. Count cache hits and engine velocity only when reported by the engine. Never delete session ledgers or telemetry data.
 
 ---
 
-## 5. Tools, Sandbox, AST
+## 5. Style & Releases
 
-Lean core: `read_file`, `write_file`, `edit_file`, `list_dir`, `search_code`,
-`bash`, `web_search`, `web_fetch`, plus `finish`. Feature-gated:
-`ast_search` / `ast_replace` (`ast`, enabled by default). The crate surface is
-`default = ["mcp", "ast"]` — nothing else.
-
-- Path containment: five layers in `src/tools/sandbox/` (lexical normalization,
-  canonical root, symlink realpath, out-of-tree refusal, binary sniffer).
-- Shell gate: lexical scanner in `src/tools/shell/scanner.rs` blocks destructive
-  commands before execution.
-- `edit_file`: exact -> CRLF/LF normalized -> trimmed -> relative-indent
-  matching, uniqueness guard, line-ending preservation, syntax gate.
-- `write_file`: atomic temp-file swap plus a strict syntax gate.
-- Prefer `ast_search` / `ast_replace` for structural work; `ast_replace` rolls
-  back per file on syntax error.
-
-Never weaken containment or scanner rules without explicit approval.
-
----
-
-## 6. Code and Documentation Style
-
-- Rust: 4-space indent, 2024 edition, `cargo fmt` and clippy clean.
-- `.gitattributes` pins LF; only `*.bat` / `*.cmd` are CRLF.
-- Present-state truth only. No changelogs, dates, version snapshots, ticket
-  tags, or lab diaries in code comments or active docs.
-- Temporary scripts and artifacts go in `<workspace>/.scratch/` (never
-  committed).
-- Keep paths relative or env-driven. No hardcoded drive letters, home
-  directories, or usernames.
-- Surface errors unadulterated: fail fast, never mask an HTTP status or a
-  failed write.
-- `CLAUDE.md` and `GEMINI.md` must remain byte-identical.
-
----
-
-## 7. Release Contract
-
-- Triple lock: `Cargo.toml` version, `package.json` version, and git tag
-  `vX.Y.Z` must match exactly.
-- Before tagging: `cargo test --all-features`, `cargo clippy --all-targets
-  --all-features -- -D warnings`, and `cargo fmt --check`.
-- Push `main`, tag, push the tag, then `gh run watch` to completion. On failure
-  inspect `gh run view --log-failed`.
-- npm publishes via GitHub OIDC trusted publishing (`--provenance`); no static
-  `NPM_TOKEN`.
-
----
-
-## 8. Never
-
-- Commit `.scratch/`, archives, or `*.log`.
-- Let file or shell operations escape the workspace root.
-- Dump binary bytes into text buffers; PDFs are parsed in memory.
-- Delete or weaken a failing test.
-- Report a derived or estimated number as an engine measurement.
-- Interrupt a running serving engine during the default test gate.
-- Use cloud shell/file tools in place of the coworker.
+- Rust 2024, 4-space indent, `cargo fmt` and `clippy -D warnings` clean. LF line endings (only `*.bat`/`*.cmd` use CRLF).
+- Present-state docs only; relative or env-driven paths; fail fast without masking errors.
+- `CLAUDE.md` and `GEMINI.md` must stay byte-identical (enforced by `test_persona_contracts_byte_identical`).
+- **Release triple lock:** `Cargo.toml` version, `package.json` version, and git tag `vX.Y.Z` must match exactly. Publish npm via GitHub OIDC (`--provenance`).
+- **Never:** commit `.scratch/` or `*.log`, let tools escape the workspace root, weaken tests, interrupt a running engine during default tests, or bypass the coworker with cloud shell/file tools.
