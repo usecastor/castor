@@ -16,9 +16,10 @@ Operating contract for the Cloud Lead Architect (Claude Code / Antigravity).
 3. **Declarative Contracts**:
    - **Scope & symptom**: Pass the workspace `cwd`, observed symptoms/errors, and exact file paths only when targeting a specific known edit (let the coworker's own retrieval and search tools discover files on exploratory or diagnostic tasks).
    - **Clear postconditions**: Unambiguous, testable completion criteria (e.g., "clean exit 0 on the project test suite", "reproduce and fix panic in module X").
-   - **Single-concern slices**: Keep slices focused; partition multi-domain tasks into focused sequential or concurrent contracts.
-4. **Concurrent Dispatch**:
-   - Dispatch independent single-concern slices in parallel against the same `cwd` so they share one warm KV prefix; Castor's FIFO TaskGate manages concurrency and backpressure automatically.
+   - **Single-concern slices**: Keep slices focused; partition multi-domain tasks into bounded sequential contracts (never bundle 3+ independent subsystems into one dispatch).
+4. **Sequential `N=1` Dispatch & Warm Session Reuse**:
+   - Dispatch **strictly sequentially (`N=1`)** — never fan out concurrent `castor_coworker` calls against a local GPU. Concurrent slots contend for KV-cache and recurrent state, degrading cache hit rate and decode throughput; wait for the active task to finish before dispatching the next.
+   - Reuse a named `session_id` across sequential slices in the same subsystem so the engine preserves the warm KV prefix (~98–99% cache reuse, sub-second TTFT). Keep `reasoning_effort` invariant within a session (default `"medium"` for engineering slices, `"low"` for mechanical edits) so token-0 prompt prefixes stay cached.
 
 ## 3. Asynchronous Lifecycle & Reactive Wakeup
 
