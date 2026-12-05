@@ -494,7 +494,7 @@ async fn constrained_gate_validates_verdicts_and_request() {
         let base = mock(Router::new().route("/v1/chat/completions", post(move |headers: axum::http::HeaderMap, Json(body): Json<Value>| async move {
             assert_eq!(headers["authorization"], "Bearer fixture-key");
             assert_eq!(body["reasoning_effort"], "none");
-            assert_eq!(body["max_tokens"], 128);
+            assert_eq!(body["max_tokens"], 512);
             assert_eq!(body["logprobs"], true);
             assert_eq!(body["top_logprobs"], 20);
             assert_eq!(body["response_format"]["type"], "json_schema");

@@ -450,9 +450,29 @@ async fn chat_turn_with_sse_retry(
                 max_tokens,
                 max_turn_reasoning_tokens: Some(wd_max_reasoning),
             };
-            Ok(engine
-                .chat_with_options(messages, tools, true, effort, chat_options)
-                .await?)
+            // Audit fix (Step 10a): the retry runs under the same
+            // wall-clock ceiling as the primary call. A bare await here let a
+            // stalled retry freeze the session forever even when
+            // `turn_timeout_secs` was configured.
+            let retry = engine.chat_with_options(messages, tools, true, effort, chat_options);
+            if wd_timeout > 0 {
+                match tokio::time::timeout(std::time::Duration::from_secs(wd_timeout), retry).await
+                {
+                    Ok(r) => r.map_err(RunnerError::Engine),
+                    Err(_elapsed) => {
+                        tracing::warn!(
+                            "SSE retry on turn {turns} stalled on wall-clock timeout ({}s)",
+                            wd_timeout
+                        );
+                        Err(RunnerError::Engine(crate::engine::EngineError::Http {
+                            status: 408,
+                            body: format!("SSE retry timed out after {wd_timeout}s"),
+                        }))
+                    }
+                }
+            } else {
+                retry.await.map_err(RunnerError::Engine)
+            }
         }
         Err(err) => Err(RunnerError::Engine(err)),
     }

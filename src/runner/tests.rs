@@ -2638,3 +2638,82 @@ async fn tier2_in_flight_compaction_at_85_percent_runs_up_to_twice_and_continues
     assert!(events.iter().any(|e| e["type"] == "context_ceiling"));
     let _ = std::fs::remove_dir_all(&state_root);
 }
+
+/// Regression (adversarial audit, Step 10a): the transient-SSE retry in
+/// `chat_turn_with_sse_retry` must run under the same wall-clock ceiling as
+/// the primary call. Before the fix the retry was a bare
+/// `engine.chat_with_options(...).await?` with no timeout: when the retry
+/// stalled, the session froze forever even with `turn_timeout_secs` set
+/// (the watchdog only bounded the primary call).
+#[tokio::test]
+async fn sse_retry_is_bounded_by_turn_timeout() {
+    /// First call fails with a transient SSE error; the retry stalls forever.
+    struct SseFailThenHangEngine {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ChatEngine for SseFailThenHangEngine {
+        async fn chat(
+            &self,
+            _messages: &[Message],
+            _tools: &[ToolSchema],
+            _stream: bool,
+            _effort: Option<&str>,
+        ) -> Result<Completion, EngineError> {
+            Err(EngineError::Sse("transient stream reset".into()))
+        }
+
+        async fn chat_with_options(
+            &self,
+            _messages: &[Message],
+            _tools: &[ToolSchema],
+            _stream: bool,
+            _effort: Option<&str>,
+            _options: crate::engine::ChatOptions,
+        ) -> Result<Completion, EngineError> {
+            let n = self
+                .calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                // Primary: transient SSE failure -> exactly one retry.
+                Err(EngineError::Sse("transient stream reset".into()))
+            } else {
+                // Retry: stalls forever; only the turn timeout can end it.
+                std::future::pending::<()>().await;
+                Ok(ok_comp())
+            }
+        }
+    }
+
+    let state = tmp_state();
+    let logger = logger_for(&state);
+    let mut opts = SessionOptions::with_state(state.clone());
+    opts.turn_timeout_secs = Some(1);
+
+    let engine = SseFailThenHangEngine {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let res = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        run_session(
+            &engine,
+            &MockExecutor::new(vec![]),
+            &logger,
+            "sys",
+            "do the thing",
+            &[],
+            Some(&opts),
+        ),
+    )
+    .await
+    .expect(
+        "the SSE retry must honor turn_timeout_secs instead of hanging the session",
+    );
+    assert!(res.is_err(), "a stalled retry must surface as an error");
+    assert_eq!(
+        engine.calls.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "exactly one transient retry must be issued"
+    );
+}

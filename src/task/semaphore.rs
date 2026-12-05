@@ -356,10 +356,13 @@ impl Drop for SlotGuard {
 impl SlotGuard {
     fn do_release(&self) {
         let me = std::process::id() as u32;
-        // Ownership check: never unlink a slot a live foreign tenant took over
-        // (e.g. after we crashed mid-hold and someone reclaimed it).
+        // Ownership check: never unlink a slot this guard does not own. A
+        // live foreign tenant covers a crash-and-reclaim; a same-pid foreign
+        // `task_id` covers pid reuse / worker restart (the old guard is stale
+        // while the recycled-pid worker holds a different live claim) —
+        // unlinking it would steal that live slot.
         if let Some(cur) = read_slot(&self.path)
-            && cur.tenant != me
+            && (cur.tenant != me || cur.task_id != self.slot.task_id)
             && pid_alive(cur.tenant)
         {
             return;
@@ -534,6 +537,35 @@ mod tests {
         // The waiter never claimed a slot: the holder still owns slot 0.
         assert_eq!(gate.reap_slots(), 0);
         holder.release();
+        let _ = fs::remove_dir_all(state.root());
+    }
+
+    /// Adversarial audit (Step 10a): a release must never unlink a slot file
+    /// owned by a *different* slot instance of the same tenant pid. PIDs are
+    /// reused on every OS; a stale guard from a crashed/restarted worker whose
+    /// pid now matches the new owner must not delete the live owner's claim.
+    #[tokio::test]
+    async fn release_never_unlinks_a_foreign_task_slot_of_same_pid() {
+        let state = tmp_state("tenant_reuse");
+        let gate = TaskGate::with_poll_interval(&state, 1, 25);
+        let holder = gate.acquire("worker-A").await.unwrap();
+
+        // Simulate pid reuse: a second worker in a process that happens to
+        // share this pid claims a *different* task into the same slot index
+        // (the holder's guard is now stale, as after a crash-and-restart).
+        let foreign = Slot {
+            tenant: std::process::id() as u32,
+            task_id: "worker-B".into(),
+            at: now_ms(),
+        };
+        publish(&gate.slot_path(0), &foreign);
+
+        // The stale guard releases: it must NOT unlink worker-B's live claim.
+        holder.release();
+        let cur = read_slot(&gate.slot_path(0)).expect("foreign slot survives");
+        assert_eq!(cur.task_id, "worker-B", "stale guard stole the slot");
+
+        fs::remove_file(gate.slot_path(0)).ok();
         let _ = fs::remove_dir_all(state.root());
     }
 

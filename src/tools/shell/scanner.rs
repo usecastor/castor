@@ -329,7 +329,11 @@ fn split_segments(cmd: &str) -> Vec<String> {
 
 fn command_name(token: &str) -> String {
     let parts: Vec<&str> = token.split(['/', '\\']).collect();
-    parts.last().unwrap_or(&"").to_ascii_lowercase()
+    let last = parts.last().unwrap_or(&"").to_ascii_lowercase();
+    // Strip the Windows executable extension so path-qualified spellings
+    // (`C:\tools\setsid.exe`, `nohup.exe`) resolve to the same refusal name
+    // as the bare utility.
+    last.strip_suffix(".exe").unwrap_or(&last).to_string()
 }
 
 fn is_flag(token: &str) -> bool {
@@ -927,7 +931,20 @@ fn analyze_segment(cmd: &str, cwd: &str, home: &str, depth: usize) -> Result<(),
     // (`echo a | setsid cat` → [`echo a |`, `setsid cat`]), and group /
     // substitution bodies recurse through `analyze_command` →
     // `split_segments` → `analyze_segment`, so nested positions are covered.
+    //
+    // Path-qualified heads (adversarial audit, Step 10a): `/usr/bin/nohup`,
+    // `./setsid`, or `C:\tools\setsid.exe` resolve through PATH like their
+    // bare names, so they must be flagged too. They are *not* covered by the
+    // loop below when they sit directly after an operator: `split_segments`
+    // consumes the operator characters (`&& ` → trailing space kept, operator
+    // dropped), so the following head token never matches the operator-token
+    // arm and `expect_command` stays `false` from the previous head. The scan
+    // therefore resets `expect_command` at the segment's first whitespace
+    // boundary as well — the head is the first word, and a later word can only
+    // be a head if a separator intervened (handled by the operator arm) — and
+    // flags path-qualified names via `command_name`, which strips directories.
     let mut expect_command = true;
+    let mut saw_head_word = false;
     for tok in tokens.iter().skip(i) {
         let lower = tok.to_ascii_lowercase();
         if matches!(
@@ -935,6 +952,7 @@ fn analyze_segment(cmd: &str, cwd: &str, home: &str, depth: usize) -> Result<(),
             "|" | "||" | "&&" | ";" | "&&;" | "&" | "||;" | "\n"
         ) {
             expect_command = true;
+            saw_head_word = false;
             continue;
         }
         if expect_command {
@@ -943,6 +961,18 @@ fn analyze_segment(cmd: &str, cwd: &str, home: &str, depth: usize) -> Result<(),
                 return Err(ShellPolicyError::DetachedProcess(name));
             }
             expect_command = false;
+            saw_head_word = true;
+        } else if saw_head_word && tok.contains(['/', '\\']) {
+            // Operand position with a path separator: `command_name` still
+            // reduces it to its final component, so an operand like
+            // `nohup.log` is never mistaken for the utility itself (only the
+            // exact final components in `DETACHED` flag, and an operand named
+            // exactly `nohup`/`setsid`/`disown` with a path is indistinguishable
+            // from invoking it — refusing is the safe projection).
+            let name = command_name(tok);
+            if DETACHED.contains(&name.as_str()) {
+                return Err(ShellPolicyError::DetachedProcess(name));
+            }
         }
     }
     if i >= tokens.len() {

@@ -1120,6 +1120,14 @@ mod issue32_tests {
             "x=$(setsid sleep 5); echo done",
             "sudo nohup echo x",
             "env FOO=1 disown",
+            // Path-qualified spellings (adversarial audit, Step 10a): the
+            // command name resolves through PATH, so an absolute or relative
+            // path to the detachment utility is an equally valid command
+            // position and must not slip past the bare-name ban.
+            "/usr/bin/nohup sleep 30",
+            "./nohup sleep 30",
+            "C:\\tools\\setsid.exe sleep 30",
+            "sleep 1 && /usr/bin/setsid cat x",
         ];
         for cmd in cmds {
             let res = validate(cmd);

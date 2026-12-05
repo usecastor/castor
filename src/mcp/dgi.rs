@@ -246,7 +246,7 @@ fn probe_request(model: &str, prompt: &str) -> serde_json::Value {
         ],
         "stream": false,
         "temperature": 0.0,
-        "max_tokens": 128,
+        "max_tokens": 512,
         "reasoning_effort": "none",
         "logprobs": true,
         "top_logprobs": 20,
@@ -673,7 +673,7 @@ mod tests {
         assert_eq!(req["response_format"]["type"], json!("json_schema"));
         assert_eq!(req["response_format"]["json_schema"]["name"], json!("dgi_verdict"));
         assert_eq!(req["response_format"]["json_schema"]["strict"], json!(true));
-        assert_eq!(req["max_tokens"], json!(128));
+        assert_eq!(req["max_tokens"], json!(512));
         assert_eq!(req["reasoning_effort"], json!("none"));
         assert_eq!(req["logprobs"], json!(true));
         assert_eq!(req["top_logprobs"], json!(20));
