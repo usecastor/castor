@@ -86,6 +86,27 @@ landlock = "0.4"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_Threading", "Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Console"] }
 
+# Dev/test builds: line-tables-only debug info. MSVC link.exe emits one .pdb per
+# linked artifact and the default debug=true made castor's pdb ~220-270 MB per
+# link; line-tables-only keeps file:line backtraces and debugger stepping while
+# shrinking pdb size and link time dramatically. Dependencies get NO debug info
+# in dev (their backtraces still show file:line from the crate's own units).
+[profile.dev]
+debug = "line-tables-only"
+incremental = true
+
+[profile.dev.package."*"]
+debug = false
+
+# The `test` profile inherits from `dev`; pin the same settings so integration
+# test binaries don't regress to full debug info.
+[profile.test]
+debug = "line-tables-only"
+incremental = true
+
+[profile.test.package."*"]
+debug = false
+
 [profile.release]
 opt-level = 3
 lto = "fat"
