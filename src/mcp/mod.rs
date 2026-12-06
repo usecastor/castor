@@ -1734,6 +1734,130 @@ mod tests {
         assert!(status.success());
     }
 
+    /// Regression (MCP stdout leak): `castor_server(action: "stop")` must
+    /// never write non-JSON bytes to stdout. The stop path spawns OS kill
+    /// helpers (`taskkill` on Windows, whose output starts with `SUCCESS: …`);
+    /// if such a child inherits the server's stdout — the JSON-RPC pipe — the
+    /// client fails with `invalid character 'S' looking for beginning of
+    /// value` and every subsequent call breaks. This drives a real `stop`
+    /// over stdio (with a recorded live engine pid so the kill path actually
+    /// runs) and asserts every stdout line remains a JSON-RPC object, and
+    /// that a follow-up call still parses.
+    #[tokio::test]
+    async fn stdio_purity_server_stop_never_leaks_child_output() {
+        let (state_guard, mut child, mut reader, mut stdin) =
+            spawn_with_state_for_server_stop().await;
+        let state_dir = state_guard.path().to_path_buf();
+
+        // Record a live process as the engine so the stop path reaches the
+        // recorded-tree kill (the taskkill / SIGKILL spawn under test).
+        let mut sleeper = if cfg!(windows) {
+            std::process::Command::new("cmd")
+                .args(["/c", "ping", "-n", "60", "127.0.0.1", ">nul"])
+                .spawn()
+                .unwrap()
+        } else {
+            std::process::Command::new("sleep")
+                .arg("60")
+                .spawn()
+                .unwrap()
+        };
+        std::fs::write(
+            state_dir.join("engine.pid"),
+            json!({"pid": sleeper.id()}).to_string(),
+        )
+        .unwrap();
+
+        // initialize + initialized
+        send_line(
+            &mut stdin,
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"0.0.0"}}}"#,
+        )
+        .await;
+        let _ = read_jsonrpc_line(&mut reader).await;
+        send_line(
+            &mut stdin,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        )
+        .await;
+
+        // castor_server(action: "stop", force: true)
+        send_line(
+            &mut stdin,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"castor_server","arguments":{"action":"stop","force":true}}}"#,
+        )
+        .await;
+        let resp = read_jsonrpc_line(&mut reader).await;
+        assert_eq!(
+            resp["id"],
+            json!(2),
+            "the stop response must be a JSON-RPC object, got: {resp}"
+        );
+        assert!(
+            resp["result"].is_object() || resp["error"].is_object(),
+            "stop must return a structured result or error, got: {resp}"
+        );
+
+        // A follow-up call must still parse: the leak's signature was that
+        // ONE stray non-JSON byte broke every later response.
+        send_line(
+            &mut stdin,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"castor_server","arguments":{"action":"status"}}}"#,
+        )
+        .await;
+        let follow = read_jsonrpc_line(&mut reader).await;
+        assert_eq!(follow["id"], json!(3), "follow-up call corrupted: {follow}");
+
+        let _ = sleeper.kill();
+        let _ = sleeper.wait();
+        drop(stdin);
+        let _ = child.wait().await;
+    }
+
+    /// Spawn the MCP server with a caller-chosen state dir (so a test can
+    /// seed `engine.pid` before the `stop` call reads it).
+    async fn spawn_with_state_for_server_stop() -> (
+        crate::platform::TempDirGuard,
+        tokio::process::Child,
+        tokio::io::BufReader<tokio::process::ChildStdout>,
+        tokio::process::ChildStdin,
+    ) {
+        let ext = std::env::consts::EXE_SUFFIX;
+        let mut bin = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("target/debug/castor{ext}"));
+        if let Ok(exe) = std::env::current_exe() {
+            for ancestor in exe.ancestors().skip(1) {
+                let candidate = ancestor.join(format!("castor{ext}"));
+                if candidate.is_file() {
+                    bin = candidate;
+                    break;
+                }
+                let debug_candidate = ancestor.join("debug").join(format!("castor{ext}"));
+                if debug_candidate.is_file() {
+                    bin = debug_candidate;
+                    break;
+                }
+            }
+        }
+        let state_guard = crate::platform::TempDirGuard::new("castor-mcp-stop-test");
+        let state_dir = state_guard.path().to_path_buf();
+        let mut cmd = tokio::process::Command::new(&bin);
+        cmd.kill_on_drop(true);
+        cmd.stdin(std::process::Stdio::piped());
+        cmd.stdout(std::process::Stdio::piped());
+        cmd.stderr(std::process::Stdio::piped());
+        cmd.env_clear();
+        if let Ok(path) = std::env::var("PATH") {
+            cmd.env("PATH", path);
+        }
+        cmd.env("CASTOR_STATE_DIR", state_dir.to_str().unwrap());
+        cmd.env("CASTOR_DISABLE_DAEMONS", "1");
+        let mut child = cmd.spawn().expect("failed to spawn castor binary");
+        let stdout = child.stdout.take().expect("no stdout");
+        let stdin = child.stdin.take().expect("no stdin");
+        (state_guard, child, tokio::io::BufReader::new(stdout), stdin)
+    }
+
     #[test]
     fn format_live_turn_status_surfaces_turn_tokens_ttft_tps_and_last_tool() {
         use std::io::Write;

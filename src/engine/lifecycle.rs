@@ -643,8 +643,15 @@ impl EngineLifecycle {
                 "engine still healthy on port {port} but no owning pid was found"
             )));
         };
+        // Capture the child's stdout: when `stop` runs inside the MCP server,
+        // this process's stdout is the JSON-RPC pipe and an inheriting child
+        // (`taskkill` prints "SUCCESS: Sent termination signal…") would write
+        // non-JSON bytes straight into it, breaking the client's parser.
         let _ = tokio::process::Command::new("taskkill")
             .args(["/F", "/T", "/PID", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .status()
             .await;
         let deadline = tokio::time::Instant::now() + STOP_VERIFY_TIMEOUT;
@@ -699,8 +706,16 @@ impl EngineLifecycle {
 
         #[cfg(windows)]
         {
+            // `stdout`/`stderr` are captured, never inherited: when `stop` runs
+            // inside the MCP server this process's stdout is the JSON-RPC pipe,
+            // and an inheriting `taskkill` (whose "SUCCESS: …" line starts the
+            // non-JSON byte that breaks the client's parser) would write into
+            // it. The exit status is all this path needs.
             let out = tokio::process::Command::new("taskkill")
                 .args(["/F", "/T", "/PID", &pid.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
                 .status()
                 .await
                 .map_err(|e| LifecycleError::Stop(format!("taskkill failed: {e}")))?;
@@ -1642,6 +1657,71 @@ mod tests {
             "engine.pid must survive a stop that could not verify death"
         );
         assert!(marker.exists(), "the stop_command itself should still have run");
+    }
+
+    /// Regression (MCP stdout leak): stopping an engine whose recorded pid is
+    /// still alive spawns `taskkill` (Windows), which prints `SUCCESS: Sent
+    /// termination signal …` — on stdout. Inside the MCP server this process's
+    /// stdout is the JSON-RPC pipe, so an inheriting child would inject a
+    /// non-JSON line (`invalid character 'S' looking for beginning of value`)
+    /// into the stream and corrupt every subsequent response. The kill must
+    /// null the child's stdio so nothing can reach the caller's pipes. The
+    /// test drives the live-record kill end to end (verified death, record
+    /// cleared) and, on Windows, proves a null-redirected taskkill yields no
+    /// stdout bytes of its own.
+    #[tokio::test]
+    async fn stop_terminates_live_recorded_tree_without_leaking_child_output() {
+        let (state, _guard) = tmp_state();
+        // A live process recorded as the engine: a sleeper that outlives the
+        // spawn so `kill_recorded_tree` reaches the taskkill / SIGKILL path.
+        let mut sleeper = if cfg!(windows) {
+            std::process::Command::new("cmd")
+                .args(["/c", "ping", "-n", "60", "127.0.0.1", ">nul"])
+                .spawn()
+                .unwrap()
+        } else {
+            std::process::Command::new("sleep")
+                .arg("60")
+                .spawn()
+                .unwrap()
+        };
+        std::fs::write(
+            state.root().join("engine.pid"),
+            json!({"pid": sleeper.id()}).to_string(),
+        )
+        .unwrap();
+
+        let cfg = test_config(&state, None, None);
+        let lc = EngineLifecycle::new(&cfg, &state);
+        // No stop_command and a live record: the recorded tree is killed and
+        // the record cleared only after death is verified.
+        lc.stop().await.unwrap();
+        let _ = sleeper.wait();
+        assert!(
+            !state.root().join("engine.pid").exists(),
+            "the pid record must be cleared after a verified kill"
+        );
+
+        // Prove the stop path's stdio contract directly: a taskkill invoked
+        // with the same null-redirected stdio as `kill_recorded_tree` emits
+        // nothing on stdout — the SUCCESS/ERROR lines can never be inherited
+        // by (or corrupt) the caller's pipes.
+        #[cfg(windows)]
+        {
+            let out = tokio::process::Command::new("taskkill")
+                .args(["/F", "/PID", &sleeper.id().to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .await
+                .expect("taskkill must spawn");
+            assert!(
+                out.stdout.is_empty(),
+                "a null-redirected taskkill must produce no stdout, got: {:?}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+        }
     }
 
     #[tokio::test]

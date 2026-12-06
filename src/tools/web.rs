@@ -268,6 +268,51 @@ impl Default for WebClient {
 // Search
 // ---------------------------------------------------------------------------
 
+/// Normalize a SearXNG result URL, which may be hostless or relative.
+///
+/// SearXNG engines that proxy through a redirect endpoint (notably Brave in
+/// redirect mode) can return `url` values like `http:///go/v1/…` (a scheme
+/// with an EMPTY authority that renders as a broken link) or bare relative
+/// paths (`/go/v1/…`). When either form appears, resolve it against the
+/// configured SearXNG base URL so the emitted link is always an absolute URL
+/// with a real host. Absolute URLs with a host pass through verbatim; input
+/// that cannot be normalized (including the empty string) is returned
+/// unchanged so callers' existing emptiness checks still apply.
+fn normalize_searxng_result_url(raw: &str, base: Option<&str>) -> String {
+    // Hostless scheme form: `scheme:///…` (empty authority).
+    let hostless = {
+        let b = raw.as_bytes();
+        b.starts_with(b"http:///") || b.starts_with(b"https:///")
+    };
+    // Relative form: leading `/` without a `//` authority.
+    let relative = raw.starts_with('/') && !raw.starts_with("//");
+
+    if !hostless && !relative {
+        return raw.to_string();
+    }
+    let Some(base) = base else {
+        return raw.to_string();
+    };
+    let base_url = match reqwest::Url::parse(base) {
+        Ok(u) => u,
+        Err(_) => return raw.to_string(),
+    };
+    // Resolve against the configured base. `Url::join` handles the relative
+    // `/go/v1/…` form directly; for the hostless form, recover the path that
+    // follows the empty authority and join that instead.
+    let path = if hostless {
+        raw.split_once("://")
+            .map(|(_, p)| p)
+            .unwrap_or(raw)
+    } else {
+        raw
+    };
+    base_url
+        .join(path)
+        .map(|u| u.to_string())
+        .unwrap_or_else(|_| raw.to_string())
+}
+
 impl WebClient {
     /// Run the strict provider chain: SearXNG → Brave.
     ///
@@ -396,14 +441,30 @@ impl WebClient {
 
         let mut out = Vec::new();
         if let Some(items) = json.get("results").and_then(|v| v.as_array()) {
+            // Origin of the configured SearXNG instance, used to resolve
+            // hostless / relative redirect URLs returned by redirecting
+            // engines (see `normalize_searxng_result_url`).
+            let base_origin = reqwest::Url::parse(base)
+                .ok()
+                .map(|u| {
+                    format!(
+                        "{}://{}{}",
+                        u.scheme(),
+                        u.host_str().unwrap_or(""),
+                        u.port_or_known_default()
+                            .map(|p| format!(":{p}"))
+                            .unwrap_or_default()
+                    )
+                });
             for it in items {
                 let title = it.get("title").and_then(|v| v.as_str()).unwrap_or("");
-                let url = it.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                let raw = it.get("url").and_then(|v| v.as_str()).unwrap_or("");
                 let snippet = it.get("content").and_then(|v| v.as_str()).unwrap_or("");
+                let url = normalize_searxng_result_url(raw, base_origin.as_deref());
                 if !url.is_empty() {
                     out.push(SearchResult {
                         title: title.to_string(),
-                        url: url.to_string(),
+                        url,
                         snippet: snippet.to_string(),
                     });
                 }
@@ -1192,6 +1253,92 @@ pub(crate) mod tests {
         assert_eq!(out.results[0].title, "SearXNG Result");
         assert_eq!(out.results[0].url, "https://searx.example/a");
         assert_eq!(out.results[0].snippet, "sx snippet");
+    }
+
+    // --- hostless / relative SearXNG redirect URLs -------------------------
+
+    #[test]
+    fn searxng_hostless_redirect_url_resolves_against_base() {
+        // Brave-redirect stub: empty authority (`http:///go/v1/…`) renders as
+        // a broken link. It must resolve against the configured base origin.
+        let out = normalize_searxng_result_url(
+            "http:///go/v1/redirect/?url=https%3A%2F%2Fexample.com%2Fa",
+            Some("http://127.0.0.1:8888"),
+        );
+        assert_eq!(
+            out,
+            "http://127.0.0.1:8888/go/v1/redirect/?url=https%3A%2F%2Fexample.com%2Fa"
+        );
+        let out_https =
+            normalize_searxng_result_url("https:///go/v1/x", Some("https://searx.example/"));
+        assert_eq!(out_https, "https://searx.example/go/v1/x");
+    }
+
+    #[test]
+    fn searxng_relative_redirect_url_resolves_against_base() {
+        // Relative `/go/v1/…` paths resolve against the base origin, even when
+        // the base carries a path prefix (the `/searxng` mount used in tests).
+        let out =
+            normalize_searxng_result_url("/go/v1/redirect/?url=x", Some("http://127.0.0.1:8888/searxng"));
+        assert_eq!(out, "http://127.0.0.1:8888/go/v1/redirect/?url=x");
+    }
+
+    #[test]
+    fn searxng_absolute_urls_pass_through_verbatim() {
+        for url in [
+            "https://searx.example/a",
+            "http://example.com/go/v1/x",
+            "https://example.com/path?q=1#frag",
+        ] {
+            assert_eq!(normalize_searxng_result_url(url, Some("http://127.0.0.1:8888")), url);
+        }
+        // Empty input stays empty so the caller's emptiness check still drops it.
+        assert_eq!(
+            normalize_searxng_result_url("", Some("http://127.0.0.1:8888")),
+            ""
+        );
+        // `//host/…` (scheme-relative) is already an absolute-URL shape and is
+        // left untouched.
+        let proto_relative = normalize_searxng_result_url("//go/v1/x", Some("http://127.0.0.1:8888"));
+        assert_eq!(proto_relative, "//go/v1/x");
+    }
+
+    #[tokio::test]
+    async fn searxng_hostless_result_urls_are_normalized_end_to_end() {
+        // A SearXNG instance whose engines return hostless/relative redirect
+        // stubs must never surface a broken `http:///go/v1/…` link.
+        let app = Router::new().route(
+            "/searxng/search",
+            get(|| async {
+                json_body(
+                    r#"{"results":[
+                        {"title":"Hostless","url":"http:///go/v1/redirect","content":"a"},
+                        {"title":"Relative","url":"/go/v1/redirect","content":"b"},
+                        {"title":"Absolute","url":"https://ok.example/c","content":"c"}
+                    ]}"#,
+                )
+            }),
+        );
+        let base = start(app).await;
+        let c = WebClient::with_base_urls(Some(format!("{base}/searxng")), None);
+        let out = c.web_search("q", None, None, None).await.unwrap();
+        let urls: Vec<&str> = out.results.iter().map(|r| r.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            vec![
+                format!("{base}/go/v1/redirect").as_str(),
+                format!("{base}/go/v1/redirect").as_str(),
+                "https://ok.example/c",
+            ]
+        );
+        for r in &out.results {
+            let parsed = reqwest::Url::parse(&r.url).expect("must parse");
+            assert!(
+                parsed.host_str().is_some(),
+                "no hostless URL may be emitted, got: {}",
+                r.url
+            );
+        }
     }
 
     /// SearXNG's JSON API has no per-request `count` parameter, so the client
