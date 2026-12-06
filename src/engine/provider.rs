@@ -125,6 +125,114 @@ pub struct ToolCall {
     pub arguments: String,
 }
 
+/// Outcome of the Strata `/messages/count_tokens` probe.
+enum StrataCount {
+    /// Exact engine token count from `{"input_tokens": N}`.
+    Exact(usize),
+    /// Endpoint answered 404/405 — the engine has no Strata tokenizer.
+    Unsupported,
+    /// The endpoint exists but the request failed; caller still tries `/tokenize`.
+    Failed(EngineError),
+}
+
+/// Serialize a chat payload into the Anthropic content-block shape consumed by
+/// Strata's `POST /messages/count_tokens`:
+///
+/// - `role == "system"` messages are hoisted into the top-level `system` string;
+/// - assistant messages with tool calls become `text` + `tool_use` content blocks
+///   (`input` is the parsed JSON of the streamed tool-call arguments);
+/// - tool-role messages become `user` messages carrying a single `tool_result`
+///   block, merged with any adjacent user message so roles alternate;
+/// - OpenAI tool schemas `{type:"function", function:{name, description,
+///   parameters}}` map to `{name, description, input_schema}`.
+pub(crate) fn anthropic_count_tokens_payload(
+    model: &str,
+    messages: &[Message],
+    tools: &[ToolSchema],
+) -> Value {
+    let mut system_parts: Vec<String> = Vec::new();
+    let mut out: Vec<Value> = Vec::new();
+    // Index of the last emitted message, if it is an open `user` turn whose
+    // content blocks can absorb more (for merged tool results).
+    let mut open_user: Option<usize> = None;
+
+    for m in messages {
+        match m.role.as_str() {
+            "system" => {
+                open_user = None;
+                if !m.content.is_empty() {
+                    system_parts.push(m.content.clone());
+                }
+            }
+            "assistant" => {
+                open_user = None;
+                let mut blocks = Vec::new();
+                if !m.content.is_empty() {
+                    blocks.push(json!({"type": "text", "text": m.content}));
+                }
+                for tc in &m.tool_calls {
+                    let input: Value = serde_json::from_str(&tc.arguments)
+                        .unwrap_or_else(|_| json!({"_raw": tc.arguments}));
+                    blocks.push(json!({
+                        "type": "tool_use",
+                        "id": tc.id,
+                        "name": tc.name,
+                        "input": input,
+                    }));
+                }
+                out.push(json!({"role": "assistant", "content": blocks}));
+            }
+            "tool" => {
+                let block = json!({
+                    "type": "tool_result",
+                    "tool_use_id": m.tool_call_id.clone().unwrap_or_default(),
+                    "content": m.content,
+                });
+                match open_user {
+                    Some(idx) => {
+                        if let Some(Value::Array(content)) = out[idx].get_mut("content") {
+                            content.push(block);
+                        }
+                    }
+                    None => {
+                        out.push(json!({"role": "user", "content": [block]}));
+                        open_user = Some(out.len() - 1);
+                    }
+                }
+            }
+            _ => {
+                // Plain user (or unrecognized role): flush any open tool-result
+                // user turn and start a fresh one.
+                open_user = None;
+                out.push(json!({"role": "user", "content": m.content}));
+            }
+        }
+    }
+
+    let mut body = json!({
+        "model": model,
+        "messages": out,
+    });
+    if !system_parts.is_empty() {
+        body["system"] = json!(system_parts.join("\n\n"));
+    }
+    if !tools.is_empty() {
+        body["tools"] = json!(tools.iter().map(|t| {
+            let params = if t.parameters.is_null() || t.parameters == json!({}) {
+                json!({ "type": "object", "properties": {} })
+            } else {
+                t.parameters.clone()
+            };
+            json!({
+                "name": t.name,
+                "description": t.description,
+                "input_schema": params,
+            })
+        }).collect::<Vec<_>>());
+    }
+    body
+}
+
 impl ToolCall {
     /// Serialize to the OpenAI tool-call shape (for assistant messages).
     pub fn to_json(&self) -> Value {
@@ -388,11 +496,86 @@ impl EngineClient {
         }
     }
 
-    /// Query the serving engine's `/tokenize` endpoint for an exact prompt token
-    /// count (including chat template and tool schemas). Engines that do not
-    /// publish `/tokenize` answer 404/405 or an error, yielding `None`; the
-    /// caller falls back to the local tokenizer.
+    /// Exact prompt token count from the serving engine's tokenizer endpoint,
+    /// including chat template and tool schemas.
+    ///
+    /// Probe order:
+    /// 1. Anthropic-style `POST {base_url}/messages/count_tokens` (Strata):
+    ///    `{model, system, messages, tools}` in Anthropic content-block shape,
+    ///    answered with `{"input_tokens": N}` — the exact token count the
+    ///    engine will compute for the same chat request, with no forward pass.
+    /// 2. OpenAI-style `POST {server_root}/tokenize` (vLLM / llama.cpp),
+    ///    answered with `{"count": N}`.
+    ///
+    /// Returns `None` (with a debug trace) only when neither endpoint
+    /// supports the request; callers then fall back to `usage.prompt_tokens`
+    /// or local sizing.
     pub async fn count_tokens(&self, messages: &[Message], tools: &[ToolSchema]) -> Option<usize> {
+        match self.count_tokens_strata(messages, tools).await {
+            StrataCount::Exact(n) => return Some(n),
+            StrataCount::Unsupported => {
+                tracing::debug!(
+                    "engine /messages/count_tokens unsupported (404/405); trying /tokenize"
+                );
+            }
+            StrataCount::Failed(e) => {
+                tracing::debug!(error = %e, "engine /messages/count_tokens request failed");
+            }
+        }
+        match self.count_tokens_tokenize(messages, tools).await {
+            Some(n) => Some(n),
+            None => {
+                tracing::debug!(
+                    model = %self.model,
+                    "no engine tokenizer endpoint available; caller falls back to estimated sizing"
+                );
+                None
+            }
+        }
+    }
+
+    /// Anthropic-style exact count via `{base_url}/messages/count_tokens`.
+    async fn count_tokens_strata(
+        &self,
+        messages: &[Message],
+        tools: &[ToolSchema],
+    ) -> StrataCount {
+        let url = format!("{}/messages/count_tokens", self.base_url.trim_end_matches('/'));
+        let body = anthropic_count_tokens_payload(&self.model, messages, tools);
+        let mut req = self.http.post(&url).json(&body);
+        if let Some(key) = &self.api_key {
+            req = req.bearer_auth(key);
+        }
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(e) => return StrataCount::Failed(EngineError::Connect { url, source: e }),
+        };
+        if matches!(resp.status().as_u16(), 404 | 405) {
+            return StrataCount::Unsupported;
+        }
+        if !resp.status().is_success() {
+            let status = resp.status().as_u16();
+            let body = resp.text().await.unwrap_or_default();
+            return StrataCount::Failed(EngineError::Http { status, body });
+        }
+        let val: Value = match resp.json().await {
+            Ok(v) => v,
+            Err(e) => {
+                return StrataCount::Failed(EngineError::Malformed(format!(
+                    "invalid JSON in count_tokens response: {e}"
+                )));
+            }
+        };
+        match val.get("input_tokens").and_then(Value::as_u64) {
+            Some(n) => StrataCount::Exact(n as usize),
+            None => StrataCount::Failed(EngineError::Malformed(
+                "count_tokens response missing input_tokens".into(),
+            )),
+        }
+    }
+
+    /// OpenAI-style fallback via `{server_root}/tokenize` (vLLM / llama.cpp).
+    async fn count_tokens_tokenize(&self, messages: &[Message], tools: &[ToolSchema]) -> Option<usize> {
         let root = super::backend::server_root(&self.base_url)?;
         let url = format!("{}/tokenize", root.trim_end_matches('/'));
         let mut body = json!({
@@ -1148,8 +1331,12 @@ mod tests {
             searxng_url: None,
             brave_api_key: None,
             boot_timeout_secs: 180,
+            dgi_enabled: true,
             dgi_reject_margin: 1.5,
             dgi_bypass_warm_session: false,
+            dgi_reasoning_effort: "low".to_string(),
+            dgi_timeout_secs: 30,
+            dgi_fail_open: false,
             reasoning_open_tag: concat!("<th", "ink>").to_string(),
             reasoning_close_tag: concat!("</th", "ink>").to_string(),
             turn_timeout_secs: 600,
@@ -1908,8 +2095,12 @@ I will list the directory:
             searxng_url: None,
             brave_api_key: None,
             boot_timeout_secs: 10,
+            dgi_enabled: true,
             dgi_reject_margin: 1.5,
             dgi_bypass_warm_session: true,
+            dgi_reasoning_effort: "low".to_string(),
+            dgi_timeout_secs: 30,
+            dgi_fail_open: false,
             reasoning_open_tag: concat!("<th", "ink>").into(),
             reasoning_close_tag: concat!("</th", "ink>").into(),
             turn_timeout_secs: 0,
@@ -1949,8 +2140,12 @@ I will list the directory:
             searxng_url: None,
             brave_api_key: None,
             boot_timeout_secs: 10,
+            dgi_enabled: true,
             dgi_reject_margin: 1.5,
             dgi_bypass_warm_session: true,
+            dgi_reasoning_effort: "low".to_string(),
+            dgi_timeout_secs: 30,
+            dgi_fail_open: false,
             reasoning_open_tag: concat!("<th", "ink>").into(),
             reasoning_close_tag: concat!("</th", "ink>").into(),
             turn_timeout_secs: 0,
@@ -1961,6 +2156,180 @@ I will list the directory:
         };
         let missing_client = EngineClient::from_config(&cfg_missing).unwrap();
         assert_eq!(missing_client.count_tokens(&msgs, &tools).await, None);
+    }
+
+    /// A vLLM-style engine that only publishes the Anthropic endpoint must get
+    /// the exact `{"input_tokens": N}` count without ever touching `/tokenize`.
+    #[tokio::test]
+    async fn count_tokens_prefers_strata_messages_endpoint() {
+        use axum::Json;
+        use axum::Router;
+        use axum::routing::post;
+
+        let app = Router::new().route(
+            "/v1/messages/count_tokens",
+            post(|Json(body): Json<Value>| async move {
+                assert_eq!(body["model"], "qwen3.8-27b");
+                // System prompt is hoisted out of the message list.
+                assert_eq!(body["system"], "be helpful");
+                assert!(body["messages"].is_array());
+                assert!(body["tools"].is_array());
+                Json(json!({"input_tokens": 777}))
+            }),
+        );
+        let base = start(app).await;
+        let cfg = Config {
+            model: Some("qwen3.8-27b".into()),
+            base_url: Some(format!("{base}/v1")),
+            api_key: None,
+            launch_command: None,
+            stop_command: None,
+            max_context: None,
+            ports: crate::config::Ports::default(),
+            max_concurrent_tasks: 1,
+            tool_prefix: "castor".into(),
+            searxng_url: None,
+            brave_api_key: None,
+            boot_timeout_secs: 10,
+            dgi_enabled: true,
+            dgi_reject_margin: 1.5,
+            dgi_bypass_warm_session: true,
+            dgi_reasoning_effort: "low".to_string(),
+            dgi_timeout_secs: 30,
+            dgi_fail_open: false,
+            reasoning_open_tag: concat!("<th", "ink>").into(),
+            reasoning_close_tag: concat!("</th", "ink>").into(),
+            turn_timeout_secs: 0,
+            max_turn_reasoning_tokens: 0,
+            tool_spill_bytes: 16384,
+            workspace_skeleton_prefix: true,
+            extra_body: None,
+            state_dir: std::env::temp_dir(),
+        };
+        let client = EngineClient::from_config(&cfg).unwrap();
+        let msgs = vec![
+            Message {
+                role: "system".into(),
+                content: "be helpful".into(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            },
+            Message {
+                role: "user".into(),
+                content: "hello".into(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            },
+        ];
+        let tools = vec![ToolSchema {
+            name: "bash".into(),
+            description: "run".into(),
+            parameters: json!({"type": "object"}),
+        }];
+        assert_eq!(client.count_tokens(&msgs, &tools).await, Some(777));
+    }
+
+    /// The Anthropic payload maps system hoisting, assistant `tool_use` blocks,
+    /// tool `tool_result` blocks (merged into one alternating `user` turn), and
+    /// OpenAI schemas → `input_schema`.
+    #[test]
+    fn anthropic_count_tokens_payload_shape() {
+        let messages = vec![
+            Message {
+                role: "system".into(),
+                content: "sys one".into(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            },
+            Message {
+                role: "system".into(),
+                content: "sys two".into(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            },
+            Message {
+                role: "user".into(),
+                content: "run the tool".into(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            },
+            Message {
+                role: "assistant".into(),
+                content: String::new(),
+                tool_calls: vec![ToolCall {
+                    index: 0,
+                    id: "call_1".into(),
+                    name: "bash".into(),
+                    arguments: r#"{"command": "ls"}"#.into(),
+                }],
+                tool_call_id: None,
+            },
+            Message {
+                role: "tool".into(),
+                content: "file_a".into(),
+                tool_calls: Vec::new(),
+                tool_call_id: Some("call_1".into()),
+            },
+            Message {
+                role: "tool".into(),
+                content: "file_b".into(),
+                tool_calls: Vec::new(),
+                tool_call_id: Some("call_2".into()),
+            },
+            Message {
+                role: "user".into(),
+                content: "and now?".into(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            },
+        ];
+        let tools = vec![ToolSchema {
+            name: "bash".into(),
+            description: "run a command".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {"command": {"type": "string"}},
+            }),
+        }];
+
+        let body = anthropic_count_tokens_payload("m1", &messages, &tools);
+
+        assert_eq!(body["model"], "m1");
+        // System messages hoisted and joined, absent from the message list.
+        assert_eq!(body["system"], "sys one\n\nsys two");
+        // Roles strictly alternate user/assistant starting with user.
+        let msgs = body["messages"].as_array().unwrap();
+        assert_eq!(msgs[0]["role"], "user");
+        assert_eq!(msgs[0]["content"], "run the tool");
+        assert_eq!(msgs[1]["role"], "assistant");
+        // assistant tool_use block carries parsed input JSON
+        let content = msgs[1]["content"].as_array().unwrap();
+        let tool_use = content
+            .iter()
+            .find(|b| b["type"] == "tool_use")
+            .expect("tool_use block");
+        assert_eq!(tool_use["id"], "call_1");
+        assert_eq!(tool_use["name"], "bash");
+        assert_eq!(tool_use["input"], json!({"command": "ls"}));
+        // Consecutive tool results merged into a single user turn.
+        assert_eq!(msgs[2]["role"], "user");
+        let results = msgs[2]["content"].as_array().unwrap();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0]["type"], "tool_result");
+        assert_eq!(results[0]["tool_use_id"], "call_1");
+        assert_eq!(results[0]["content"], "file_a");
+        assert_eq!(results[1]["tool_use_id"], "call_2");
+        assert_eq!(results[1]["content"], "file_b");
+        // Next plain user message starts a fresh turn.
+        assert_eq!(msgs[3]["role"], "user");
+        assert_eq!(msgs[3]["content"], "and now?");
+        // Tool schema mapped to Anthropic shape.
+        let t = &body["tools"][0];
+        assert_eq!(t["name"], "bash");
+        assert_eq!(t["description"], "run a command");
+        assert_eq!(t["input_schema"]["properties"]["command"]["type"], "string");
+        assert!(t.get("input_schema").is_some());
+        assert!(t.get("parameters").is_none());
     }
 
     #[tokio::test]

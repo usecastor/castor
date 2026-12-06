@@ -16,6 +16,12 @@ path = "src/lib.rs"
 [features]
 default = ["mcp", "ast"]
 mcp = []
+# Test-support seam: exposes `platform::TempDirGuard` outside `cfg(test)` so
+# integration tests (tests/ dir) can own temp dirs with RAII cleanup, and
+# `WebClient::allow_loopback_for_tests` so integration tests can point
+# `fetch_docs` at local axum mock servers instead of the SSRF-blocked
+# loopback range. Never enabled in production builds.
+castor-test-support = []
 # Capability gates. The default build enables `mcp` and `ast` out of the box
 # (opt-out via `--no-default-features`), providing in-memory AST syntax
 # validation guards for file writes and structural AST surgery (ast_search /
@@ -25,6 +31,13 @@ ast = ["dep:ast-grep-core", "dep:ast-grep-language"]
 [[bin]]
 name = "castor"
 path = "src/main.rs"
+
+# Dev-only: lets integration tests (tests/ dir) enable the crate's own
+# `castor-test-support` seam (TempDirGuard, loopback mock opt-in). Under
+# feature unification this only ever affects test-profile builds, never the
+# shipped binary or a downstream consumer.
+[dev-dependencies]
+castor = { path = ".", features = ["castor-test-support"] }
 
 [dependencies]
 # Optional under the `ast` feature (structural AST surgery tools).

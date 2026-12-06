@@ -34,6 +34,19 @@ use self::web::WebClient;
 use crate::engine::ToolSchema;
 use crate::runner::{ToolError, ToolExecutor, ToolOutcome};
 
+/// Safe wall-clock bounds for a single `bash` tool call (1 s ..= 5 min).
+/// A `timeout_ms` above the cap would let one hung command pin an execution
+/// slot for half an hour; values below the floor are raised so a trivial
+/// command is never killed before it can spawn.
+pub const BASH_TIMEOUT_MS_MIN: u64 = 1_000;
+pub const BASH_TIMEOUT_MS_MAX: u64 = 300_000;
+
+/// Clamp a `bash` `timeout_ms` into [`BASH_TIMEOUT_MS_MIN`,
+/// [`BASH_TIMEOUT_MS_MAX`]].
+pub fn clamp_bash_timeout_ms(ms: u64) -> u64 {
+    ms.clamp(BASH_TIMEOUT_MS_MIN, BASH_TIMEOUT_MS_MAX)
+}
+
 /// The explicit termination tool name.
 ///
 /// `finish` is a *control-flow* tool, not a workspace tool: the session runner
@@ -161,7 +174,7 @@ pub fn builtin_tool_schemas() -> Vec<ToolSchema> {
     let mut schemas = vec![
         ToolSchema {
             name: "read_file".to_string(),
-            description: "Read a file from disk (whole file or 1-based line range; omitting end_line reads up to the default ceiling of 300 lines). Natively extracts text from PDFs and loads images (.png, .jpg, .webp, .gif, .bmp) for visual inspection. Prefer targeted line ranges, ast_search, or search_code over broad whole-file reads or repeated small reads on the same file.".to_string(),
+            description: "Read a file from disk (whole file or 1-based line range; omitting end_line reads up to the default ceiling of 300 lines). Output is byte-budgeted: a long window is cleanly truncated (~10 KiB of numbered lines plus an outline of the unread tail) so it never spills to disk. Natively extracts text from PDFs and loads images (.png, .jpg, .webp, .gif, .bmp) for visual inspection. Prefer targeted line ranges, ast_search, or search_code over broad whole-file reads or repeated small reads on the same file.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -225,12 +238,15 @@ pub fn builtin_tool_schemas() -> Vec<ToolSchema> {
         },
         ToolSchema {
             name: "bash".to_string(),
-            description: "Execute a shell command with process-group isolation and safety validation. Use for builds, test suites, linters, git operations (status/diff/log/commit), Python execution, and external CLIs (e.g. cargo, gh); Do NOT use bash for reading files, text search, or directory listing where native tools exist. Do NOT use it to re-run a file or path operation that a dedicated tool refused: tool denials are binding sandbox decisions, so report the constraint to the Lead Architect / user instead of working around it.".to_string(),
+            // Canonical description from the contract registry
+            // (`crate::contracts::local`): single source of truth for the
+            // shell boundary clause.
+            description: crate::contracts::local::BASH_TOOL_DESCRIPTION.to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "command": { "type": "string", "description": "Shell command line to execute" },
-                    "timeout_ms": { "type": "integer", "description": "Execution timeout in milliseconds (default: 30000)" }
+                    "timeout_ms": { "type": "integer", "description": "Execution timeout in milliseconds (default: 30000; clamped into 1000..=300000)" }
                 },
                 "required": ["command"]
             }),
@@ -329,11 +345,13 @@ impl ToolExecutor for CompositeExecutor {
                     .or(args.get("cmd"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
+                // Clamp into safe bounds so a single hung command can never
+                // pin an execution slot for 30 minutes.
                 let timeout_ms = args
                     .get("timeout_ms")
                     .and_then(|v| v.as_u64())
                     .unwrap_or(30_000);
-                let timeout = Duration::from_millis(timeout_ms);
+                let timeout = Duration::from_millis(clamp_bash_timeout_ms(timeout_ms));
 
                 // The active task cwd (canonicalized by `with_cwd`) is the
                 // child's working directory when set; an unset cwd falls back
@@ -371,70 +389,113 @@ impl ToolExecutor for CompositeExecutor {
                 }
             }
 
-            // AST tools (feature-gated)
+            // AST tools (feature-gated). Tree-sitter parsing is CPU-bound
+            // synchronous work, so it runs on the blocking pool
+            // (`tokio::task::spawn_blocking`) to keep the reactor free.
             #[cfg(feature = "ast")]
             "ast_search" => {
-                let pattern = args.get("pattern").and_then(|v| v.as_str()).unwrap_or("");
-                let lang = args.get("lang").and_then(|v| v.as_str()).unwrap_or("");
-                let path = args.get("path").and_then(|v| v.as_str());
-                match ast::ast_search(&self.workspace_root, pattern, lang, path) {
-                    Ok(matches) => {
+                let pattern = args.get("pattern").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let lang = args.get("lang").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let path = args.get("path").and_then(|v| v.as_str()).map(str::to_string);
+                let root = self.workspace_root.clone();
+                let search = tokio::task::spawn_blocking(move || {
+                    ast::ast_search(&root, &pattern, &lang, path.as_deref())
+                })
+                .await;
+                match search {
+                    Ok(Ok(matches)) => {
                         if matches.is_empty() {
                             Ok(ToolOutcome {
                                 text: "No matches found.".to_string(),
                             })
                         } else {
                             const MAX_AST_MATCH_CHARS: usize = 500;
-                            let lines: Vec<String> = matches
-                                .into_iter()
-                                .map(|m| {
-                                    let text = m.text.trim();
-                                    let snippet = if text.chars().count() > MAX_AST_MATCH_CHARS {
-                                        let mut s: String =
-                                            text.chars().take(MAX_AST_MATCH_CHARS).collect();
-                                        s.push_str(" ... [truncated]");
-                                        s
-                                    } else {
-                                        text.to_string()
-                                    };
-                                    format!("{}:{}: {}", m.file, m.line, snippet)
-                                })
-                                .collect();
+                            let mut lines: Vec<String> = Vec::new();
+                            let mut truncation_notice: Option<String> = None;
+                            for m in matches {
+                                // Sentinel entry appended by `ast_search` when
+                                // the MAX_MATCHES cap was hit: render it as an
+                                // explicit truncation notice instead of a match.
+                                if m.file == ast::TRUNCATED_NOTICE_FILE {
+                                    truncation_notice = Some(format!(
+                                        "[truncated: {} more match(es) not shown; narrow the pattern or path]",
+                                        m.line
+                                    ));
+                                    continue;
+                                }
+                                let text = m.text.trim();
+                                let snippet = if text.chars().count() > MAX_AST_MATCH_CHARS {
+                                    let mut s: String =
+                                        text.chars().take(MAX_AST_MATCH_CHARS).collect();
+                                    s.push_str(" ... [truncated]");
+                                    s
+                                } else {
+                                    text.to_string()
+                                };
+                                lines.push(format!("{}:{}: {}", m.file, m.line, snippet));
+                            }
+                            if let Some(notice) = truncation_notice {
+                                lines.push(notice);
+                            }
                             Ok(ToolOutcome {
                                 text: lines.join("\n"),
                             })
                         }
                     }
-                    Err(e) => Err(ToolError::Execute {
+                    Ok(Err(e)) => Err(ToolError::Execute {
                         name: name.to_string(),
                         message: e.to_string(),
+                    }),
+                    // `spawn_blocking` panicked (or the runtime shut down
+                    // mid-search); surface it as an execute error rather
+                    // than swallowing it.
+                    Err(join_err) => Err(ToolError::Execute {
+                        name: name.to_string(),
+                        message: format!("ast_search task failed: {join_err}"),
                     }),
                 }
             }
 
             #[cfg(feature = "ast")]
             "ast_replace" => {
-                let pattern = args.get("pattern").and_then(|v| v.as_str()).unwrap_or("");
+                let pattern = args.get("pattern").and_then(|v| v.as_str()).unwrap_or("").to_string();
                 let replacement = args
                     .get("replacement")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                let lang = args.get("lang").and_then(|v| v.as_str()).unwrap_or("");
-                let path = args.get("path").and_then(|v| v.as_str());
-
-                match ast::ast_replace(&self.workspace_root, pattern, replacement, lang, path) {
-                    Ok(summary) => Ok(ToolOutcome {
-                        text: format!(
+                    .unwrap_or("")
+                    .to_string();
+                let lang = args.get("lang").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let path = args.get("path").and_then(|v| v.as_str()).map(str::to_string);
+                let root = self.workspace_root.clone();
+                let replace = tokio::task::spawn_blocking(move || {
+                    ast::ast_replace(&root, &pattern, &replacement, &lang, path.as_deref())
+                })
+                .await;
+                match replace {
+                    Ok(Ok(summary)) => {
+                        let mut text = format!(
                             "Replaced {} occurrence(s) across {} file(s) (applied: {}, rolled back: {}).",
                             summary.replacements,
                             summary.files_applied,
                             summary.applied.len(),
                             summary.rolled_back.len()
-                        ),
-                    }),
-                    Err(e) => Err(ToolError::Execute {
+                        );
+                        // Surface per-file IO/parse errors instead of hiding them.
+                        for err in &summary.errors {
+                            text.push_str(&format!("\n[error] {err}"));
+                        }
+                        Ok(ToolOutcome { text })
+                    }
+                    Ok(Err(e)) => Err(ToolError::Execute {
                         name: name.to_string(),
                         message: e.to_string(),
+                    }),
+                    // `spawn_blocking` panicked (or the runtime shut down
+                    // mid-replace); surface it as an execute error rather
+                    // than swallowing it.
+                    Err(join_err) => Err(ToolError::Execute {
+                        name: name.to_string(),
+                        message: format!("ast_replace task failed: {join_err}"),
                     }),
                 }
             }
@@ -530,18 +591,9 @@ impl ToolExecutor for CompositeExecutor {
 mod tests {
     use super::*;
 
-    fn temp_workspace() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "castor_tools_test_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    fn temp_workspace() -> (PathBuf, crate::platform::TempDirGuard) {
+        let guard = crate::platform::TempDirGuard::new("castor_tools_test");
+        (guard.path().to_path_buf(), guard)
     }
 
     /// The `bash` tool schema must carry the boundary clause: the shell is for
@@ -577,7 +629,7 @@ mod tests {
     /// the subdirectory that actually holds the file.
     #[tokio::test]
     async fn with_cwd_rebases_relative_reads() {
-        let ws = temp_workspace();
+        let (ws, _guard) = temp_workspace();
         let sub = ws.join("sub");
         std::fs::create_dir_all(&sub).unwrap();
         std::fs::write(sub.join("marker.txt"), "hello-cwd\n").unwrap();
@@ -612,7 +664,7 @@ mod tests {
 
     #[tokio::test]
     async fn composite_executor_executes_fs_and_bash() {
-        let ws = temp_workspace();
+        let (ws, _guard) = temp_workspace();
         let executor = CompositeExecutor::new(&ws, None).expect("failed to create executor");
 
         // Check schemas list (feature-aware: 9 base (8 workspace + `finish`
@@ -720,7 +772,7 @@ mod tests {
     #[cfg(feature = "ast")]
     #[tokio::test]
     async fn ast_search_truncates_per_match_at_500_chars() {
-        let ws = temp_workspace();
+        let (ws, _guard) = temp_workspace();
         let long_body = "x".repeat(700);
         std::fs::write(
             ws.join("long.rs"),

@@ -208,20 +208,12 @@ impl ChatEngine for ScriptedEngine {
 
 static TMP_RUNNER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-fn tmp_state() -> StateDir {
+fn tmp_state() -> (StateDir, crate::platform::TempDirGuard) {
     let n = TMP_RUNNER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let dir = std::env::temp_dir().join(format!(
-        "castor_runner_{}_{}_{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis(),
-        n
-    ));
-    let state = StateDir::new(&dir);
+    let guard = crate::platform::TempDirGuard::new(&format!("castor_runner_{n}"));
+    let state = StateDir::new(guard.path().to_path_buf());
     let _ = state.ensure();
-    state
+    (state, guard)
 }
 
 fn logger_for(state: &StateDir) -> EventLogger {
@@ -230,7 +222,7 @@ fn logger_for(state: &StateDir) -> EventLogger {
 
 #[tokio::test]
 async fn happy_path_tool_then_final() {
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     let logger = logger_for(&state);
     let recorder = std::sync::Arc::new(CallRecorder::default());
     let engine = RecordingEngine::new(
@@ -290,7 +282,7 @@ async fn happy_path_tool_then_final() {
 
 #[tokio::test]
 async fn image_tool_outcome_attaches_visual_block() {
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     let logger = logger_for(&state);
     let recorder = std::sync::Arc::new(CallRecorder::default());
     let engine = RecordingEngine::new(
@@ -334,7 +326,7 @@ async fn image_tool_outcome_attaches_visual_block() {
 
 #[tokio::test]
 async fn multi_turn_continuation() {
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     let logger = logger_for(&state);
     let recorder = std::sync::Arc::new(CallRecorder::default());
     let engine = RecordingEngine::new(
@@ -372,7 +364,7 @@ async fn multi_turn_continuation() {
 
 #[tokio::test]
 async fn multi_turn_natural_completion_without_turn_budget() {
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     let logger = logger_for(&state);
     let recorder = std::sync::Arc::new(CallRecorder::default());
     // The model keeps calling tools and then produces its final answer naturally.
@@ -406,7 +398,7 @@ async fn multi_turn_natural_completion_without_turn_budget() {
 
 #[tokio::test]
 async fn degenerate_final_triggers_salvage_retry() {
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     let logger = logger_for(&state);
     let recorder = std::sync::Arc::new(CallRecorder::default());
     // Tool call, then an empty final, then a salvage response.
@@ -450,7 +442,7 @@ async fn degenerate_final_triggers_salvage_retry() {
 
 #[tokio::test]
 async fn repeated_identical_tool_call_trips_loop_detection() {
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     let logger = logger_for(&state);
     let recorder = std::sync::Arc::new(CallRecorder::default());
     // The model repeats the identical tool call 4 times.
@@ -497,7 +489,7 @@ async fn repeated_identical_tool_call_trips_loop_detection() {
 
 #[tokio::test]
 async fn tool_error_becomes_a_message_and_loop_continues() {
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     let logger = logger_for(&state);
     let recorder = std::sync::Arc::new(CallRecorder::default());
     // A tool that errors, then a final.
@@ -557,7 +549,7 @@ async fn tool_error_becomes_a_message_and_loop_continues() {
 
 #[tokio::test]
 async fn tool_schemas_are_sent_last() {
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     let logger = logger_for(&state);
     let recorder = std::sync::Arc::new(CallRecorder::default());
     let engine = RecordingEngine::new(vec![comp("Done.", Vec::new())], recorder.clone());
@@ -602,7 +594,7 @@ fn comp_finish(content: &str, finish: &str) -> Completion {
 
 #[tokio::test]
 async fn reasoning_ceiling_on_last_turn_is_not_reclassified_as_cooperative() {
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     let logger = logger_for(&state);
     let recorder = std::sync::Arc::new(CallRecorder::default());
     // Budget of 1: the single loop turn hits the ceiling (turns == budget
@@ -674,7 +666,7 @@ impl ChatEngine for FailAtEngine {
 
 #[tokio::test]
 async fn reasoning_ceiling_salvage_preserves_history_and_writes_report() {
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     let logger = logger_for(&state);
     let recorder = std::sync::Arc::new(CallRecorder::default());
     // Two tool turns (building history), then the model hits its reasoning
@@ -790,7 +782,7 @@ async fn reasoning_ceiling_salvage_preserves_history_and_writes_report() {
 
 #[tokio::test]
 async fn reasoning_ceiling_salvage_executes_tool_call_and_synthesizes() {
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     let logger = logger_for(&state);
     let recorder = std::sync::Arc::new(CallRecorder::default());
     let engine = RecordingEngine::new(
@@ -858,7 +850,7 @@ async fn reasoning_ceiling_salvage_executes_tool_call_and_synthesizes() {
 
 #[tokio::test]
 async fn reasoning_ceiling_salvage_empty_does_not_crash_or_mask() {
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     let logger = logger_for(&state);
     let recorder = std::sync::Arc::new(CallRecorder::default());
     // Tool turn, then ceiling, then a salvage that returns whitespace.
@@ -912,7 +904,7 @@ async fn reasoning_ceiling_salvage_empty_does_not_crash_or_mask() {
 
 #[tokio::test]
 async fn reasoning_ceiling_salvage_error_is_logged_not_propagated() {
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     let logger = logger_for(&state);
     // Tool turn (call 0), ceiling turn (call 1), salvage errors (call 2).
     let engine = FailAtEngine {
@@ -957,7 +949,7 @@ async fn reasoning_ceiling_salvage_error_is_logged_not_propagated() {
 
 #[tokio::test]
 async fn alternating_command_cycle_trips_loop_detector() {
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     let logger = logger_for(&state);
     let recorder = std::sync::Arc::new(CallRecorder::default());
     let cmd1 = r#"{"command":"git status"}"#;
@@ -1019,7 +1011,7 @@ async fn alternating_command_cycle_trips_loop_detector() {
 
 #[tokio::test]
 async fn long_compiler_or_test_sequence_never_trips_false_impasse() {
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     let logger = logger_for(&state);
     let recorder = std::sync::Arc::new(CallRecorder::default());
     // 14 distinct commands (compilation, diagnostics, testing).
@@ -1056,7 +1048,7 @@ async fn long_compiler_or_test_sequence_never_trips_false_impasse() {
 
 #[tokio::test]
 async fn identical_scratch_command_still_trips_loop_detector() {
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     let logger = logger_for(&state);
     let recorder = std::sync::Arc::new(CallRecorder::default());
     // The same .scratch/ command repeated 4 times: the LoopDetector
@@ -1120,7 +1112,7 @@ fn tool_output_spill_below_threshold_returns_unchanged() {
 
 #[test]
 fn tool_output_spill_above_threshold_spills_to_scratch() {
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     let large = "x".repeat(SPILL_THRESHOLD_BYTES + 5000);
     let (pointer, spilled) = spill_tool_output(&large, "call_99", Some(state.root()), None);
     assert!(spilled.is_some());
@@ -1138,15 +1130,8 @@ fn tool_output_spill_above_threshold_spills_to_scratch() {
 
 #[test]
 fn build_workspace_skeleton_is_deterministic_sorted_and_excludes_build_state() {
-    let dir = std::env::temp_dir().join(format!(
-        "castor_skel_{}_{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
+    let _skel_guard = crate::platform::TempDirGuard::new("castor_skel");
+    let dir = _skel_guard.path().to_path_buf();
     // Deliberately create entries in a non-sorted order, including the
     // ignored build-state dirs.
     for name in [
@@ -1221,13 +1206,11 @@ fn build_workspace_skeleton_is_deterministic_sorted_and_excludes_build_state() {
         !after.contains("random_output.mp4") && !after.contains("scratch_note.txt"),
         "arbitrary untracked top-level files must never leak into the skeleton:\n{after}"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn spill_tool_output_respects_custom_threshold() {
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     // A payload that exceeds a *custom* low threshold but is well below the
     // default 8 KiB — proves the caller's `threshold` overrides the default.
     let custom = 100usize;
@@ -1263,7 +1246,7 @@ fn spill_tool_output_respects_custom_threshold() {
 
 #[test]
 fn save_and_load_round_trips_sanitized_non_system_history() {
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     let messages = vec![
         msg("system", "SYS"),
         msg("user", "do the thing"),
@@ -1324,7 +1307,7 @@ fn save_and_load_round_trips_sanitized_non_system_history() {
 
 #[test]
 fn load_messages_absent_file_is_none() {
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     // No messages.json was written for this session id.
     let loaded = load_messages(&state, "never_saved");
     assert!(loaded.is_none(), "absent history must load as None");
@@ -1337,7 +1320,8 @@ fn watermark_within_budget_resumes() {
     // history: 1 message of 400 chars = 100 tokens; new prompt 100 chars = 25.
     // 100 + 25 = 125 <= 900 → resume.
     let history = vec![msg("user", "a".repeat(400))];
-    let mut opts = SessionOptions::with_state(tmp_state());
+    let (state, _guard) = tmp_state();
+    let mut opts = SessionOptions::with_state(state);
     opts.max_context = 1000;
     assert!(
         should_resume(&history, &"b".repeat(100), Some(&opts)),
@@ -1350,7 +1334,8 @@ fn watermark_over_budget_rolls_over() {
     // max_context = 100 → 90% watermark = 90 tokens.
     // history: 400 chars = 100 tokens; new prompt 100 chars = 25 → 125 > 90.
     let history = vec![msg("user", "a".repeat(400))];
-    let mut opts = SessionOptions::with_state(tmp_state());
+    let (state, _guard) = tmp_state();
+    let mut opts = SessionOptions::with_state(state);
     opts.max_context = 100;
     assert!(
         !should_resume(&history, &"b".repeat(100), Some(&opts)),
@@ -1362,7 +1347,8 @@ fn watermark_over_budget_rolls_over() {
 fn watermark_disabled_when_max_context_zero() {
     // max_context = 0 is the default (disabled): any history resumes.
     let history = vec![msg("user", "a".repeat(1_000_000))];
-    let opts = SessionOptions::with_state(tmp_state());
+    let (state, _guard) = tmp_state();
+    let opts = SessionOptions::with_state(state);
     assert_eq!(opts.max_context, 0, "default must be disabled (0)");
     assert!(
         should_resume(&history, "prompt", Some(&opts)),
@@ -1382,7 +1368,7 @@ fn watermark_disabled_when_no_options() {
 
 #[tokio::test]
 async fn second_dispatch_resumes_prior_history() {
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     let sid = "resume_session";
 
     // First dispatch: one tool turn + a final. Persists history at the end.
@@ -1459,7 +1445,7 @@ async fn second_dispatch_resumes_prior_history() {
 
 #[tokio::test]
 async fn second_dispatch_rolls_over_when_over_watermark() {
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     let sid = "rollover_session";
 
     // First dispatch builds a large history (a 4000-char tool output).
@@ -1486,14 +1472,19 @@ async fn second_dispatch_rolls_over_when_over_watermark() {
     .await
     .unwrap();
 
-    // Second dispatch with a tiny max_context → history exceeds 90% →
-    // roll over to a fresh [system, user] (no prior history resumed).
+    // Second dispatch with a max_context the corrected `history_tokens`
+    // (content + tool_calls + the 512-token system-prompt/schema baseline)
+    // exceeds at the 90% resume watermark → roll over to a fresh
+    // [system, user] (no prior history resumed). The prior history here is
+    // ~1,450 corrected tokens (4,000-char tool output + tool-call framing +
+    // baseline), so a 1,000-token budget (90% watermark = 900) rolls over;
+    // the old content-only chars/4 count (~1,050) would have been marginal.
     let logger2 = EventLogger::new(&state, sid);
     let recorder2 = std::sync::Arc::new(CallRecorder::default());
     let engine2 = RecordingEngine::new(vec![comp("Second done.", Vec::new())], recorder2.clone());
     let executor2 = MockExecutor::new(Vec::new());
     let mut opts2 = SessionOptions::with_state(state.clone());
-    opts2.max_context = 100; // 90% = 90 tokens; prior history ~1000+ tokens
+    opts2.max_context = 1_000; // 90% = 900 tokens; prior history ~1,450 corrected tokens
 
     let res2 = run_session(
         &engine2,
@@ -1508,13 +1499,11 @@ async fn second_dispatch_rolls_over_when_over_watermark() {
     .unwrap();
     assert_eq!(res2.status, "completed");
 
-    // Rollover: the first engine call must be exactly [system, user].
+    // Rollover: the first engine call carries the fresh [system, user] pair
+    // (the prior history is NOT resumed) plus the ceiling directive that
+    // lands the completion within the tiny budget.
     let first_call = &recorder2.calls.lock().await[0].messages;
-    assert_eq!(
-        first_call.len(),
-        2,
-        "rollover must start fresh [system, user]; got {first_call:?}"
-    );
+    assert_eq!(first_call.len(), 2, "rollover starts fresh [system, user]");
     assert_eq!(first_call[0].role, "system");
     assert_eq!(first_call[1].role, "user");
     // Over the resume ceiling, the fresh user prompt is prepended with the
@@ -1655,7 +1644,7 @@ fn last_msg(messages: &[Message]) -> &str {
 /// is called exactly once.
 #[tokio::test]
 async fn watchdog_disabled_returns_first_completion_untouched() {
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     let logger = logger_for(&state);
     let engine = EffortRecordingEngine {
         responses: tokio::sync::Mutex::new(vec![stall_comp(999_999), ok_comp()].into()),
@@ -1682,7 +1671,7 @@ async fn watchdog_disabled_returns_first_completion_untouched() {
 /// budget nudge appended at the tail — preserving the KV prefix cache.
 #[tokio::test]
 async fn watchdog_reasoning_budget_retry_preserves_prefix_and_effort() {
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     let logger = logger_for(&state);
     let engine = EffortRecordingEngine {
         responses: tokio::sync::Mutex::new(vec![stall_comp(20_000), ok_comp()].into()),
@@ -1729,7 +1718,7 @@ async fn watchdog_reasoning_budget_retry_preserves_prefix_and_effort() {
 /// exactly once.
 #[tokio::test]
 async fn watchdog_below_budget_does_not_retry() {
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     let logger = logger_for(&state);
     let engine = EffortRecordingEngine {
         responses: tokio::sync::Mutex::new(vec![stall_comp(100)].into()),
@@ -1754,7 +1743,7 @@ async fn watchdog_below_budget_does_not_retry() {
 /// cache.
 #[tokio::test]
 async fn watchdog_timeout_retry_preserves_prefix_and_effort() {
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     let logger = logger_for(&state);
     // First call hangs longer than the 1s ceiling; the retry returns
     // promptly.
@@ -1863,7 +1852,7 @@ async fn watchdog_repetition_loop_retry_preserves_prefix_and_effort() {
         }
     }
 
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     let logger = logger_for(&state);
     let engine = LoopThenOkEngine {
         efforts: tokio::sync::Mutex::new(Vec::new()),
@@ -1912,7 +1901,7 @@ async fn watchdog_repetition_loop_persistent_failure_does_not_infinite_loop() {
         }
     }
 
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     let logger = logger_for(&state);
     let engine = AlwaysLoopEngine {
         calls: std::sync::atomic::AtomicUsize::new(0),
@@ -1930,7 +1919,7 @@ async fn watchdog_repetition_loop_persistent_failure_does_not_infinite_loop() {
 
 #[tokio::test]
 async fn in_flight_context_ceiling_disables_tools_and_lands_final() {
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     let state_root = state.root().to_path_buf();
     let logger = logger_for(&state);
 
@@ -1997,7 +1986,7 @@ async fn in_flight_context_ceiling_disables_tools_and_lands_final() {
 
 #[tokio::test]
 async fn in_flight_context_ceiling_uses_engine_prompt_tokens() {
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     let state_root = state.root().to_path_buf();
     let logger = logger_for(&state);
 
@@ -2054,7 +2043,7 @@ async fn in_flight_context_ceiling_uses_engine_prompt_tokens() {
 
 #[tokio::test]
 async fn in_flight_context_ceiling_blocks_slipped_tool_calls() {
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     let state_root = state.root().to_path_buf();
     let logger = logger_for(&state);
 
@@ -2104,7 +2093,7 @@ async fn in_flight_context_ceiling_preserves_effort_and_falls_back_on_length() {
     // Part A: Initial 90% ceiling call keeps the original reasoning effort
     // (0 KV invalidation) when it produces a valid response.
     for configured in [Some("xhigh"), Some("high"), Some("medium")] {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let state_root = state.root().to_path_buf();
         let logger = logger_for(&state);
 
@@ -2155,7 +2144,7 @@ async fn in_flight_context_ceiling_preserves_effort_and_falls_back_on_length() {
     // Part B: If the ceiling call at original `xhigh` effort returns empty
     // `length`, the empty assistant message is popped and retried once with
     // `Some("low")`.
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     let state_root = state.root().to_path_buf();
     let logger = logger_for(&state);
 
@@ -2225,7 +2214,7 @@ async fn in_flight_context_ceiling_preserves_effort_and_falls_back_on_length() {
 
 #[tokio::test]
 async fn in_flight_context_ceiling_reasoning_exhausted_not_completed() {
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     let state_root = state.root().to_path_buf();
     let logger = logger_for(&state);
 
@@ -2291,7 +2280,7 @@ async fn in_flight_context_ceiling_reasoning_exhausted_not_completed() {
     let _ = std::fs::remove_dir_all(&state_root);
 
     // When already `Some("low")`, no redundant retry is issued.
-    let state_low = tmp_state();
+    let (state_low, _guard) = tmp_state();
     let state_low_root = state_low.root().to_path_buf();
     let logger_low = logger_for(&state_low);
     let engine_low = EffortRecordingEngine {
@@ -2324,7 +2313,7 @@ async fn in_flight_context_ceiling_reasoning_exhausted_not_completed() {
 
 #[tokio::test]
 async fn tier1_observation_masking_at_85_percent_keeps_running_without_ceiling() {
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     let state_root = state.root().to_path_buf();
     let logger = logger_for(&state);
 
@@ -2423,7 +2412,7 @@ async fn tier1_observation_masking_at_85_percent_keeps_running_without_ceiling()
 /// 1_200 watermark, below the new 1_700 watermark — no mask, no compaction.
 #[tokio::test]
 async fn tier1_observation_mask_does_not_fire_between_65_and_80_percent() {
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     let state_root = state.root().to_path_buf();
     let logger = logger_for(&state);
 
@@ -2503,7 +2492,7 @@ async fn tier1_observation_mask_does_not_fire_between_65_and_80_percent() {
 
 #[tokio::test]
 async fn tier2_in_flight_compaction_at_85_percent_runs_up_to_twice_and_continues() {
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     let state_root = state.root().to_path_buf();
     let logger = logger_for(&state);
 
@@ -2686,7 +2675,7 @@ async fn sse_retry_is_bounded_by_turn_timeout() {
         }
     }
 
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     let logger = logger_for(&state);
     let mut opts = SessionOptions::with_state(state.clone());
     opts.turn_timeout_secs = Some(1);

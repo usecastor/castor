@@ -51,7 +51,7 @@ Or install globally / build from source:
 ```bash
 # Global npm CLI
 npm install -g mcp-castor
-castor install --client all
+castor install --client all        # add --rules to sync canonical CLAUDE.md / GEMINI.md
 
 # From source (Rust 2024, Node 22+ for npm shim)
 cargo build --release
@@ -60,12 +60,14 @@ cargo build --release
 Verify your local engine and ask your agent to use Castor:
 
 ```bash
-castor server status   # probes 127.0.0.1:18020/v1 automatically
+castor server status    # probes 127.0.0.1:18020/v1 automatically
+castor contracts        # audit every Cloud-/Local-facing LLM contract
+castor contracts --check  # fail on doc/contract drift (CI gate)
 ```
 
 > *"Refactor the auth middleware to use JWT and verify with `cargo test` using castor."*
 
-Castor speaks one wire contract: **any OpenAI-compatible `/v1/chat/completions` endpoint** with SSE streaming, a top-level `reasoning_effort` field, universal `/health` + `/v1/models` discovery, and the OpenAI `json_schema` DGI probe. There are zero hardcoded backend switches — Strata, Seppia, llama.cpp, vLLM, SGLang, Ollama, or any other OpenAI-compatible API all work identically.
+Castor speaks one wire contract: **any OpenAI-compatible `/v1/chat/completions` endpoint** with SSE streaming, a top-level `reasoning_effort` field, universal `/health` + `/v1/models` discovery, exact Strata token counting via `POST /v1/messages/count_tokens`, and a single-forward-pass 1-token logit DGI probe (binary ADMIT/REJECT). There are zero hardcoded backend switches — Strata, Seppia, llama.cpp, vLLM, SGLang, Ollama, or any other OpenAI-compatible API all work identically.
 
 Point Castor at your engine in a single flat `~/.castor/config.json` (`#[serde(deny_unknown_fields)]` — unknown keys fail fast):
 

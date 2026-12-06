@@ -91,25 +91,57 @@ mod tests {
     use super::super::tests::tmp_state;
     use super::*;
     use serde_json::Value;
+    use tracing_subscriber::fmt::MakeWriter;
 
+    /// Exercise the JSONL sink plumbing directly instead of through
+    /// `init_tracing`: the real `init_tracing` installs the *process-global*
+    /// default tracing subscriber, which cannot be uninstalled — under the
+    /// parallel test harness every other test's `tracing::*` events (rmcp,
+    /// dgi, runner) would then be appended to this test's ledger for the
+    /// lifetime of the process, and the guard's `remove_dir_all` races those
+    /// writers on Windows, leaking the temp dir. The sink itself (open,
+    /// append, create-parents, no-op degradation) is what needs coverage.
     #[test]
-    fn init_tracing_writes_json_line_to_file_sink() {
-        let state = tmp_state();
-        init_tracing(&state).expect("init_tracing");
-        tracing::info!(target: "castor.telemetry", hello = "world", "telemetry line");
+    fn file_sink_appends_json_lines_and_creates_parents() {
+        let (state, _guard) = tmp_state();
+        let events = state.join("telemetry/nested/events.jsonl");
+        let sink = FileSink {
+            path: events.clone(),
+        };
+        use std::io::Write;
+        let mut w = sink.make_writer();
+        w.write_all(b"{\"level\":\"INFO\",\"message\":\"line one\"}
+")
+            .expect("write line one");
+        w.write_all(b"{\"level\":\"WARN\",\"message\":\"line two\"}
+")
+            .expect("write line two");
+        w.flush().expect("flush");
 
-        let events = state.join("telemetry/events.jsonl");
         let raw = fs::read_to_string(&events).expect("events.jsonl exists");
-        let line = raw.lines().find(|l| !l.trim().is_empty()).expect("a line");
-        let v: Value = serde_json::from_str(line).expect("valid JSON line");
+        let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
+        assert_eq!(lines.len(), 2, "both lines must be appended, got {lines:?}");
+        let v: Value = serde_json::from_str(lines[0]).expect("valid JSON line");
         assert_eq!(v.get("level").and_then(|x| x.as_str()), Some("INFO"));
-        assert_eq!(
-            v.get("fields")
-                .and_then(|f| f.get("hello"))
-                .and_then(|x| x.as_str()),
-            Some("world")
-        );
-        assert!(v.get("timestamp").is_some());
-        let _ = fs::remove_dir_all(&state);
+        assert_eq!(v.get("message").and_then(|x| x.as_str()), Some("line one"));
+    }
+
+    /// A sink pointed at an unwritable location degrades to a no-op writer
+    /// instead of panicking — telemetry must never break the inference path.
+    #[test]
+    fn file_sink_degrades_to_noop_when_unwritable() {
+        let (state, _guard) = tmp_state();
+        // A path whose parent is an existing *file*, not a directory:
+        // `create_dir_all` fails and the open must fail too.
+        let blocker = state.join("blocker");
+        fs::write(&blocker, b"not a dir").expect("write blocker");
+        let sink = FileSink {
+            path: blocker.join("sub").join("events.jsonl"),
+        };
+        use std::io::Write;
+        let mut w = sink.make_writer();
+        let res = w.write_all(b"should be discarded");
+        assert!(res.is_ok(), "no-op writer must swallow writes");
+        assert!(!state.join("blocker/sub").exists(), "no dir must be created");
     }
 }

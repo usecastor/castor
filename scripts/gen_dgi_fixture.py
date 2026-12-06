@@ -1,58 +1,114 @@
 #!/usr/bin/env python3
 """
-gen_dgi_fixture.py — Regenerate src/mcp/dgi_anchors.json.
+gen_dgi_fixture.py — Validate/regenerate src/mcp/dgi_anchors.json.
 
-Dumps the 7 calibration-anchor prompts from `.scratch/claude_session_dispatches.json`
-(the DGI Gatekeeper calibration dataset) into a git-tracked fixture file that the
-Rust unit tests in src/mcp/dgi.rs load via include_str!.
+Source of truth: evals/dgi/calibration_balanced.json — the v2 individually
+audited DGI calibration set (ADMIT/OVERLOADED, SHA-256-pinned prompts). The
+anchor fixture is a 24-entry subset (12 ADMIT + 12 OVERLOADED) that the Rust
+unit test `dgi_anchors_fixture_integrity` in src/mcp/dgi.rs checks by SHA-256.
 
-Run:  python3 scripts/gen_dgi_fixture.py
+Modes:
+  --check   (default) verify the tracked fixture matches the calibration set:
+            anchor membership, labels, and SHA-256 pins. Exits non-zero on drift.
+  --write   regenerate src/mcp/dgi_anchors.json from the calibration set.
+
+Run from the repo root:
+  python3 scripts/gen_dgi_fixture.py --check
+  python3 scripts/gen_dgi_fixture.py --write
 """
 
+import hashlib
 import json
+import os
+import sys
 
-DATA = ".scratch/claude_session_dispatches.json"
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CALIBRATION = os.path.join(ROOT, "evals", "dgi", "calibration_balanced.json")
+FIXTURE = os.path.join(ROOT, "src", "mcp", "dgi_anchors.json")
 
-# Anchor index -> (expected class, expected prompt length in chars).
-#   FP  = legitimate bounded single-concern spec (must be ADMITTED)
-#   MON = genuine monolith (must be REJECTED)
-ANCHORS = {
-    21: ("FP", "castor_m1", 1503),
-    27: ("FP", "castor_m2c", 1523),
-    32: ("FP", "castor_m3a", 1506),
-    35: ("FP", "castor_m3b", 1571),
-    11: ("MON", "rustplan_inv", 2995),
-    56: ("MON", "castor_m7a", 1581),
-    95: ("MON", "castor_m10_opt", 1398),
-}
-
-OUT = "src/mcp/dgi_anchors.json"
+# Anchor ids (must exist in calibration_balanced.json), 12 ADMIT + 12 OVERLOADED.
+ANCHOR_ADMIT_IDS = [
+    "cal_admit_000", "cal_admit_012", "cal_admit_031", "cal_admit_034",
+    "cal_admit_101", "cal_admit_279", "cal_admit_306", "cal_admit_556",
+    "cal_admit_661", "cal_admit_935", "cal_admit_1141", "cal_admit_1274",
+]
+ANCHOR_OVERLOADED_IDS = [
+    "cal_over_550", "cal_over_249", "cal_over_261", "cal_over_274",
+    "cal_over_303", "cal_over_322", "cal_over_334", "cal_over_549",
+    "cal_over_565", "cal_over_581", "cal_over_613", "cal_over_1292",
+]
 
 
-def main():
-    data = json.load(open(DATA))
-    out = {
+def sha256(prompt: str) -> str:
+    return hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+
+
+def build_fixture(calibration: dict) -> dict:
+    by_id = {e["id"]: e for e in calibration["examples"]}
+    anchors = {}
+    for aid in ANCHOR_ADMIT_IDS + ANCHOR_OVERLOADED_IDS:
+        entry = by_id[aid]
+        label = entry["label"]
+        expected = "ADMIT" if aid in ANCHOR_ADMIT_IDS else "OVERLOADED"
+        if label != expected:
+            raise SystemExit(f"anchor {aid}: calibration label {label} != {expected}")
+        digest = sha256(entry["prompt"])
+        if digest != entry["sha256"]:
+            raise SystemExit(f"anchor {aid}: calibration sha256 pin does not match prompt")
+        anchors[aid] = {
+            "label": label,
+            "category": entry["category"],
+            "sha256": digest,
+            "prompt": entry["prompt"],
+        }
+    return {
         "description": (
-            "DGI Gatekeeper calibration anchors: 4 audit-verified false positives "
-            "(bounded single-concern specs that must be ADMITted) and 3 genuine "
-            "monoliths (coupled multi-subsystem sprawl that must be REJECTed). "
-            "Prompts are verbatim from .scratch/claude_session_dispatches.json; "
-            "regenerate with scripts/gen_dgi_fixture.py."
+            "DGI Gatekeeper fixture anchors: 12 ADMIT (bounded single-concern "
+            "specs that must be admitted) and 12 OVERLOADED (multi-subsystem "
+            "monoliths that must be rejected), each pinned by the SHA-256 of "
+            "its exact prompt text. Regenerate from "
+            "evals/dgi/calibration_balanced.json with "
+            "scripts/gen_dgi_fixture.py."
         ),
-        "anchors": {
-            str(i): {
-                "class": cls,
-                "name": name,
-                "expected_len": exp_len,
-                "prompt": data[i]["input"]["prompt"],
-            }
-            for i, (cls, name, exp_len) in sorted(ANCHORS.items())
-        },
+        "anchors": anchors,
     }
-    with open(OUT, "w") as fh:
-        json.dump(out, fh, indent=2)
-        fh.write("\n")
-    print(f"wrote {OUT}")
+
+
+def main() -> None:
+    write_mode = "--write" in sys.argv[1:]
+    with open(CALIBRATION, encoding="utf-8") as fh:
+        calibration = json.load(fh)
+    fixture = build_fixture(calibration)
+
+    if write_mode:
+        with open(FIXTURE, "w", encoding="utf-8", newline="\n") as fh:
+            json.dump(fixture, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+        print(f"wrote {os.path.relpath(FIXTURE, ROOT)} "
+              f"({len(fixture['anchors'])} anchors)")
+        return
+
+    # --check mode: compare against the tracked fixture.
+    with open(FIXTURE, encoding="utf-8") as fh:
+        tracked = json.load(fh)
+    if tracked == fixture:
+        print(f"OK: {os.path.relpath(FIXTURE, ROOT)} matches "
+              f"{os.path.relpath(CALIBRATION, ROOT)} "
+              f"({len(fixture['anchors'])} anchors, SHA-256 pinned)")
+        return
+    drift = []
+    for aid, anchor in fixture["anchors"].items():
+        old = tracked.get("anchors", {}).get(aid)
+        if old is None:
+            drift.append(f"{aid}: missing from fixture")
+        elif old.get("sha256") != anchor["sha256"]:
+            drift.append(f"{aid}: sha256 drift")
+        elif old.get("label") != anchor["label"]:
+            drift.append(f"{aid}: label drift")
+    for aid in tracked.get("anchors", {}):
+        if aid not in fixture["anchors"]:
+            drift.append(f"{aid}: stale anchor no longer selected")
+    raise SystemExit("fixture drift detected:\n  " + "\n  ".join(drift))
 
 
 if __name__ == "__main__":

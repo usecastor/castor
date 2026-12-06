@@ -205,6 +205,14 @@ pub struct SessionOptions {
     /// to disk (keeping only a head/tail preview in the conversation).
     /// `None` means "use the default" ([`SPILL_THRESHOLD_BYTES`] = 8192).
     pub tool_spill_bytes: Option<usize>,
+    /// The dispatch-supplied verification command (from
+    /// `CoworkerParams::test_command`). When set, the post-mutation
+    /// verification latch counts *this exact command* as the verification
+    /// gate (a different `bash` invocation no longer disarms the unverified
+    /// flag), and the verification nudge names the command explicitly.
+    /// `None` keeps the historical behavior: any `bash` call disarms the
+    /// latch.
+    pub test_command: Option<String>,
 }
 
 impl SessionOptions {
@@ -220,6 +228,7 @@ impl SessionOptions {
             turn_timeout_secs: None,
             max_turn_reasoning_tokens: None,
             tool_spill_bytes: None,
+            test_command: None,
         }
     }
 
@@ -235,6 +244,7 @@ impl SessionOptions {
             turn_timeout_secs: None,
             max_turn_reasoning_tokens: None,
             tool_spill_bytes: None,
+            test_command: None,
         }
     }
 

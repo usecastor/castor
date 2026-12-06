@@ -8,6 +8,11 @@
 //! terminate the engine even when no child handle survived in-process. Whether
 //! the engine is managed is determined strictly by whether a `launch_command`
 //! is configured — never by an engine product name.
+//!
+//! Stop is death-verified: a `stop_command` that exits 0 never removes
+//! `engine.pid` by itself — the recorded pid tree must be confirmed dead (or
+//! the loopback canary confirmed unresponsive after a port-owner kill) before
+//! the ownership record is cleared.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -52,6 +57,8 @@ pub enum LifecycleError {
     HealLockHeld { pid: u32 },
     #[error("engine did not become healthy within {secs}s: {detail}")]
     BootTimeout { secs: u64, detail: String },
+    #[error("launch command exited before the engine became healthy: {detail}")]
+    LaunchExitedEarly { detail: String },
     #[error("no launch_command configured")]
     NoLaunchCommand,
     #[error("engine readiness failed: {0}")]
@@ -68,8 +75,9 @@ struct PidRecord {
     pid: u32,
     /// True when the launcher is the direct process (no intermediate shell),
     /// so on Unix `pid` is its own process-group id and the whole group can
-    /// be signalled with `kill(-pid)`.
-    #[allow(dead_code)]
+    /// be signalled with `kill(-pid)`. Unix-only: Windows signals trees via
+    /// `taskkill /T`, never process groups.
+    #[cfg(unix)]
     own_group: bool,
 }
 
@@ -129,18 +137,26 @@ impl EngineLifecycle {
         let raw = std::fs::read_to_string(self.pid_path()).ok()?;
         let value: Value = serde_json::from_str(raw.trim()).ok()?;
         let pid = value.get("pid")?.as_u64()? as u32;
+        #[cfg(unix)]
         let own_group = value
             .get("own_group")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        Some(PidRecord { pid, own_group })
+        Some(PidRecord {
+            pid,
+            #[cfg(unix)]
+            own_group,
+        })
     }
 
     fn write_pid_record(&self, pid: u32, own_group: bool) -> std::io::Result<()> {
-        std::fs::write(
-            self.pid_path(),
-            serde_json::json!({"pid": pid, "own_group": own_group}).to_string(),
-        )
+        #[cfg(unix)]
+        let record = serde_json::json!({"pid": pid, "own_group": own_group});
+        #[cfg(not(unix))]
+        let _ = own_group;
+        #[cfg(not(unix))]
+        let record = serde_json::json!({"pid": pid});
+        std::fs::write(self.pid_path(), record.to_string())
     }
 
     fn remove_pid_record(&self) {
@@ -157,9 +173,27 @@ impl EngineLifecycle {
         self.readiness().await.is_ok()
     }
 
-    fn canary_models_url(&self) -> String {
-        api_url(&self.config, "models")
-            .unwrap_or_else(|_| format!("http://127.0.0.1:{}/v1/models", self.config.ports.engine))
+    /// The models endpoint for the canary. Returns `None` when the
+    /// configured `base_url` is invalid or unset — the caller must treat that
+    /// as "no model confirmed" instead of silently probing the loopback port,
+    /// which would answer for a *different* engine than the configured one.
+    fn canary_models_url(&self) -> Option<String> {
+        // Resolve exactly like `readiness`/`engine_serves_model`: an unset or
+        // invalid `base_url` falls back to the configured loopback engine
+        // port. Port 0 (unset) means there is no endpoint to probe at all.
+        match api_url(&self.config, "models") {
+            Ok(url) => Some(url),
+            Err(_) => {
+                if self.config.ports.engine == 0 {
+                    None
+                } else {
+                    Some(format!(
+                        "http://127.0.0.1:{}/v1/models",
+                        self.config.ports.engine
+                    ))
+                }
+            }
+        }
     }
 
     /// The model id validated by the canary: the auto-bound model when
@@ -176,7 +210,10 @@ impl EngineLifecycle {
             None => true,
             Some(m) => m.is_empty() || m == "auto",
         };
-        let url = self.canary_models_url();
+        // An invalid/unset `base_url` means no model endpoint exists to
+        // probe: never fall back to the loopback port, which may answer for a
+        // different engine than the configured one.
+        let url = self.canary_models_url()?;
         let mut req = self.client.get(&url);
         if let Some(key) = &self.config.api_key {
             req = req.bearer_auth(key);
@@ -374,7 +411,7 @@ impl EngineLifecycle {
             // after this process exits so its output is never observed as EOF.
             // Clearing `HANDLE_FLAG_INHERIT` on the std handles severs that
             // leak; the child's explicit redirects above stay inheritable.
-            clear_std_handle_inherit();
+            crate::platform::clear_std_handle_inherit();
         }
         #[cfg(unix)]
         c.process_group(0);
@@ -385,7 +422,8 @@ impl EngineLifecycle {
         // Record ownership so any later invocation (including this one after
         // the spawning process exits) can terminate the tree via `engine.pid`.
         // On Unix the direct child is its own process group, so `pid` doubles
-        // as the group id for `kill(-pid)`.
+        // as the group id for `kill(-pid)`; the flag is only meaningful on
+        // Unix and is not persisted elsewhere.
         #[cfg(unix)]
         let own_group = true;
         #[cfg(not(unix))]
@@ -415,11 +453,10 @@ impl EngineLifecycle {
                     format!("launch command exited early: {detail}")
                 };
                 *self.child.lock().await = None;
+                // The launcher died; the pid record is stale. Clear it so a
+                // later `stop` never targets a recycled pid.
                 self.remove_pid_record();
-                return Err(LifecycleError::BootTimeout {
-                    secs: self.boot_timeout.as_secs(),
-                    detail,
-                });
+                return Err(LifecycleError::LaunchExitedEarly { detail });
             }
             if tokio::time::Instant::now() >= deadline {
                 // Surface the engine's own evidence: the boot-timeout message
@@ -435,6 +472,10 @@ impl EngineLifecycle {
                     (None, Some(probe)) => probe.to_string(),
                     (None, None) => "no engine log captured".to_string(),
                 };
+                // Kill the timed-out engine tree, but keep `engine.pid` on
+                // disk until the kill is verified: `kill_recorded_tree` only
+                // removes the record after confirming death, so a failed kill
+                // leaves ownership recoverable by a later `stop`.
                 let _ = self.kill_child().await;
                 return Err(LifecycleError::BootTimeout {
                     secs: self.boot_timeout.as_secs(),
@@ -469,9 +510,14 @@ impl EngineLifecycle {
     }
 
     async fn heal_inner(&self) -> Result<(), LifecycleError> {
-        self.wedge.reset()?;
         self.stop().await?;
-        self.boot().await
+        self.boot().await?;
+        // Reset the wedge counter ONLY after a successful stop+boot cycle:
+        // a failed heal must leave the accumulated count intact so the next
+        // failed dispatch still trips the threshold instead of restarting
+        // from zero.
+        self.wedge.reset()?;
+        Ok(())
     }
 
     pub(crate) fn shell_command(cmd: &str) -> Command {
@@ -500,6 +546,29 @@ impl EngineLifecycle {
     async fn stop_inner(&self) -> Result<(), LifecycleError> {
         if let Some(cmd) = &self.config.stop_command {
             self.run_stop_command(cmd).await?;
+            // A `stop_command` exiting 0 is not proof of death: it may kill
+            // only one member of the engine tree (e.g. `taskkill /IM` on the
+            // wrong process name) while the recorded wrapper/engine pid or a
+            // squatter on the loopback port survives. Verify before clearing
+            // the ownership record; fall through to the recorded-tree kill
+            // when the recorded pid is still alive.
+            if let Some(rec) = self.read_pid_record()
+                && crate::platform::pid_alive(rec.pid)
+            {
+                return self.kill_recorded_tree().await;
+            }
+            if self.canary().await {
+                // The loopback canary still answers: an engine (possibly not
+                // the recorded pid) owns the port. Terminate the port-owning
+                // tree when there is a record to fall back on.
+                if let Some(rec) = self.read_pid_record() {
+                    return self.kill_port_owner(rec.pid).await;
+                }
+                return Err(LifecycleError::Stop(
+                    "stop command succeeded but the engine is still healthy; no engine.pid to kill"
+                        .into(),
+                ));
+            }
             self.remove_pid_record();
             return Ok(());
         }
@@ -525,6 +594,82 @@ impl EngineLifecycle {
             )));
         }
         Ok(())
+    }
+
+    /// When the recorded pid is already dead but the loopback canary still
+    /// answers, terminate the process owning the engine port (Windows: the
+    /// `netstat`-discovered pid tree). Removes the pid record only once the
+    /// port stops answering. The `recorded_pid` argument guards against
+    /// recycled-pid squatters: the discovered owner must differ from both the
+    /// recorded pid and this process.
+    #[cfg(windows)]
+    async fn kill_port_owner(&self, recorded_pid: u32) -> Result<(), LifecycleError> {
+        let port = self.config.ports.engine;
+        if port == 0 {
+            return Err(LifecycleError::Stop(
+                "engine still healthy but ports.engine is unset; cannot identify the port owner"
+                    .into(),
+            ));
+        }
+        let out = tokio::process::Command::new("netstat")
+            .args(["-ano", "-p", "TCP"])
+            .output()
+            .await
+            .map_err(|e| LifecycleError::Stop(format!("netstat failed: {e}")))?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let suffix = format!(":{port}");
+        let mut owner_pid: Option<u32> = None;
+        for line in text.lines() {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() < 5 {
+                continue;
+            }
+            let local = cols[1];
+            let state = cols[cols.len() - 2];
+            let pid_col = cols[cols.len() - 1];
+            if !local.ends_with(&suffix) || !state.eq_ignore_ascii_case("LISTENING") {
+                continue;
+            }
+            if let Ok(p) = pid_col.parse::<u32>()
+                && p != std::process::id()
+                && p != recorded_pid
+            {
+                owner_pid = Some(p);
+                break;
+            }
+        }
+        let Some(pid) = owner_pid else {
+            return Err(LifecycleError::Stop(format!(
+                "engine still healthy on port {port} but no owning pid was found"
+            )));
+        };
+        let _ = tokio::process::Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &pid.to_string()])
+            .status()
+            .await;
+        let deadline = tokio::time::Instant::now() + STOP_VERIFY_TIMEOUT;
+        while tokio::time::Instant::now() < deadline {
+            if !self.canary().await {
+                self.remove_pid_record();
+                return Ok(());
+            }
+            tokio::time::sleep(BOOT_POLL).await;
+        }
+        Err(LifecycleError::Stop(format!(
+            "port-owner pid {pid} still serving the engine on port {port} after kill"
+        )))
+    }
+
+    #[cfg(not(windows))]
+    async fn kill_port_owner(&self, _recorded_pid: u32) -> Result<(), LifecycleError> {
+        // Unix: `kill_recorded_tree` already signals the recorded process
+        // group. A live canary with a dead recorded pid means the engine was
+        // launched outside Castor's ownership — refuse to guess rather than
+        // killing an unrelated process.
+        Err(LifecycleError::Stop(
+            "engine still healthy but the recorded pid is dead; engine was launched outside castor ownership"
+                .into(),
+        ))
     }
 
     /// Terminate the recorded process tree, verify it is gone, and clear the
@@ -607,43 +752,13 @@ impl EngineLifecycle {
         )))
     }
 
-    /// Kill any in-process child (best effort, used on boot failure paths).
-    #[allow(dead_code)]
+    /// Kill the recorded engine tree (best effort, used on boot failure
+    /// paths). No-op when no ownership record exists.
     async fn kill_child(&self) -> Result<(), LifecycleError> {
         if self.read_pid_record().is_some() {
             return self.kill_recorded_tree().await;
         }
         Ok(())
-    }
-}
-
-/// Clear `HANDLE_FLAG_INHERIT` on this process's std handles (Windows only).
-///
-/// `CreateProcessW` with `bInheritHandles = TRUE` (what `std::process` uses on
-/// Windows) passes every handle whose inherit flag is set into the child. The
-/// process's std handles are inheritable by default, so a detached engine
-/// spawned by `castor server start` would otherwise inherit the caller's
-/// piped stdout/stderr write-ends and keep them open after the CLI exits —
-/// the caller then blocks forever waiting for pipe EOF. Clearing the flag
-/// here does not affect the child's explicit `Stdio::null()` / log-file
-/// redirects, which the child receives through its own startup info.
-#[cfg(windows)]
-fn clear_std_handle_inherit() {
-    use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation};
-    use windows_sys::Win32::System::Console::{
-        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
-    };
-    for handle in [
-        unsafe { GetStdHandle(STD_INPUT_HANDLE) },
-        unsafe { GetStdHandle(STD_OUTPUT_HANDLE) },
-        unsafe { GetStdHandle(STD_ERROR_HANDLE) },
-    ] {
-        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
-            continue;
-        }
-        unsafe {
-            SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
-        }
     }
 }
 
@@ -802,15 +917,31 @@ pub(crate) async fn readiness(
     if let Some(key) = &config.api_key {
         request = request.bearer_auth(key);
     }
-    let response = request
-        .send()
-        .await
-        .map_err(|e| format!("connection to {url} failed: {e}"))?;
+    // A transport failure on the models probe must preserve the accumulated
+    // health evidence in the error message (never drop it silently).
+    let response = match request.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            return Err(format!(
+                "connection to {url} failed: {e}{}",
+                health_evidence
+                    .map(|h| format!("; health: {h}"))
+                    .unwrap_or_default()
+            ));
+        }
+    };
     let status = response.status();
-    let body = response
-        .text()
-        .await
-        .map_err(|e| format!("reading upstream HTTP {status} body from {url}: {e}"))?;
+    let body = match response.text().await {
+        Ok(b) => b,
+        Err(e) => {
+            return Err(format!(
+                "reading upstream HTTP {status} body from {url}: {e}{}",
+                health_evidence
+                    .map(|h| format!("; health: {h}"))
+                    .unwrap_or_default()
+            ));
+        }
+    };
     if !status.is_success() {
         return Err(format!(
             "upstream HTTP {status} from {url}: {body}{}",
@@ -884,12 +1015,12 @@ mod tests {
 
     static TMP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-    fn tmp_state() -> StateDir {
+    fn tmp_state() -> (StateDir, crate::platform::TempDirGuard) {
         let n = TMP.fetch_add(1, Ordering::SeqCst);
-        let p = std::env::temp_dir().join(format!("castor-lifecycle-{}-{}", std::process::id(), n));
-        let s = StateDir::new(p);
+        let guard = crate::platform::TempDirGuard::new(&format!("castor-lifecycle-{n}"));
+        let s = StateDir::new(guard.path().to_path_buf());
         s.ensure().unwrap();
-        s
+        (s, guard)
     }
 
     /// Bounded poll for a marker file: the contract under test is that the
@@ -954,8 +1085,12 @@ mod tests {
             searxng_url: None,
             brave_api_key: None,
             boot_timeout_secs: 180,
+            dgi_enabled: true,
             dgi_reject_margin: 1.5,
             dgi_bypass_warm_session: false,
+            dgi_reasoning_effort: "low".to_string(),
+            dgi_timeout_secs: 30,
+            dgi_fail_open: false,
             reasoning_open_tag: concat!("<th", "ink>").to_string(),
             reasoning_close_tag: concat!("</th", "ink>").to_string(),
             turn_timeout_secs: 600,
@@ -1027,7 +1162,7 @@ mod tests {
 
     #[tokio::test]
     async fn readiness_accepts_models_list_when_health_404s() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let base = start_openai_mock(vec!["qwen3-27b".into()]).await;
         let mut cfg = test_config(&state, None, None);
         cfg.model = Some("some-llama-model".into());
@@ -1050,7 +1185,7 @@ mod tests {
 
     #[tokio::test]
     async fn readiness_reports_serving_models_in_error_when_explicit_model_unmatched() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let base = start_openai_mock(vec!["qwen3-27b".into()]).await;
         let mut cfg = test_config(&state, None, None);
         cfg.model = Some("mismatch".into());
@@ -1069,7 +1204,7 @@ mod tests {
 
     #[tokio::test]
     async fn readiness_auto_binds_single_model_when_model_unset() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let app = Router::new()
             .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
             .route(
@@ -1106,7 +1241,7 @@ mod tests {
 
     #[tokio::test]
     async fn canary_healthy_when_configured_model_listed() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let (_base, port) = start_mock(vec!["test-model".into()], 0).await;
         let mut cfg = test_config(&state, None, None);
         cfg.ports.engine = port;
@@ -1123,7 +1258,7 @@ mod tests {
 
     #[tokio::test]
     async fn canary_auto_binds_to_single_model_when_model_is_auto() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let (_base, port) = start_mock(vec!["test-model".into()], 0).await;
 
         // `model = "auto"`: binds to the engine's single reported model.
@@ -1141,7 +1276,7 @@ mod tests {
 
     #[tokio::test]
     async fn canary_auto_refuses_when_multiple_models_served() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let (_base, port) = start_mock(vec!["a".into(), "b".into()], 0).await;
 
         // `"auto"` with multiple served models: the canary fails (ambiguous).
@@ -1188,7 +1323,7 @@ mod tests {
 
     #[tokio::test]
     async fn profile_fingerprints_vllm_and_adopts_max_model_len() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let root = start_vllm_mock().await;
         let mut cfg = test_config(&state, None, None);
         cfg.model = None;
@@ -1206,7 +1341,7 @@ mod tests {
 
     #[tokio::test]
     async fn profile_keeps_pinned_context_over_engine_reported() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let root = start_vllm_mock().await;
         let mut cfg = test_config(&state, None, None);
         cfg.model = Some("auto".into());
@@ -1222,7 +1357,7 @@ mod tests {
 
     #[tokio::test]
     async fn profile_fails_when_no_models_served() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let root = start_vllm_mock().await;
         let mut cfg = test_config(&state, None, None);
         cfg.model = Some("auto".into());
@@ -1239,7 +1374,7 @@ mod tests {
 
     #[tokio::test]
     async fn boot_already_running_when_canary_healthy() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let (_base, port) = start_mock(vec!["test-model".into()], 0).await;
         let mut cfg = test_config(&state, Some("sleep 30"), None);
         cfg.ports.engine = port;
@@ -1250,7 +1385,7 @@ mod tests {
 
     #[tokio::test]
     async fn ensure_running_happy_path_when_already_healthy() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let (_base, port) = start_mock(vec!["test-model".into()], 0).await;
         let mut cfg = test_config(&state, None, None);
         cfg.ports.engine = port;
@@ -1260,7 +1395,7 @@ mod tests {
 
     #[tokio::test]
     async fn ensure_running_fails_when_no_launch_command() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let (_base, port) = start_mock(vec!["test-model".into()], u64::MAX).await;
         let mut cfg = test_config(&state, None, None);
         cfg.launch_command = None;
@@ -1274,7 +1409,7 @@ mod tests {
 
     #[tokio::test]
     async fn boot_spawns_when_canary_404s() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let marker = state.root().join("launched.marker");
         let (_base, port) = start_mock(vec!["test-model".into()], u64::MAX).await;
         let touch_cmd = test_touch(&marker);
@@ -1283,20 +1418,28 @@ mod tests {
         let lc = EngineLifecycle::new(&cfg, &state).with_boot_timeout(Duration::from_millis(2000));
         let err = lc.boot().await.unwrap_err();
         match &err {
-            LifecycleError::BootTimeout { detail, .. } => {
+            // The launcher (`touch`) exits immediately without the engine
+            // becoming healthy: this is an early-exit, not a boot timeout.
+            LifecycleError::LaunchExitedEarly { detail } => {
                 assert!(!detail.is_empty(), "expected captured stderr or a note");
             }
-            other => panic!("expected BootTimeout, got {other:?}"),
+            other => panic!("expected LaunchExitedEarly, got {other:?}"),
         }
         assert!(
             wait_for_marker(&marker, Duration::from_secs(10), Duration::from_millis(50)).await,
             "launch command should have run"
         );
+        // The dead launcher's pid record is cleared so a later `stop` never
+        // targets a recycled pid.
+        assert!(
+            !state.root().join("engine.pid").exists(),
+            "stale pid record must be removed after an early launcher exit"
+        );
     }
 
     #[tokio::test]
     async fn wedge_threshold_triggers_heal() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let stop_marker = state.root().join("stopped.marker");
         let (_base, port) = start_mock(vec!["test-model".into()], u64::MAX).await;
         let sleep_cmd = test_sleep(30.0);
@@ -1323,12 +1466,90 @@ mod tests {
             .await,
             "heal should have run stop_command"
         );
-        assert_eq!(lc.wedge.read(), 0, "heal should reset the wedge counter");
+        // The heal FAILED (boot timed out), so the wedge counter must be
+        // preserved: the next failed dispatch still trips the threshold.
+        assert_eq!(
+            lc.wedge.read(),
+            3,
+            "a failed heal must not reset the wedge counter"
+        );
+    }
+
+    #[tokio::test]
+    async fn heal_resets_wedge_only_after_successful_stop_and_boot() {
+        let (state, _guard) = tmp_state();
+        let stop_marker = state.root().join("heal_stop.marker");
+        let touch_cmd = test_touch(&stop_marker);
+
+        // Phase 1: trip the wedge counter against a DEAD port (canary fails,
+        // counter increments to the threshold).
+        let mut dead_cfg = test_config(&state, None, Some(&touch_cmd));
+        dead_cfg.ports.engine = 1; // nothing listens here
+        let lc_dead = EngineLifecycle::new(&dead_cfg, &state);
+        for _ in 0..2 {
+            assert!(!lc_dead.check_wedge().await.unwrap());
+        }
+        assert!(
+            lc_dead.check_wedge().await.unwrap(),
+            "the third consecutive canary failure trips the wedge threshold"
+        );
+
+        // Phase 2: the same wedge counter file, now against an engine that
+        // becomes healthy during the heal's boot (ready_after=2: the first
+        // canaries 404, the launch command (`sleep`) keeps the process tree
+        // alive, and the poll loop eventually sees the engine healthy). Heal
+        // succeeds → the counter resets only now.
+        let (_base, port) = start_mock(vec!["test-model".into()], 2).await;
+        let sleep_cmd = test_sleep(30.0);
+        let mut cfg = test_config(&state, Some(&sleep_cmd), Some(&touch_cmd));
+        cfg.ports.engine = port;
+        let lc = EngineLifecycle::new(&cfg, &state).with_boot_timeout(Duration::from_secs(5));
+        assert_eq!(lc.wedge.read(), 3, "wedge counter must carry across instances");
+
+        lc.heal().await.unwrap();
+        assert_eq!(
+            lc.wedge.read(),
+            0,
+            "a successful heal must reset the wedge counter"
+        );
+        assert!(stop_marker.exists(), "heal should have run stop_command");
+    }
+
+    #[tokio::test]
+    async fn heal_failure_preserves_wedge_count() {
+        let (state, _guard) = tmp_state();
+        let stop_marker = state.root().join("heal_fail.marker");
+        let touch_cmd = test_touch(&stop_marker);
+        // The engine never becomes healthy (mock 404s forever) and the launch
+        // command exits immediately: heal's boot fails, so the wedge counter
+        // must survive the failed heal.
+        let (_base, port) = start_mock(vec!["test-model".into()], u64::MAX).await;
+        let mut cfg = test_config(&state, Some(&touch_cmd), Some(&touch_cmd));
+        cfg.ports.engine = port;
+        let lc = EngineLifecycle::new(&cfg, &state).with_boot_timeout(Duration::from_millis(500));
+
+        assert!(!lc.check_wedge().await.unwrap());
+        assert!(!lc.check_wedge().await.unwrap());
+        assert!(lc.check_wedge().await.unwrap());
+        assert_eq!(lc.wedge.read(), 3);
+
+        let err = lc.heal().await.unwrap_err();
+        // The launch command (`touch`) exits immediately without the engine
+        // becoming healthy.
+        assert!(
+            matches!(err, LifecycleError::LaunchExitedEarly { .. }),
+            "expected LaunchExitedEarly from a failed heal, got {err:?}"
+        );
+        assert_eq!(
+            lc.wedge.read(),
+            3,
+            "a failed heal must leave the wedge counter intact"
+        );
     }
 
     #[tokio::test]
     async fn concurrent_heal_fails_on_lock() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let stop_marker = state.root().join("stopped2.marker");
         let (_base, port) = start_mock(vec!["test-model".into()], u64::MAX).await;
         let sleep_cmd = test_sleep(30.0);
@@ -1368,7 +1589,7 @@ mod tests {
 
     #[tokio::test]
     async fn stop_runs_stop_command() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let marker = state.root().join("stop.marker");
         let touch_cmd = test_touch(&marker);
         let cfg = test_config(&state, None, Some(&touch_cmd));
@@ -1378,8 +1599,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stop_falls_through_when_stop_command_leaves_engine_alive() {
+        // A `stop_command` that touches a marker but kills nothing (the classic
+        // wrong-target `taskkill /IM` case): stop must NOT clear `engine.pid`
+        // merely because the command exited 0. With the recorded pid dead and
+        // the canary still answering, the port-owner fallback takes over; when
+        // no port owner can be identified the stop reports the failure
+        // verbatim instead of pretending success.
+        let (state, _guard) = tmp_state();
+        let marker = state.root().join("ineffective_stop.marker");
+        let touch_cmd = test_touch(&marker);
+        // A healthy engine on an ephemeral port that no stop_command touches.
+        let (_base, port) = start_mock(vec!["test-model".into()], 0).await;
+        let mut cfg = test_config(&state, None, Some(&touch_cmd));
+        cfg.ports.engine = port;
+        // Record a dead pid (this process is alive, so use a spawned-and-waited
+        // child pid) so the recorded-tree path is skipped and the canary path
+        // decides.
+        let mut child = std::process::Command::new("cmd")
+            .args(["/c", "exit", "0"])
+            .spawn()
+            .unwrap();
+        let dead = child.id();
+        let _ = child.wait();
+        std::fs::write(
+            state.root().join("engine.pid"),
+            json!({"pid": dead}).to_string(),
+        )
+        .unwrap();
+
+        let lc = EngineLifecycle::new(&cfg, &state);
+        let err = lc.stop().await.unwrap_err();
+        // The engine is still healthy after the ineffective stop_command: the
+        // stop must fail rather than silently clear ownership.
+        let msg = err.to_string();
+        assert!(
+            msg.contains("still healthy") || msg.contains("no owning pid") || msg.contains("castor ownership"),
+            "expected an honest still-alive failure, got: {msg}"
+        );
+        assert!(
+            state.root().join("engine.pid").exists(),
+            "engine.pid must survive a stop that could not verify death"
+        );
+        assert!(marker.exists(), "the stop_command itself should still have run");
+    }
+
+    #[tokio::test]
+    async fn stop_clears_pid_record_only_after_verified_death() {
+        // No stop_command: the recorded tree is killed and the record removed
+        // only once death is verified. The launch command stays alive (sleep)
+        // while the mock engine becomes healthy, so boot succeeds with an
+        // owned pid record on disk.
+        let (state, _guard) = tmp_state();
+        let pidfile = state.root().join("engine.pid");
+        // ready_after=2: the first canary 404s so boot actually launches (and
+        // records ownership); the poll loop then sees the engine healthy.
+        let (_base, port) = start_mock(vec!["test-model".into()], 2).await;
+        let sleep_cmd = test_sleep(30.0);
+        let mut cfg = test_config(&state, Some(&sleep_cmd), None);
+        cfg.ports.engine = port;
+        let lc = EngineLifecycle::new(&cfg, &state).with_boot_timeout(Duration::from_secs(5));
+        lc.boot().await.unwrap();
+        assert!(pidfile.exists(), "boot should record ownership");
+        lc.stop().await.unwrap();
+        assert!(
+            !pidfile.exists(),
+            "stop must remove the pid record after verified death"
+        );
+    }
+
+    #[tokio::test]
     async fn stale_boot_lock_reclaimed() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let (_base, port) = start_mock(vec!["test-model".into()], u64::MAX).await;
         let sleep_cmd = test_sleep(30.0);
         let mut cfg = test_config(&state, Some(&sleep_cmd), None);
@@ -1409,7 +1700,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn stop_kills_process_group_when_no_stop_command() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let pidfile = state.root().join("engine.pid");
         // Engine becomes healthy after 2 canary requests; the launch command
         // records its own pid so we can verify the group was killed.
@@ -1451,7 +1742,7 @@ mod tests {
 
     #[tokio::test]
     async fn canary_honors_configured_base_url_without_loopback_port() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let (base, _port) = start_mock(vec!["remote-model".into()], 0).await;
         let mut cfg = test_config(&state, None, None);
         cfg.model = None;
@@ -1464,7 +1755,7 @@ mod tests {
 
     #[tokio::test]
     async fn readiness_accepts_root_health_when_v1_health_404s() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let app = Router::new()
             .route(
                 "/health",

@@ -180,29 +180,27 @@ impl Locks {
     /// Atomically acquire the exclusive lock `name` with a TTL.
     ///
     /// - Fresh O_EXCL create wins immediately.
-    /// - An existing lock younger than `ttl_ms` is rejected with its holder pid.
-    /// - A stale lock is atomically renamed to `<name>.lock.tombstone` (inert)
-    ///   and a fresh O_EXCL is attempted; a raced loser fails cleanly.
+    /// - An existing lock younger than `ttl_ms` whose recorded `pid` is no
+    ///   longer alive (including Linux zombies) is reaped immediately —
+    ///   rename-to-tombstone plus a fresh create — instead of waiting for
+    ///   the TTL to expire. A live holder is never reaped: the holder pid is
+    ///   re-verified right before the reclaim rename.
+    /// - An existing lock younger than `ttl_ms` held by a live pid is
+    ///   rejected with its holder pid.
+    /// - An expired lock is atomically renamed to `<name>.lock.tombstone`
+    ///   (inert) and a fresh O_EXCL is attempted; a raced loser fails cleanly.
     pub fn acquire(&self, name: &str, ttl_ms: u64) -> io::Result<AcquireResult> {
-        self.acquire_with(name, ttl_ms, false)
+        self.acquire_with(name, ttl_ms)
     }
 
-    /// Acquire the exclusive lock `name`, additionally reclaiming any in-TTL
-    /// lock whose recorded `pid` is no longer alive (including Linux zombies).
-    ///
-    /// Used by long-lived singleton daemons (`status`) so a forced
-    /// restart after `SIGKILL` does not leave the service locked out until the
-    /// full TTL expires.
+    /// Alias of [`Locks::acquire`]: dead-pid reaping is now the default for
+    /// every lockfile, so the historic `acquire_live` variant used by
+    /// long-lived singleton daemons (`status`) no longer differs.
     pub fn acquire_live(&self, name: &str, ttl_ms: u64) -> io::Result<AcquireResult> {
-        self.acquire_with(name, ttl_ms, true)
+        self.acquire_with(name, ttl_ms)
     }
 
-    fn acquire_with(
-        &self,
-        name: &str,
-        ttl_ms: u64,
-        verify_pid_alive: bool,
-    ) -> io::Result<AcquireResult> {
+    fn acquire_with(&self, name: &str, ttl_ms: u64) -> io::Result<AcquireResult> {
         fs::create_dir_all(&self.dir)?;
         let path = self.path(name);
         let pid = std::process::id();
@@ -213,9 +211,11 @@ impl Locks {
             return Ok(AcquireResult::Acquired);
         }
 
+        // An in-TTL lock counts as held only while its recorded pid is
+        // alive: a dead holder can never refresh or release its lock, so
+        // waiting out the TTL would only strand it.
         let is_held = |info: &LockInfo| {
-            now.saturating_sub(info.held_at) < ttl_ms
-                && (!verify_pid_alive || crate::platform::pid_alive(info.pid))
+            now.saturating_sub(info.held_at) < ttl_ms && crate::platform::pid_alive(info.pid)
         };
 
         // 2. Exists: reject if still active.
@@ -225,7 +225,9 @@ impl Locks {
             return Ok(AcquireResult::HeldBy { pid: info.pid });
         }
 
-        // 3. Stale (or unreadable): re-verify, rename to tombstone, exclusive create.
+        // 3. Dead-pid or expired (or unreadable): re-verify once more — a
+        //    dead-pid lock may have been re-created by a live racer in the
+        //    gap — then rename to tombstone and exclusive create.
         if let Some(info) = read_lock_stable(&path)
             && is_held(&info)
         {
@@ -492,16 +494,15 @@ mod tests {
 
     static TMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
-    fn tmp_dir() -> PathBuf {
+    fn tmp_dir() -> (PathBuf, crate::platform::TempDirGuard) {
         let n = TMP_COUNTER.fetch_add(1, Ordering::SeqCst);
-        let p = std::env::temp_dir().join(format!("castor-state-{}-{}", std::process::id(), n));
-        std::fs::create_dir_all(&p).unwrap();
-        p
+        let guard = crate::platform::TempDirGuard::new(&format!("castor-state-{n}"));
+        (guard.path().to_path_buf(), guard)
     }
 
     #[test]
     fn state_dir_layout() {
-        let root = tmp_dir();
+        let (root, _guard) = tmp_dir();
         let s = StateDir::new(&root);
         s.ensure().unwrap();
         assert!(s.tasks().is_dir());
@@ -516,7 +517,7 @@ mod tests {
 
     #[test]
     fn fresh_acquire() {
-        let dir = tmp_dir();
+        let (dir, _guard) = tmp_dir();
         let locks = Locks::new(&dir);
         let res = locks.acquire("boot", 60_000).unwrap();
         assert_eq!(res, AcquireResult::Acquired);
@@ -526,22 +527,68 @@ mod tests {
         assert_eq!(info.ttl_ms, 60_000);
     }
 
+    /// Spawn a short-lived child, capture its pid, and reap it: the pid is
+    /// guaranteed dead by the time this returns (on Windows a just-exited
+    /// pid may linger briefly as a handle-holder, so poll until confirmed).
+    fn spawn_and_reap_child() -> u32 {
+        #[cfg(unix)]
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        #[cfg(windows)]
+        let mut child = std::process::Command::new("cmd")
+            .args(["/c", "exit", "0"])
+            .spawn()
+            .unwrap();
+        let dead_pid = child.id();
+        let _ = child.wait();
+        // Windows: the pid may still answer OpenProcess until all handles
+        // close; poll up to ~2s for the liveness probe to agree it is dead.
+        for _ in 0..200 {
+            if !crate::platform::pid_alive(dead_pid) {
+                return dead_pid;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        dead_pid
+    }
+
     #[test]
-    fn in_ttl_reject_with_held_by() {
-        let dir = tmp_dir();
+    fn acquire_reclaims_dead_pid_with_long_unexpired_ttl() {
+        let (dir, _guard) = tmp_dir();
         let locks = Locks::new(&dir);
+        let dead_pid = spawn_and_reap_child();
+
+        // A 10-minute TTL lock freshly written by a now-dead pid: the TTL
+        // has NOT expired, yet `acquire` must reap it immediately instead
+        // of returning HeldBy and stranding the lock for ten minutes.
         let now = now_millis();
-        write_lock_file(&locks.path("x"), 424242, now, 60_000).unwrap();
+        write_lock_file(&locks.path("engine_boot"), dead_pid, now, 600_000).unwrap();
+        assert_eq!(
+            locks.acquire("engine_boot", 600_000).unwrap(),
+            AcquireResult::Acquired
+        );
+        let info = read_lock(&locks.path("engine_boot")).unwrap().unwrap();
+        assert_eq!(info.pid, std::process::id());
+        // The dead holder's lock was renamed to an inert tombstone.
+        assert!(dir.join("engine_boot.lock.tombstone").exists());
+    }
+
+    #[test]
+    fn in_ttl_live_pid_reject_with_held_by() {
+        let (dir, _guard) = tmp_dir();
+        let locks = Locks::new(&dir);
+        // A lock held by THIS (live) process must be respected, not reaped.
         let res = locks.acquire("x", 60_000).unwrap();
-        assert_eq!(res, AcquireResult::HeldBy { pid: 424242 });
+        assert_eq!(res, AcquireResult::Acquired);
+        let res2 = locks.acquire("x", 60_000).unwrap();
+        assert_eq!(res2, AcquireResult::HeldBy { pid: std::process::id() });
         // original lock untouched
         let info = read_lock(&locks.path("x")).unwrap().unwrap();
-        assert_eq!(info.pid, 424242);
+        assert_eq!(info.pid, std::process::id());
     }
 
     #[test]
     fn acquire_live_reclaims_dead_pid_within_ttl() {
-        let dir = tmp_dir();
+        let (dir, _guard) = tmp_dir();
         let locks = Locks::new(&dir);
         #[cfg(unix)]
         let mut child = std::process::Command::new("true").spawn().unwrap();
@@ -565,7 +612,7 @@ mod tests {
 
     #[test]
     fn acquire_live_respects_live_pid_within_ttl() {
-        let dir = tmp_dir();
+        let (dir, _guard) = tmp_dir();
         let locks = Locks::new(&dir);
         assert_eq!(
             locks.acquire_live("live_alive", 60_000).unwrap(),
@@ -581,7 +628,7 @@ mod tests {
 
     #[test]
     fn acquire_live_concurrent_contention_single_winner() {
-        let dir = tmp_dir();
+        let (dir, _guard) = tmp_dir();
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(16));
         let mut handles = Vec::new();
         for _ in 0..16 {
@@ -604,7 +651,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn acquire_live_reclaims_unreaped_linux_zombie() {
-        let dir = tmp_dir();
+        let (dir, _guard) = tmp_dir();
         let locks = Locks::new(&dir);
         let mut child = std::process::Command::new("true").spawn().unwrap();
         let zombie_pid = child.id();
@@ -641,7 +688,7 @@ mod tests {
 
     #[test]
     fn stale_reclaim() {
-        let dir = tmp_dir();
+        let (dir, _guard) = tmp_dir();
         let locks = Locks::new(&dir);
         let now = now_millis();
         // backdate well beyond the 30s TTL
@@ -654,22 +701,24 @@ mod tests {
 
     #[test]
     fn tombstone_race() {
-        let dir = tmp_dir();
+        let (dir, _guard) = tmp_dir();
         let locks = Locks::new(&dir);
 
         // Scenario A: a competitor renamed a stale lock to a tombstone and
-        // created a fresh lock; we must fail cleanly without clobbering.
+        // created a fresh lock held by a LIVE process; we must fail cleanly
+        // without clobbering.
         let name = "race";
         let path = locks.path(name);
         let now = now_millis();
         write_lock_file(&path, 999999, now - 100_000, 30_000).unwrap();
         let tombstone = dir.join(format!("{name}.lock.tombstone"));
         fs::rename(&path, &tombstone).unwrap();
-        write_lock_file(&path, 888888, now, 60_000).unwrap();
+        let self_pid = std::process::id();
+        write_lock_file(&path, self_pid, now, 60_000).unwrap();
         let res = locks.acquire(name, 60_000).unwrap();
-        assert_eq!(res, AcquireResult::HeldBy { pid: 888888 });
+        assert_eq!(res, AcquireResult::HeldBy { pid: self_pid });
         // competitor's fresh lock is intact
-        assert_eq!(read_lock(&path).unwrap().unwrap().pid, 888888);
+        assert_eq!(read_lock(&path).unwrap().unwrap().pid, self_pid);
         // tombstone is inert (still present, does not block)
         assert!(tombstone.exists());
 
@@ -683,7 +732,7 @@ mod tests {
 
     #[test]
     fn foreign_pid_release_refused() {
-        let dir = tmp_dir();
+        let (dir, _guard) = tmp_dir();
         let locks = Locks::new(&dir);
         let now = now_millis();
         write_lock_file(&locks.path("f"), 777777, now, 60_000).unwrap();
@@ -700,7 +749,7 @@ mod tests {
 
     #[test]
     fn owner_release_and_reacquire() {
-        let dir = tmp_dir();
+        let (dir, _guard) = tmp_dir();
         let locks = Locks::new(&dir);
         assert_eq!(locks.acquire("o", 60_000).unwrap(), AcquireResult::Acquired);
         locks.release("o").unwrap();
@@ -712,7 +761,7 @@ mod tests {
 
     #[test]
     fn release_not_held() {
-        let dir = tmp_dir();
+        let (dir, _guard) = tmp_dir();
         let locks = Locks::new(&dir);
         let err = locks.release("ghost").unwrap_err();
         assert_eq!(
@@ -725,7 +774,7 @@ mod tests {
 
     #[test]
     fn refresh_updates_held_at_when_owned() {
-        let dir = tmp_dir();
+        let (dir, _guard) = tmp_dir();
         let locks = Locks::new(&dir);
         let old_ts = now_millis().saturating_sub(25_000);
         write_lock_file(&locks.path("status"), std::process::id(), old_ts, 30_000).unwrap();
@@ -738,7 +787,7 @@ mod tests {
 
     #[test]
     fn refresh_returns_false_when_missing_or_foreign() {
-        let dir = tmp_dir();
+        let (dir, _guard) = tmp_dir();
         let locks = Locks::new(&dir);
         assert!(!locks.refresh("missing", 30_000).unwrap());
 
@@ -753,7 +802,7 @@ mod tests {
 
     #[tokio::test]
     async fn wedge_counter_concurrent() {
-        let dir = tmp_dir();
+        let (dir, _guard) = tmp_dir();
         let counter = WedgeCounter::new(&dir, "engine");
         let n = 8;
         let mut handles = Vec::new();
@@ -773,7 +822,7 @@ mod tests {
 
     #[test]
     fn wedge_counter_sequential() {
-        let dir = tmp_dir();
+        let (dir, _guard) = tmp_dir();
         let counter = WedgeCounter::new(&dir, "w");
         assert_eq!(counter.read(), 0);
         assert_eq!(counter.incr().unwrap(), 1);

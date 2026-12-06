@@ -392,18 +392,11 @@ impl SlotGuard {
 mod tests {
     use super::*;
 
-    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
-
-    fn tmp_state(tag: &str) -> StateDir {
-        let dir = std::env::temp_dir().join(format!(
-            "castor_gate_{tag}_{}_{}_{}",
-            std::process::id(),
-            now_ms(),
-            NEXT_TMP.fetch_add(1, Ordering::SeqCst)
-        ));
-        let state = StateDir::new(&dir);
+    fn tmp_state(tag: &str) -> (StateDir, crate::platform::TempDirGuard) {
+        let guard = crate::platform::TempDirGuard::new(&format!("castor_gate_{tag}"));
+        let state = StateDir::new(guard.path().to_path_buf());
         state.ensure().unwrap();
-        state
+        (state, guard)
     }
 
     fn rt() -> tokio::runtime::Runtime {
@@ -430,7 +423,7 @@ mod tests {
 
     #[test]
     fn single_slot_mutual_exclusion() {
-        let state = tmp_state("mutex");
+        let (state, _guard) = tmp_state("mutex");
         let gate = TaskGate::with_poll_interval(&state, 1, 50);
         let a = rt().block_on(gate.acquire("a")).unwrap();
         // A second claimant cannot get in while `a` holds the only slot.
@@ -447,7 +440,7 @@ mod tests {
 
     #[tokio::test]
     async fn two_slots_allow_concurrency_and_queue_the_third() {
-        let state = tmp_state("conc");
+        let (state, _guard) = tmp_state("conc");
         let gate = TaskGate::with_poll_interval(&state, 2, 50);
         let a = gate.acquire("a").await.unwrap();
         let b = gate.acquire("b").await.unwrap();
@@ -467,7 +460,7 @@ mod tests {
 
     #[tokio::test]
     async fn stale_slot_of_dead_pid_is_reclaimed() {
-        let state = tmp_state("stale");
+        let (state, _guard) = tmp_state("stale");
         let gate = TaskGate::new(&state, 1);
         // Simulate a crashed worker's slot file: a dead pid holds slot 0.
         let dead = spawn_and_wait_dead_pid();
@@ -490,7 +483,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cancel_while_queued_aborts_without_claiming() {
-        let state = tmp_state("cancel");
+        let (state, _guard) = tmp_state("cancel");
         let gate = TaskGate::with_poll_interval(&state, 1, 25);
         let holder = gate.acquire("holder").await.unwrap();
         // Create the waiting task's record as `queued`.
@@ -546,7 +539,7 @@ mod tests {
     /// pid now matches the new owner must not delete the live owner's claim.
     #[tokio::test]
     async fn release_never_unlinks_a_foreign_task_slot_of_same_pid() {
-        let state = tmp_state("tenant_reuse");
+        let (state, _guard) = tmp_state("tenant_reuse");
         let gate = TaskGate::with_poll_interval(&state, 1, 25);
         let holder = gate.acquire("worker-A").await.unwrap();
 
@@ -571,7 +564,7 @@ mod tests {
 
     #[tokio::test]
     async fn drop_releases_slot_and_no_leftover_files() {
-        let state = tmp_state("drop");
+        let (state, _guard) = tmp_state("drop");
         let gate = TaskGate::new(&state, 1);
         {
             let _g = gate.acquire("dropper").await.unwrap();

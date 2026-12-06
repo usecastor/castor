@@ -4,7 +4,7 @@
 //! - [`scanner`]: Lexical command scanning and security validation rules.
 //! - [`process`]: Cross-platform command spawning, stream capture, and process tree lifecycle management.
 //!
-//! Coordinates execution via [`BashExecutor`], [`run`], and [`run_async`].
+//! Coordinates execution via [`run`] and [`run_async`].
 
 pub mod process;
 pub mod scanner;
@@ -16,36 +16,6 @@ use std::time::Duration;
 
 pub use process::{ShellError, ShellOutput};
 pub use scanner::{CANARY_DISASTER_FUSE_TOKEN, ShellPolicyError, validate, validate_with_context};
-
-/// Sandboxed bash command executor coordinating policy validation,
-/// sandbox resolution, and process tree lifecycle management.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct BashExecutor;
-
-impl BashExecutor {
-    /// Create a new bash executor instance.
-    pub fn new() -> Self {
-        Self
-    }
-
-    /// Executes a shell command asynchronously with layered safety:
-    /// 1. Resolve `cwd` through the sandbox containment layers.
-    /// 2. Validate against security scanner policy using real context.
-    /// 3. Execute with process group isolation and timeout supervision.
-    pub async fn run_async(
-        &self,
-        cmd: &str,
-        cwd: &Path,
-        timeout: Duration,
-    ) -> Result<ShellOutput, ShellError> {
-        run_async(cmd, cwd, timeout).await
-    }
-
-    /// Executes a shell command synchronously by driving [`run_async`] on a current-thread runtime.
-    pub fn run(&self, cmd: &str, cwd: &Path, timeout: Duration) -> Result<ShellOutput, ShellError> {
-        run(cmd, cwd, timeout)
-    }
-}
 
 /// Executes a shell command asynchronously with layered safety:
 ///

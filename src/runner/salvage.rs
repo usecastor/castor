@@ -554,26 +554,18 @@ mod tests {
         }
     }
 
-    fn tmp_state() -> crate::state::StateDir {
+    fn tmp_state() -> (crate::state::StateDir, crate::platform::TempDirGuard) {
         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!(
-            "castor_salvage_{}_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-            n
-        ));
-        crate::state::StateDir::new(&dir)
+        let guard = crate::platform::TempDirGuard::new(&format!("castor_salvage_{n}"));
+        (crate::state::StateDir::new(guard.path().to_path_buf()), guard)
     }
 
     /// Issue #37: the salvage call must stream (`stream: true`), never block on
     /// a non-streaming request.
     #[tokio::test]
     async fn salvage_call_streams_not_blocks() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let logger = EventLogger::new(&state, "salv_stream");
         let engine = RecordingSalvageEngine::new(vec![salvage_completion("Salvaged report.")]);
         let executor = NoopExecutor;
@@ -609,7 +601,7 @@ mod tests {
     /// invalidates the KV-cache prefix and forces a catastrophic cold prefill.
     #[tokio::test]
     async fn salvage_preserves_session_reasoning_effort() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let logger = EventLogger::new(&state, "salv_effort");
         let engine = RecordingSalvageEngine::new(vec![salvage_completion("Salvaged report.")]);
         let executor = NoopExecutor;
@@ -665,7 +657,7 @@ mod tests {
     /// cap so it can never spin unboundedly.
     #[tokio::test]
     async fn salvage_sets_explicit_bounded_max_tokens() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let logger = EventLogger::new(&state, "salv_cap");
         let engine = RecordingSalvageEngine::new(vec![salvage_completion("Salvaged report.")]);
         let executor = NoopExecutor;
@@ -704,7 +696,7 @@ mod tests {
     /// token metrics so the Trace UI updates instead of freezing on Turn 1.
     #[tokio::test]
     async fn salvage_emits_dispatch_event_with_metrics() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let logger = EventLogger::new(&state, "salv_dispatch");
         let engine = RecordingSalvageEngine::new(vec![salvage_completion("Salvaged report.")]);
         let executor = NoopExecutor;

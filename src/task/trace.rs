@@ -22,7 +22,17 @@ use crate::state::StateDir;
 use crate::platform::pid_alive;
 
 /// Embedded single-file workbench frontend (compiled directly into the binary).
+/// The `__CASTOR_VERSION__` token is substituted with the live `CARGO_PKG_VERSION`
+/// at serve time so the header badge can never drift from the binary.
 pub const TRACE_HTML: &str = include_str!("trace.html");
+
+/// Frontend asset substitution: `__CASTOR_VERSION__` → live `v{CARGO_PKG_VERSION}`.
+fn render_trace_html() -> String {
+    TRACE_HTML.replace(
+        "__CASTOR_VERSION__",
+        &format!("v{}", env!("CARGO_PKG_VERSION")),
+    )
+}
 
 fn mtime_ms(meta: &fs::Metadata) -> Option<u64> {
     meta.modified()
@@ -589,7 +599,7 @@ async fn stats_handler(State(state): State<StateDir>) -> Response {
 // ---------------------------------------------------------------------------
 
 async fn index_handler() -> impl IntoResponse {
-    (default_headers(), Html(TRACE_HTML))
+    (default_headers(), Html(render_trace_html()))
 }
 
 async fn poll_handler(
@@ -762,11 +772,28 @@ mod tests {
     #[test]
     fn test_trace_html_is_embedded() {
         assert!(TRACE_HTML.contains("<!DOCTYPE html>"));
-        assert!(TRACE_HTML.contains("CASTOR TRACE"));
-        let expected_version = format!("v{}", env!("CARGO_PKG_VERSION"));
+        assert!(TRACE_HTML.contains("Castor Trace"));
+    }
+
+    /// The version badge must be injected from the live crate version at serve
+    /// time — the raw asset carries the `__CASTOR_VERSION__` token and the
+    /// rendered document carries `v{CARGO_PKG_VERSION}`, never a stale
+    /// hardcoded string.
+    #[test]
+    fn test_version_badge_injects_cargo_pkg_version() {
         assert!(
-            TRACE_HTML.contains(&expected_version),
-            "trace.html must contain current package version {expected_version}"
+            TRACE_HTML.contains("__CASTOR_VERSION__"),
+            "trace.html must carry the version injection token"
+        );
+        let rendered = render_trace_html();
+        let expected = format!("v{}", env!("CARGO_PKG_VERSION"));
+        assert!(
+            rendered.contains(&expected),
+            "rendered trace html must carry live version {expected}"
+        );
+        assert!(
+            !rendered.contains("__CASTOR_VERSION__"),
+            "rendered trace html must not leak the raw injection token"
         );
     }
 
@@ -785,17 +812,17 @@ mod tests {
             TRACE_HTML.contains("castor_trace_follow_live"),
             "follow-live state must persist via localStorage"
         );
-        // Dispatch aggregates vs. turn metrics labeling tiers.
+        // Dispatch aggregates vs. turn metrics labeling tiers (sentence case).
         assert!(
-            TRACE_HTML.contains("AGG DECODE"),
+            TRACE_HTML.contains("Agg decode"),
             "top bar must label the aggregate decode rate"
         );
         assert!(
-            TRACE_HTML.contains("PURE DECODE"),
+            TRACE_HTML.contains("Pure decode"),
             "turn strip must label the per-turn pure decode rate"
         );
         assert!(
-            TRACE_HTML.contains("TURN EFFECTIVE TPS"),
+            TRACE_HTML.contains("Turn effective"),
             "raw log / telemetry must label the engine-reported effective rate"
         );
         // High-density visualizations: context gauge, token waterfall, sparklines.
@@ -814,6 +841,109 @@ mod tests {
         assert!(
             TRACE_HTML.contains("sparkTps"),
             "decode throughput sparkline missing"
+        );
+    }
+
+    /// The top-right CTX tracker must read the latest turn's actual
+    /// `prompt_tokens` (falling back to the selected turn), not a session
+    /// peak — so a compaction drop is reflected immediately.
+    #[test]
+    fn test_ctx_tracker_reads_latest_turn_prompt_tokens() {
+        assert!(
+            TRACE_HTML.contains("ctxPromptTokens"),
+            "ctx gauge must resolve prompt tokens from per-turn dispatch metrics"
+        );
+        let idx = TRACE_HTML
+            .find("function ctxPromptTokens")
+            .expect("ctxPromptTokens helper missing");
+        let window = &TRACE_HTML[idx..idx + 600];
+        assert!(
+            window.contains("prompt_tokens"),
+            "ctxPromptTokens must read dispatch.metrics.prompt_tokens"
+        );
+        assert!(
+            window.contains("state.activeTurnIndex"),
+            "ctxPromptTokens must consult the selected turn"
+        );
+        // The session-peak computation must be gone: the gauge must never
+        // aggregate a Math.max over every turn's prompt tokens.
+        assert!(
+            !TRACE_HTML.contains("maxPrompt = Math.max"),
+            "ctx gauge must not pin to the session peak prompt_tokens"
+        );
+        // Peak context survives only as a quiet tooltip signal.
+        assert!(
+            TRACE_HTML.contains("peakPrompt"),
+            "session peak prompt tokens must remain available as tooltip context"
+        );
+    }
+
+    /// Prefill must be computed strictly from uncached engine prompt tokens
+    /// (`engine_prompt_tokens / engine_prompt_ms`), formatted compactly with
+    /// `fmtTokens` — never inflating the rate with cached tokens.
+    #[test]
+    fn test_prefill_uses_uncached_engine_tokens_and_compact_formatting() {
+        assert!(
+            TRACE_HTML.contains("computePrefillTps"),
+            "prefill computation helper missing"
+        );
+        let idx = TRACE_HTML
+            .find("function computePrefillTps")
+            .expect("computePrefillTps missing");
+        let window = &TRACE_HTML[idx..idx + 800];
+        assert!(
+            window.contains("engine_prompt_tokens"),
+            "prefill must use engine_prompt_tokens (uncached fresh tokens)"
+        );
+        assert!(
+            window.contains("engine_prompt_ms"),
+            "prefill must divide by engine_prompt_ms"
+        );
+        assert!(
+            window.contains("fmtTokens"),
+            "prefill rate must be formatted compactly via fmtTokens (k/M suffixes)"
+        );
+        // The cached-token-inflating aggregate formula must be gone.
+        assert!(
+            !TRACE_HTML.contains("sumPrefillPrompt += m.prompt_tokens"),
+            "aggregate prefill must not sum cached-inflated prompt_tokens"
+        );
+    }
+
+    /// Reasoning-token copy must be grammatically singular/plural, and a
+    /// `<= 1` reasoning token with no substantive rationale renders a concise
+    /// direct tool call notice instead of the verbose sentence.
+    #[test]
+    fn test_reasoning_token_copy_contract() {
+        assert!(
+            TRACE_HTML.contains("reasoningTokenLabel"),
+            "reasoning token pluralization helper missing"
+        );
+        let idx = TRACE_HTML
+            .find("function reasoningTokenLabel")
+            .expect("reasoningTokenLabel missing");
+        let window = &TRACE_HTML[idx..idx + 400];
+        assert!(
+            window.contains("'1 reasoning token'"),
+            "singular form must be present"
+        );
+        assert!(
+            window.contains("} reasoning tokens`"),
+            "plural form must be present"
+        );
+        assert!(
+            TRACE_HTML.contains("Direct tool call"),
+            "single-token rationale must render the concise direct-call notice"
+        );
+        // The verbose sentence survives ONLY on the >1-token branch; the
+        // 0/1-token paths must render the concise notices instead.
+        assert!(
+            TRACE_HTML.contains("} else if (reasoningTokens > 1) {"),
+            "verbose sentence must be gated behind the >1-token branch"
+        );
+        assert!(
+            TRACE_HTML.contains("} else if (reasoningTokens === 1) {"),
+            "single-token branch must short-circuit the verbose sentence"
         );
     }
 

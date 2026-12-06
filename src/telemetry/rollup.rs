@@ -52,6 +52,19 @@ pub(super) struct SessionRollup {
     velocity_samples: u64,
     max_prompt_tokens: u64,
     max_reasoning_tokens: u64,
+    // Certified v2 cohort (headline performance metrics only; the lifetime
+    // volume/economics fields above stay untouched).
+    v2_sessions: u64,
+    v2_turns: u64,
+    v2_prompt_tokens: u64,
+    v2_cached_tokens: u64,
+    v2_completion_tokens: u64,
+    v2_engine_prompt_tokens: u64,
+    v2_engine_prompt_ms: f64,
+    v2_engine_decode_tokens: u64,
+    v2_engine_decode_ms: f64,
+    v2_decode_rates: Vec<f64>,
+    v2_ttfts: Vec<f64>,
 }
 
 impl SessionRollup {
@@ -86,6 +99,17 @@ impl SessionRollup {
         self.velocity_samples += other.velocity_samples;
         self.max_prompt_tokens = self.max_prompt_tokens.max(other.max_prompt_tokens);
         self.max_reasoning_tokens = self.max_reasoning_tokens.max(other.max_reasoning_tokens);
+        self.v2_sessions += other.v2_sessions;
+        self.v2_turns += other.v2_turns;
+        self.v2_prompt_tokens += other.v2_prompt_tokens;
+        self.v2_cached_tokens += other.v2_cached_tokens;
+        self.v2_completion_tokens += other.v2_completion_tokens;
+        self.v2_engine_prompt_tokens += other.v2_engine_prompt_tokens;
+        self.v2_engine_prompt_ms += other.v2_engine_prompt_ms;
+        self.v2_engine_decode_tokens += other.v2_engine_decode_tokens;
+        self.v2_engine_decode_ms += other.v2_engine_decode_ms;
+        self.v2_decode_rates.extend(other.v2_decode_rates);
+        self.v2_ttfts.extend(other.v2_ttfts);
         for (name, n) in other.tool_calls {
             *self.tool_calls.entry(name).or_insert(0) += n;
         }
@@ -152,6 +176,19 @@ pub(super) fn add_session_to_rollup(
     rollup.max_reasoning_tokens = rollup
         .max_reasoning_tokens
         .max(session.max_reasoning_tokens);
+    if session.v2_turns > 0 {
+        rollup.v2_sessions += 1;
+    }
+    rollup.v2_turns += session.v2_turns;
+    rollup.v2_prompt_tokens += session.v2_prompt_tokens;
+    rollup.v2_cached_tokens += session.v2_cached_tokens;
+    rollup.v2_completion_tokens += session.v2_completion_tokens;
+    rollup.v2_engine_prompt_tokens += session.v2_engine_prompt_tokens;
+    rollup.v2_engine_prompt_ms += session.v2_engine_prompt_ms;
+    rollup.v2_engine_decode_tokens += session.v2_engine_decode_tokens;
+    rollup.v2_engine_decode_ms += session.v2_engine_decode_ms;
+    rollup.v2_decode_rates.extend(session.v2_decode_rates.iter().copied());
+    rollup.v2_ttfts.extend(session.v2_ttfts.iter().copied());
     for (name, n) in &session.tool_calls_by_name {
         *rollup.tool_calls.entry(name.clone()).or_insert(0) += n;
     }
@@ -679,12 +716,82 @@ pub fn derive_stats(state_dir: &Path, opts: &StatsOptions) -> Stats {
             (session_rollup.engine_prompt_ms / session_rollup.engine_prompt_turns as f64).round(),
         );
     }
+    // Ingestion vs prefill: prefill divides engine fresh tokens by engine
+    // prefill time (cache reads excluded by the engine); ingestion divides
+    // ALL prompt tokens — cache reads included — by the same window. The
+    // numerator is the only difference; never conflate the two labels.
     if session_rollup.engine_prompt_ms > 0.0 {
         stats.effective_ingestion_tps = Some(
             (stats.total_prompt_tokens as f64 / (session_rollup.engine_prompt_ms / 1000.0) * 10.0)
                 .round()
                 / 10.0,
         );
+    }
+
+    // Certified v2 cohort headline metrics: computed only from dispatch turns
+    // stamped at/after the v2 engine cutoff (captured per session in derive).
+    // The lifetime cumulative fields remain the volume/economics ledger.
+    if session_rollup.v2_turns > 0 {
+        let mut cache_hit_pct = None;
+        if session_rollup.v2_prompt_tokens > 0 {
+            cache_hit_pct = Some(
+                (session_rollup.v2_cached_tokens as f64
+                    / session_rollup.v2_prompt_tokens as f64
+                    * 100.0
+                    * 10.0)
+                    .round()
+                    / 10.0,
+            );
+        }
+        let decode_tps = (session_rollup.v2_engine_decode_ms > 0.0
+            && session_rollup.v2_engine_decode_tokens > 0)
+            .then(|| {
+                (session_rollup.v2_engine_decode_tokens as f64
+                    / (session_rollup.v2_engine_decode_ms / 1000.0)
+                    * 10.0)
+                    .round()
+                    / 10.0
+            });
+        let prefill_tps = (session_rollup.v2_engine_prompt_ms > 0.0
+            && session_rollup.v2_engine_prompt_tokens > 0)
+            .then(|| {
+                (session_rollup.v2_engine_prompt_tokens as f64
+                    / (session_rollup.v2_engine_prompt_ms / 1000.0)
+                    * 10.0)
+                    .round()
+                    / 10.0
+            });
+        let mut decode_rates = session_rollup.v2_decode_rates.clone();
+        decode_rates.sort_by(|a, b| a.total_cmp(b));
+        let decode_p95_tps = (!decode_rates.is_empty()).then(|| {
+            let idx = ((decode_rates.len() as f64) * 0.95).ceil() as usize;
+            (decode_rates[idx.saturating_sub(1)] * 10.0).round() / 10.0
+        });
+        let decode_peak_tps = decode_rates.last().map(|v| (*v * 10.0).round() / 10.0);
+        let mut ttfts = session_rollup.v2_ttfts.clone();
+        ttfts.sort_by(|a, b| a.total_cmp(b));
+        let median_ttft_ms = (!ttfts.is_empty()).then(|| {
+            let mid = ttfts.len() / 2;
+            let median = if ttfts.len() % 2 == 0 {
+                (ttfts[mid - 1] + ttfts[mid]) / 2.0
+            } else {
+                ttfts[mid]
+            };
+            (median * 10.0).round() / 10.0
+        });
+        stats.v2_cohort = Some(V2CohortStats {
+            sessions: session_rollup.v2_sessions,
+            turns: session_rollup.v2_turns,
+            tokens: session_rollup.v2_prompt_tokens + session_rollup.v2_completion_tokens,
+            prompt_tokens: session_rollup.v2_prompt_tokens,
+            cached_tokens: session_rollup.v2_cached_tokens,
+            cache_hit_pct,
+            decode_tps,
+            decode_p95_tps,
+            decode_peak_tps,
+            prefill_tps,
+            median_ttft_ms,
+        });
     }
 
     stats.extremes = opts.extremes.then(|| ExtremesSummary {
@@ -933,6 +1040,19 @@ fn fmt_scaled(n: u64) -> String {
         format!("{:.1}k", n as f64 / 1_000.0)
     } else {
         fmt_grouped(n)
+    }
+}
+
+/// Format a throughput value (tokens/second) without the truncation that
+/// `fmt_scaled(n as u64)` would apply: an ingestion rate like `9999.9 t/s`
+/// must never render as `9.9k t/s` (a 1000x understatement).
+fn fmt_rate(n: f64) -> String {
+    if n >= 100_000.0 {
+        format!("{:.0}", n)
+    } else if n >= 10_000.0 {
+        format!("{:.1}k", n / 1_000.0)
+    } else {
+        format!("{:.1}", n)
     }
 }
 
@@ -1212,7 +1332,7 @@ pub fn format_stats_card_styled(stats: &Stats, color: bool) -> String {
             out.push_str(&format!(
                 "  {:<22} {:>14}  {}fresh tokens/s, cache reads excluded{}{}\n",
                 "Prefill Speed",
-                format!("{} t/s", fmt_scaled(prefill as u64)),
+                format!("{} t/s", fmt_rate(prefill)),
                 p.dim,
                 ctx,
                 p.reset
@@ -1220,9 +1340,9 @@ pub fn format_stats_card_styled(stats: &Stats, color: bool) -> String {
         }
         if let Some(eff) = stats.effective_ingestion_tps {
             out.push_str(&format!(
-                "  {:<22} {:>14}  {}prompt tokens incl. cache reads{}\n",
+                "  {:<22} {:>14}  {}prompt tokens incl. cache reads (not prefill speed){}\n",
                 "Effective Ingestion",
-                format!("{} t/s", fmt_scaled(eff as u64)),
+                format!("{} t/s", fmt_rate(eff)),
                 p.dim,
                 p.reset
             ));
@@ -1544,7 +1664,7 @@ fn parse_task_record(path: &Path) -> Option<(String, Option<u64>, Option<u64>)> 
 
 /// Bumped when the cached value shape changes (v7 excludes cancelled zombie tasks
 /// from `total_execution_ms`).
-pub(super) const TELEMETRY_CACHE_VERSION: u32 = 10;
+pub(super) const TELEMETRY_CACHE_VERSION: u32 = 11;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct TelemetryCache {
@@ -1576,7 +1696,7 @@ mod tests {
 
     #[test]
     fn derive_stats_exact_counts() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
 
         // Session A: 2 turns, 1 tool call (ok), 1 tool error, a final with
         // duration. (Token counts are realistic magnitudes so the derived
@@ -1647,7 +1767,7 @@ mod tests {
 
     #[test]
     fn empty_state_is_zeroed() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let s = derive_stats(&state, &Default::default());
         assert_eq!(s.total_sessions, 0);
         assert_eq!(s.total_turns, 0);
@@ -1669,7 +1789,7 @@ mod tests {
 
     #[test]
     fn corrupt_lines_are_skipped() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         write(
             &state.join("sessions/sc/events.jsonl"),
             concat!(
@@ -1690,7 +1810,7 @@ mod tests {
 
     #[test]
     fn write_stats_json_round_trips() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let s = derive_stats(&state, &Default::default());
         let path = write_stats_json(&state, &s).unwrap();
         assert!(path.exists());
@@ -1702,7 +1822,7 @@ mod tests {
 
     #[test]
     fn format_stats_card_renders_dashboard() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let s = derive_stats(&state, &Default::default());
         let card = format_stats_card(&s);
         assert!(card.contains("CASTOR OPERATIONAL TELEMETRY"));
@@ -1730,7 +1850,7 @@ mod tests {
     /// and its duration is attributed to the day of its terminal event.
     #[test]
     fn by_day_buckets_events_by_utc_date() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         write(&state.join("sessions/sa/events.jsonl"), TWO_DAY_LEDGER);
 
         let opts = StatsOptions {
@@ -1770,7 +1890,7 @@ mod tests {
     /// the daily map — keeping the JSON shape byte-identical to before.
     #[test]
     fn default_options_omit_daily() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         write(&state.join("sessions/sa/events.jsonl"), TWO_DAY_LEDGER);
         let s = derive_stats(&state, &Default::default());
         assert!(s.daily.is_none(), "daily must be None without --by-day");
@@ -1782,7 +1902,7 @@ mod tests {
     /// and the day-2 turn is kept. The boundary is inclusive (`>=`).
     #[test]
     fn since_filters_events_by_time_boundary() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         write(&state.join("sessions/sa/events.jsonl"), TWO_DAY_LEDGER);
 
         let cutoff = parse_timestamp_ms(&json!("2026-09-06T23:15:00.000Z")).unwrap();
@@ -1822,7 +1942,7 @@ mod tests {
     /// surviving events are bucketed by UTC day.
     #[test]
     fn since_and_by_day_compose() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         write(&state.join("sessions/sa/events.jsonl"), TWO_DAY_LEDGER);
 
         let cutoff = parse_timestamp_ms(&json!("2026-09-06T23:14:00.000Z")).unwrap();
@@ -1846,7 +1966,7 @@ mod tests {
     /// active and omits it otherwise.
     #[test]
     fn format_stats_card_shows_daily_when_by_day() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         write(&state.join("sessions/sa/events.jsonl"), TWO_DAY_LEDGER);
 
         let s_by_day = derive_stats(
@@ -1885,7 +2005,7 @@ mod tests {
     /// active (it cannot be proven inside the window).
     #[test]
     fn untimestamped_events_only_excluded_with_since() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         write(
             &state.join("sessions/sa/events.jsonl"),
             concat!(
@@ -1925,6 +2045,13 @@ mod tests {
         assert_eq!(fmt_scaled(15_400), "15.4k");
         assert_eq!(fmt_scaled(31_650_000), "31.65M");
         assert_eq!(fmt_scaled(1_526_923_211), "1.53B");
+
+        // Rate formatting never truncates through the u64 path: sub-10k
+        // rates keep one decimal, >=10k rates scale with a decimal.
+        assert_eq!(fmt_rate(111.7), "111.7");
+        assert_eq!(fmt_rate(9999.94), "9999.9");
+        assert_eq!(fmt_rate(15_628.6), "15.6k");
+        assert_eq!(fmt_rate(250_000.0), "250000");
 
         assert_eq!(fmt_usd_grouped(0.0), "$0.00");
         assert_eq!(fmt_usd_grouped(3370.38), "$3,370.38");
@@ -2011,7 +2138,7 @@ mod tests {
 
     #[test]
     fn telemetry_cache_roundtrip() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let cache_path = state.join(".stats_cache.json");
 
         let mut cache = TelemetryCache::default();
@@ -2049,7 +2176,7 @@ mod tests {
 
     #[test]
     fn telemetry_cache_speeds_up_derive_stats() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         write(
             &state.join("sessions/s1/events.jsonl"),
             concat!(
@@ -2096,7 +2223,7 @@ mod tests {
     /// (size, mtime), never frozen at the first terminal event.
     #[test]
     fn appended_finalized_session_is_reparsed() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let ledger = state.join("sessions/s1/events.jsonl");
         write(
             &ledger,
@@ -2130,7 +2257,7 @@ mod tests {
     /// status must be invalidated when the file bytes change.
     #[test]
     fn mutated_task_record_is_reparsed() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let path = state.join("tasks/task_1.json");
         write(
             &path,
@@ -2156,7 +2283,7 @@ mod tests {
     /// latest derivation without a separate writer.
     #[test]
     fn derive_stats_persists_stats_json() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let stats_path = state.join("telemetry/stats.json");
         assert!(
             !stats_path.exists(),
@@ -2197,7 +2324,7 @@ mod tests {
 
     #[test]
     fn derive_stats_folds_archived_baseline() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         write(
             &state.join("sessions/s1/events.jsonl"),
             "{\"type\":\"dispatch\",\"turn\":1,\"timestamp\":\"2026-10-06T10:00:00.000Z\",\"metrics\":{\"prompt_tokens\":1000,\"completion_tokens\":100}}\n",
@@ -2242,7 +2369,7 @@ mod tests {
 
     #[test]
     fn derive_stats_aggregates_task_execution_time() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         // Task with both bounds: 300ms execution window.
         write(
             &state.join("tasks/task_a.json"),
@@ -2276,7 +2403,7 @@ mod tests {
 
     #[test]
     fn derive_stats_counts_salvage_and_rejected_decomposition() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         // Pure completion: the only task that counts toward `completed`.
         write(
             &state.join("tasks/task_ok.json"),
@@ -2376,7 +2503,7 @@ mod tests {
 
     #[test]
     fn derive_stats_task_execution_time_is_cached_stably() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         write(
             &state.join("tasks/task_a.json"),
             "{\"id\":\"task_a\",\"status\":\"completed\",\"started_at\":1000,\"ended_at\":4000}",
@@ -2472,7 +2599,7 @@ mod tests {
 
     #[test]
     fn derive_stats_uses_engine_timings_only() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         write(
             &state.join("sessions/s1/events.jsonl"),
             concat!(
@@ -2496,9 +2623,48 @@ mod tests {
     /// A loud client-side burst (500 tokens in 1.25 s) is not a hardware
     /// measurement: without engine timings the velocity fields stay `None` and
     /// GPU compute stays zero, even when the session never writes a `final`.
+    /// A live ingestion rate of ~15.6k t/s must render as `15.6k t/s`, never
+    /// the `9.9k t/s` that truncating through `fmt_scaled(n as u64)` would
+    /// produce, and the ingestion row must state it is not prefill speed.
+    #[test]
+    fn styled_card_renders_ingestion_rate_without_truncation() {
+        let stats = Stats {
+            total_turns: 10,
+            engine_prefill_tps: Some(933.3),
+            effective_ingestion_tps: Some(15_628.6),
+            ..Default::default()
+        };
+        let card = format_stats_card_styled(&stats, false);
+        assert!(card.contains("15.6k t/s"), "card: {card}");
+        assert!(!card.contains("9.9k t/s"), "card: {card}");
+        assert!(
+            card.contains("not prefill speed"),
+            "ingestion label must not read as prefill speed: {card}"
+        );
+    }
+
+    /// Prefill divides engine fresh tokens by engine prefill time; ingestion
+    /// divides ALL prompt tokens (cache reads included) by the same window.
+    #[test]
+    fn ingestion_and_prefill_use_distinct_numerators() {
+        let (state, _guard) = tmp_state();
+        write(
+            &state.join("sessions/s1/events.jsonl"),
+            "{\"type\":\"dispatch\",\"turn\":1,\"timestamp\":\"2026-10-06T10:00:00.000Z\",\"metrics\":{\"prompt_tokens\":1000,\"cached_tokens\":800,\"completion_tokens\":50,\"engine_prompt_tokens\":200,\"engine_prompt_ms\":1000.0,\"engine_decode_tokens\":50,\"engine_decode_ms\":2000.0}}\n",
+        );
+
+        let stats = derive_stats(&state, &Default::default());
+        // Prefill: fresh tokens only → 200 / 1s = 200 t/s.
+        assert_eq!(stats.engine_prefill_tps, Some(200.0));
+        // Ingestion: cache reads included → 1000 / 1s = 1000 t/s.
+        assert_eq!(stats.effective_ingestion_tps, Some(1000.0));
+
+        let _ = fs::remove_dir_all(&state);
+    }
+
     #[test]
     fn client_burst_is_not_promoted_to_a_velocity_metric() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         write(
             &state.join("sessions/s1/events.jsonl"),
             "{\"type\":\"dispatch\",\"turn\":1,\"timestamp\":\"2026-10-06T10:00:00.000Z\",\"metrics\":{\"prompt_tokens\":1000,\"completion_tokens\":500,\"ttft_ms\":300.0,\"total_ms\":1550.0}}\n",
@@ -2514,7 +2680,7 @@ mod tests {
 
     #[test]
     fn extremes_true_renders_hall_of_fame() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         write(
             &state.join("sessions/s1/events.jsonl"),
             concat!(
@@ -2547,7 +2713,7 @@ mod tests {
 
     #[test]
     fn extremes_false_omits_hall_of_fame() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         write(
             &state.join("sessions/s1/events.jsonl"),
             "{\"type\":\"dispatch\",\"turn\":1,\"timestamp\":\"2026-10-06T10:00:00.000Z\",\"metrics\":{\"prompt_tokens\":50000,\"completion_tokens\":100,\"ttft_ms\":200.0,\"total_ms\":1000.0}}\n",
@@ -2561,6 +2727,103 @@ mod tests {
         let card = format_stats_card_styled(&stats, false);
         assert!(!card.contains("EXTREMES (HALL OF FAME)"), "card: {card}");
 
+        let _ = fs::remove_dir_all(&state);
+    }
+
+    // --- Certified v2 cohort --------------------------------
+
+    /// Pre-cutoff ledgers never produce a cohort: `v2_cohort` stays `None`
+    /// and the lifetime cumulative fields carry everything.
+    #[test]
+    fn v2_cohort_absent_without_post_cutoff_sessions() {
+        let (state, _guard) = tmp_state();
+        write(
+            &state.join("sessions/old/events.jsonl"),
+            "{\"type\":\"dispatch\",\"turn\":1,\"timestamp\":\"2026-12-04T23:59:59.000Z\",\"metrics\":{\"prompt_tokens\":1000,\"cached_tokens\":500,\"completion_tokens\":100,\"engine_prompt_tokens\":500,\"engine_prompt_ms\":100.0,\"engine_decode_tokens\":400,\"engine_decode_ms\":2000.0}}\n",
+        );
+        let stats = derive_stats(&state, &Default::default());
+        assert!(stats.v2_cohort.is_none(), "pre-cutoff must yield no cohort");
+        assert_eq!(stats.total_turns, 1);
+        assert_eq!(stats.total_prompt_tokens, 1000);
+        let _ = fs::remove_dir_all(&state);
+    }
+
+    /// The cohort headline metrics come exclusively from post-cutoff dispatch
+    /// turns while the lifetime totals keep every session's volume. Rates are
+    /// verified against hand-computed values:
+    /// - decode: 4230 tokens / 32 s = 132.2 tok/s (token-weighted; the tiny
+    ///   30-token request still contributes its tokens and time)
+    /// - prefill: 2300 fresh tokens / 23 s = 100 tok/s
+    /// - cache hit: 4750 / 5050 = 94.1%
+    /// - p95/peak over {25, 50, 200, 400} (the 30-token request is excluded):
+    ///   p95 index = ceil(4 * 0.95) = 4th sample = 450; peak = 450
+    /// - median TTFT over {100, 300, 900} = 300 ms
+    #[test]
+    fn v2_cohort_headline_metrics_are_cohort_scoped() {
+        let (state, _guard) = tmp_state();
+        // Legacy session: large but entirely pre-cutoff.
+        write(
+            &state.join("sessions/legacy/events.jsonl"),
+            "{\"type\":\"dispatch\",\"turn\":1,\"timestamp\":\"2026-11-01T00:00:00.000Z\",\"metrics\":{\"prompt_tokens\":100000,\"cached_tokens\":90000,\"completion_tokens\":5000,\"engine_prompt_tokens\":10000,\"engine_prompt_ms\":1000.0,\"engine_decode_tokens\":50000,\"engine_decode_ms\":100000.0}}\n",
+        );
+        // Certified session: three post-cutoff turns.
+        write(
+            &state.join("sessions/v2a/events.jsonl"),
+            concat!(
+                "{\"type\":\"dispatch\",\"turn\":1,\"timestamp\":\"2026-12-05T01:00:00.000Z\",\"metrics\":{\"prompt_tokens\":2000,\"cached_tokens\":1900,\"completion_tokens\":250,\"engine_prompt_tokens\":100,\"engine_prompt_ms\":1000.0,\"engine_decode_tokens\":500,\"engine_decode_ms\":20000.0,\"ttft_ms\":100.0}}\n",
+                "{\"type\":\"dispatch\",\"turn\":2,\"timestamp\":\"2026-12-05T02:00:00.000Z\",\"metrics\":{\"prompt_tokens\":2050,\"cached_tokens\":1850,\"completion_tokens\":500,\"engine_prompt_tokens\":200,\"engine_prompt_ms\":2000.0,\"engine_decode_tokens\":1000,\"engine_decode_ms\":5000.0,\"ttft_ms\":300.0}}\n",
+                "{\"type\":\"dispatch\",\"turn\":3,\"timestamp\":\"2026-12-06T03:00:00.000Z\",\"metrics\":{\"prompt_tokens\":1000,\"cached_tokens\":1000,\"completion_tokens\":800,\"engine_prompt_tokens\":2000,\"engine_prompt_ms\":20000.0,\"engine_decode_tokens\":2700,\"engine_decode_ms\":6000.0,\"ttft_ms\":900.0}}\n",
+                // A tiny decode request: counted in the cohort, excluded from
+                // the per-request rate samples (< 64 decode tokens).
+                "{\"type\":\"dispatch\",\"turn\":4,\"timestamp\":\"2026-12-06T04:00:00.000Z\",\"metrics\":{\"prompt_tokens\":0,\"cached_tokens\":0,\"completion_tokens\":30,\"engine_prompt_tokens\":0,\"engine_prompt_ms\":0.0,\"engine_decode_tokens\":30,\"engine_decode_ms\":1000.0}}\n",
+            ),
+        );
+        let stats = derive_stats(&state, &Default::default());
+        let cohort = stats.v2_cohort.as_ref().expect("cohort must be present");
+        assert_eq!(cohort.sessions, 1);
+        assert_eq!(cohort.turns, 4);
+        assert_eq!(cohort.prompt_tokens, 5050);
+        assert_eq!(cohort.cached_tokens, 4750);
+        assert_eq!(cohort.tokens, 5050 + 1580);
+        assert_eq!(cohort.cache_hit_pct, Some(94.1));
+        assert_eq!(cohort.decode_tps, Some(132.2));
+        assert_eq!(cohort.prefill_tps, Some(100.0));
+        assert_eq!(cohort.decode_p95_tps, Some(450.0));
+        assert_eq!(cohort.decode_peak_tps, Some(450.0));
+        assert_eq!(cohort.median_ttft_ms, Some(300.0));
+        // Lifetime totals keep the legacy session's volume.
+        assert_eq!(stats.total_sessions, 2);
+        assert_eq!(stats.total_prompt_tokens, 105050);
+        assert_eq!(stats.total_turns, 5);
+        let _ = fs::remove_dir_all(&state);
+    }
+
+    /// `v2_cohort` round-trips through `stats.json` and is omitted from JSON
+    /// entirely when absent (backward-compatible payload shape).
+    #[test]
+    fn v2_cohort_serializes_and_round_trips() {
+        let (state, _guard) = tmp_state();
+        let stats = derive_stats(&state, &Default::default());
+        let body = serde_json::to_string(&stats).unwrap();
+        assert!(
+            !body.contains("v2_cohort"),
+            "empty cohort must be omitted from JSON: {body}"
+        );
+
+        write(
+            &state.join("sessions/v2/events.jsonl"),
+            "{\"type\":\"dispatch\",\"turn\":1,\"timestamp\":\"2026-12-05T05:00:00.000Z\",\"metrics\":{\"prompt_tokens\":100,\"cached_tokens\":50,\"completion_tokens\":64,\"engine_prompt_tokens\":50,\"engine_prompt_ms\":500.0,\"engine_decode_tokens\":64,\"engine_decode_ms\":320.0,\"ttft_ms\":500.0}}\n",
+        );
+        let stats = derive_stats(&state, &Default::default());
+        let path = write_stats_json(&state, &stats).unwrap();
+        let back: Stats = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let cohort = back.v2_cohort.expect("cohort round-trips");
+        assert_eq!(cohort.sessions, 1);
+        assert_eq!(cohort.turns, 1);
+        assert_eq!(cohort.decode_tps, Some(200.0));
+        assert_eq!(cohort.prefill_tps, Some(100.0));
+        assert_eq!(cohort.cache_hit_pct, Some(50.0));
+        assert_eq!(cohort.median_ttft_ms, Some(500.0));
         let _ = fs::remove_dir_all(&state);
     }
 }

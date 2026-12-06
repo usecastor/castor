@@ -20,7 +20,7 @@ pub struct Cli {
     pub command: Option<Command>,
 }
 
-#[derive(Subcommand)]
+#[derive(Debug, Subcommand)]
 pub enum Command {
     /// Run the MCP server (default subcommand)
     Mcp,
@@ -60,6 +60,9 @@ pub enum Command {
     Server {
         /// Action: status, start, or stop
         action: String,
+        /// Stop even when a task is actively executing
+        #[arg(long)]
+        force: bool,
     },
     /// Manage configuration
     Config,
@@ -68,6 +71,27 @@ pub enum Command {
         /// Target client: claude, antigravity, or all
         #[arg(long, default_value = "all")]
         client: String,
+        /// Also write/sync the canonical CLAUDE.md and GEMINI.md protocol
+        /// docs alongside the MCP registration
+        #[arg(long)]
+        rules: bool,
+    },
+    /// Audit the canonical LLM contract registry (Cloud- and Local-facing)
+    Contracts {
+        /// Filter by audience: cloud, local, or all
+        #[arg(long, default_value = "all")]
+        audience: String,
+        /// Output format: summary, full, json, markdown, or html
+        #[arg(long, default_value = "summary")]
+        format: String,
+        /// Write the rendered output to a file instead of stdout
+        #[arg(long)]
+        out: Option<String>,
+        /// Drift-verification gate: exit non-zero when CLAUDE.md/GEMINI.md
+        /// diverge from the canonical protocol or any contract cites a
+        /// deleted v1 module path
+        #[arg(long)]
+        check: bool,
     },
     /// View telemetry and operational statistics
     Stats {
@@ -124,19 +148,23 @@ fn now_epoch_ms() -> u64 {
 /// Run the `server` subcommand against the engine lifecycle.
 ///
 /// `status` runs the canary and returns one honest line: `healthy: model {id}
-/// listed` (where `{id}` is the detected model id) or `unhealthy: {reason}`
-/// (the verbatim reason). The model id is resolved dynamically — when
-/// `config.model` is `None` or `"auto"` the canary auto-binds to the engine's
-/// single served model, so the report names what is actually running (never a
-/// stale configured value, and never an `unwrap` panic). `start` boots the
-/// engine (an already-healthy engine is a success short-circuit, printed as
-/// such). `stop` stops it. Returns the line to print plus whether the action
-/// succeeded (drives the exit code). Errors are returned as a typed message
-/// string.
+/// listed` (where `{id}` is the detected model id), `healthy (model endpoint
+/// unavailable)` when the engine answers health but no model id can be
+/// confirmed, or `unhealthy: {reason}` (the verbatim reason). The model id is
+/// resolved dynamically — when `config.model` is `None` or `"auto"` the canary
+/// auto-binds to the engine's single served model, so the report names what is
+/// actually running (never a stale configured value, and never an `unwrap`
+/// panic). `start` boots the engine (an already-healthy engine is a success
+/// short-circuit, printed as such). `stop` stops it; without `force` it refuses
+/// while a task is queued or actively executing — stopping would kill the
+/// worker's engine mid-dispatch. Returns the line to print plus whether the
+/// action succeeded (drives the exit code). Errors are returned as a typed
+/// message string.
 pub async fn run_server(
     action: &str,
     config: &config::Config,
     state: &state::StateDir,
+    force: bool,
 ) -> Result<(String, bool), String> {
     let lc = engine::EngineLifecycle::new(config, state);
     match action {
@@ -147,11 +175,14 @@ pub async fn run_server(
             // id the canary validated (never a second, inconsistent probe).
             let healthy = lc.canary().await;
             let line = if healthy {
-                let detected = lc
-                    .canary_model()
-                    .await
-                    .unwrap_or_else(|| config.model.clone().unwrap_or_else(|| "auto".into()));
-                format!("healthy: model {detected} listed")
+                match lc.canary_model().await {
+                    Some(detected) => format!("healthy: model {detected} listed"),
+                    // The engine is healthy (a /health candidate answered)
+                    // but the models endpoint could not confirm a model id
+                    // (transport error, non-200, or an ambiguous/empty list).
+                    // Report that honestly — never fabricate a model name.
+                    None => "healthy (model endpoint unavailable)".to_string(),
+                }
             } else {
                 "unhealthy: canary failed (engine not healthy)".to_string()
             };
@@ -164,10 +195,35 @@ pub async fn run_server(
             }
             Err(e) => Err(format!("server: {e}")),
         },
-        "stop" => match lc.stop().await {
-            Ok(()) => Ok(("engine stopped".to_string(), true)),
-            Err(e) => Err(format!("server: {e}")),
-        },
+        "stop" => {
+            // Refuse to kill the engine under an active task unless the
+            // caller forces it: the worker's in-flight session would lose its
+            // engine mid-dispatch.
+            if !force {
+                let registry = task::registry::TaskRegistry::new(state);
+                let active: Vec<String> = registry
+                    .list()
+                    .await
+                    .into_iter()
+                    .filter(|t| {
+                        t.status == task::registry::TaskStatus::Executing
+                            || t.status == task::registry::TaskStatus::Queued
+                    })
+                    .map(|t| t.id)
+                    .collect();
+                if !active.is_empty() {
+                    return Err(format!(
+                        "server: refusing to stop while {} task(s) are active ({}); re-run with --force to stop anyway",
+                        active.len(),
+                        active.join(", ")
+                    ));
+                }
+            }
+            match lc.stop().await {
+                Ok(()) => Ok(("engine stopped".to_string(), true)),
+                Err(e) => Err(format!("server: {e}")),
+            }
+        }
         other => Err(format!(
             "server: unknown action '{other}' (expected status, start, or stop)"
         )),
@@ -282,6 +338,18 @@ pub fn run_install(
     client: &str,
     config_path_override: Option<&std::path::Path>,
 ) -> Result<String, String> {
+    run_install_with_rules(client, config_path_override, false)
+}
+
+/// `run_install` plus the `--rules` sync: writes the canonical
+/// `cloud::LEAD_ARCHITECT_PROTOCOL` bytes to `CLAUDE.md` and `GEMINI.md` in
+/// the current working directory (the repo root convention), atomically via
+/// temp+rename, and reports one line per file.
+fn run_install_with_rules(
+    client: &str,
+    config_path_override: Option<&std::path::Path>,
+    rules: bool,
+) -> Result<String, String> {
     let targets: Vec<&str> = match client {
         "claude" => vec!["claude"],
         "antigravity" => vec!["antigravity"],
@@ -302,7 +370,75 @@ pub fn run_install(
         out.push_str(&line);
         out.push('\n');
     }
+    if rules {
+        for name in ["CLAUDE.md", "GEMINI.md"] {
+            let path = std::path::PathBuf::from(name);
+            let protocol = crate::contracts::cloud::LEAD_ARCHITECT_PROTOCOL;
+            let current = std::fs::read_to_string(&path).ok();
+            if current.as_deref() == Some(protocol) {
+                out.push_str(&format!("install: {} already canonical\n", name));
+                continue;
+            }
+            let tmp = path.with_extension("md.tmp");
+            std::fs::write(&tmp, protocol)
+                .map_err(|e| format!("install: cannot write {}: {e}", tmp.display()))?;
+            std::fs::rename(&tmp, &path).map_err(|e| {
+                format!(
+                    "install: cannot rename {} -> {}: {e}",
+                    tmp.display(),
+                    path.display()
+                )
+            })?;
+            out.push_str(&format!("install: wrote canonical {name}\n"));
+        }
+    }
     Ok(out)
+}
+
+/// Run the `contracts` subcommand: render (or drift-check) the canonical
+/// contract registry. Pure rendering lives in
+/// [`crate::contracts::render`]; this is the IO / exit-code shell.
+fn run_contracts(
+    audience: &str,
+    format: &str,
+    out: Option<&str>,
+    check: bool,
+) -> Result<String, String> {
+    if check {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let report = crate::contracts::render::run_check(&root);
+        if report.ok() {
+            return Ok("contracts check: OK (docs canonical, no deleted v1 paths)".to_string());
+        }
+        let mut msg = String::from("contracts check: DRIFT DETECTED\n");
+        for f in &report.failures {
+            msg.push_str("  - ");
+            msg.push_str(f);
+            msg.push('\n');
+        }
+        return Err(msg);
+    }
+
+    let entries = crate::contracts::render::filter(&crate::contracts::all_contracts(), Some(audience));
+    let rendered = match format {
+        "summary" => crate::contracts::render::render_summary(&entries),
+        "full" | "markdown" => crate::contracts::render::render_markdown(&entries),
+        "json" => crate::contracts::render::render_json(&entries),
+        "html" => crate::contracts::render::render_html(&entries),
+        other => {
+            return Err(format!(
+                "contracts: unknown format '{other}' (expected summary, full, json, markdown, or html)"
+            ));
+        }
+    };
+    match out {
+        Some(path) => {
+            std::fs::write(path, rendered)
+                .map_err(|e| format!("contracts: cannot write {path}: {e}"))?;
+            Ok(format!("contracts: wrote {} contract(s) to {path}", entries.len()))
+        }
+        None => Ok(rendered),
+    }
 }
 
 /// Run the CLI application from command-line arguments.
@@ -402,11 +538,11 @@ pub async fn run_with(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let port = port.unwrap_or(18030);
             task::trace::serve_trace(&state, port).await?;
         }
-        Command::Server { action } => {
+        Command::Server { action, force } => {
             let loaded = config::load().map_err(|e| format!("config: {e}"))?;
             let state = state::StateDir::from_config(&loaded.config);
             let _ = state.ensure();
-            match run_server(&action, &loaded.config, &state).await {
+            match run_server(&action, &loaded.config, &state, force).await {
                 Ok((text, ok)) => {
                     println!("{text}");
                     if !ok {
@@ -425,8 +561,22 @@ pub async fn run_with(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 std::process::exit(1);
             }
         }
-        Command::Install { client } => match run_install(&client, None) {
-            Ok(text) => print!("{text}"),
+        Command::Install { client, rules } => {
+            match run_install_with_rules(&client, None, rules) {
+                Ok(text) => print!("{text}"),
+                Err(msg) => {
+                    eprintln!("castor: {msg}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Command::Contracts {
+            audience,
+            format,
+            out,
+            check,
+        } => match run_contracts(&audience, &format, out.as_deref(), check) {
+            Ok(text) => println!("{text}"),
             Err(msg) => {
                 eprintln!("castor: {msg}");
                 std::process::exit(1);
@@ -608,19 +758,18 @@ mod tests {
         assert!(matches!(
             cli.command,
             Some(Command::Server {
-                action
+                action,
+                force: false,
             }) if action == "start"
         ));
     }
 
     static CLEAN_TMP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-    fn clean_tmp_dir() -> std::path::PathBuf {
+    fn clean_tmp_dir() -> (std::path::PathBuf, crate::platform::TempDirGuard) {
         let n = CLEAN_TMP.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let p = std::env::temp_dir().join(format!("castor-clean-{}-{}", std::process::id(), n));
-        let _ = std::fs::remove_dir_all(&p);
-        std::fs::create_dir_all(&p).unwrap();
-        p
+        let guard = crate::platform::TempDirGuard::new(&format!("castor-clean-{n}"));
+        (guard.path().to_path_buf(), guard)
     }
 
     // --- run_server behavior tests ------------------------------------------
@@ -664,8 +813,12 @@ mod tests {
             searxng_url: None,
             brave_api_key: None,
             boot_timeout_secs: 180,
+            dgi_enabled: true,
             dgi_reject_margin: 1.5,
             dgi_bypass_warm_session: false,
+            dgi_reasoning_effort: "low".to_string(),
+            dgi_timeout_secs: 30,
+            dgi_fail_open: false,
             reasoning_open_tag: concat!("<th", "ink>").to_string(),
             reasoning_close_tag: concat!("</th", "ink>").to_string(),
             turn_timeout_secs: 600,
@@ -679,25 +832,100 @@ mod tests {
 
     #[tokio::test]
     async fn run_server_status_reports_canary() {
-        let state = state::StateDir::new(clean_tmp_dir());
+        let (state_dir, _guard) = clean_tmp_dir();
+        let state = state::StateDir::new(state_dir);
         let _ = state.ensure();
 
         // Healthy: the mock lists the configured model.
         let port = start_models_mock(vec!["test-model".into()]).await;
         let cfg = server_test_config(&state, port);
-        let (line, ok) = run_server("status", &cfg, &state).await.unwrap();
+        let (line, ok) = run_server("status", &cfg, &state, false).await.unwrap();
         assert_eq!(line, "healthy: model test-model listed");
         assert!(ok, "healthy status must exit 0");
 
         // Unhealthy: nothing listens on the engine port (offline, ephemeral).
         let cfg2 = server_test_config(&state, 1);
-        let (line2, ok2) = run_server("status", &cfg2, &state).await.unwrap();
+        let (line2, ok2) = run_server("status", &cfg2, &state, false).await.unwrap();
         assert_eq!(line2, "unhealthy: canary failed (engine not healthy)");
         assert!(!ok2, "unhealthy status must exit 1");
 
         // Unknown action is a typed error.
-        let err = run_server("reboot", &cfg, &state).await.unwrap_err();
+        let err = run_server("reboot", &cfg, &state, false).await.unwrap_err();
         assert!(err.contains("unknown action"), "{err}");
+
+        let _ = std::fs::remove_dir_all(state.root());
+    }
+
+    #[tokio::test]
+    async fn server_status_reports_unavailable_endpoint_honestly() {
+        // A healthy engine whose models endpoint cannot confirm a model id
+        // (404) must report `healthy (model endpoint unavailable)` — never a
+        // fabricated model name like `auto`.
+        let (state_dir, _guard) = clean_tmp_dir();
+        let state = state::StateDir::new(state_dir);
+        let app = axum::Router::new().route(
+            "/health",
+            axum::routing::get(|| async { axum::Json(serde_json::json!({"status": "ok"})) }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let mut cfg = server_test_config(&state, port);
+        // Pin the base URL to the mock. The configured model is `auto`, so
+        // readiness short-circuits on health-ok without a model check, while
+        // `canary_model` (which needs the models endpoint to bind) finds no
+        // confirmable id — the honest `None` path.
+        cfg.base_url = Some(format!("http://127.0.0.1:{port}/v1"));
+        cfg.model = Some("auto".into());
+        let (line, ok) = run_server("status", &cfg, &state, false).await.unwrap();
+        assert!(ok, "health-ok engine must exit 0");
+        assert_eq!(line, "healthy (model endpoint unavailable)");
+
+        let _ = std::fs::remove_dir_all(state.root());
+    }
+
+    #[tokio::test]
+    async fn server_stop_refuses_with_active_task_unless_forced() {
+        // With a task actively executing, `stop` (force=false) refuses with a
+        // clear error naming the task; force=true proceeds. The engine itself
+        // is unowned here (no launch/stop command, nothing to kill), so the
+        // forced path exercises the refusal gate only.
+        let (state_dir, _guard) = clean_tmp_dir();
+        let state = state::StateDir::new(state_dir);
+        let cfg = server_test_config(&state, 1);
+
+        // Seed an actively executing task record.
+        let registry = task::registry::TaskRegistry::new(&state);
+        let id = registry
+            .create(
+                "force-test dispatch",
+                "D:/usecastor/castor",
+                "castor_force_test",
+            )
+            .await
+            .unwrap();
+        let _ = registry
+            .update(&id, |t| {
+                t.status = task::registry::TaskStatus::Executing;
+            })
+            .await;
+
+        let err = run_server("stop", &cfg, &state, false).await.unwrap_err();
+        assert!(
+            err.contains("refusing to stop") && err.contains(&id),
+            "expected a clear refusal naming the active task {id}, got: {err}"
+        );
+
+        // force=true proceeds past the gate (the stop itself then fails
+        // honestly because the engine is unowned — that proves the gate was
+        // passed, not the refusal).
+        let err2 = run_server("stop", &cfg, &state, true).await.unwrap_err();
+        assert!(
+            !err2.contains("refusing to stop"),
+            "forced stop must bypass the active-task gate, got: {err2}"
+        );
 
         let _ = std::fs::remove_dir_all(state.root());
     }
@@ -730,7 +958,8 @@ mod tests {
 
     #[tokio::test]
     async fn run_server_status_reports_auto_bound_model() {
-        let state = state::StateDir::new(clean_tmp_dir());
+        let (state_dir, _guard) = clean_tmp_dir();
+        let state = state::StateDir::new(state_dir);
         let _ = state.ensure();
 
         let port = start_vllm_status_mock().await;
@@ -739,14 +968,14 @@ mod tests {
         // the engine's single served model; the status reports that id.
         let mut cfg_auto = server_test_config(&state, port);
         cfg_auto.model = None;
-        let (line_auto, ok_auto) = run_server("status", &cfg_auto, &state).await.unwrap();
+        let (line_auto, ok_auto) = run_server("status", &cfg_auto, &state, false).await.unwrap();
         assert_eq!(line_auto, "healthy: model auto-bound-model listed");
         assert!(ok_auto, "auto-bound healthy status must exit 0");
 
         // Adaptive model: `model = "auto"` behaves identically.
         let mut cfg_auto_kw = server_test_config(&state, port);
         cfg_auto_kw.model = Some("auto".into());
-        let (line_kw, ok_kw) = run_server("status", &cfg_auto_kw, &state).await.unwrap();
+        let (line_kw, ok_kw) = run_server("status", &cfg_auto_kw, &state, false).await.unwrap();
         assert_eq!(line_kw, "healthy: model auto-bound-model listed");
         assert!(ok_kw, "auto-keyword healthy status must exit 0");
 
@@ -755,7 +984,7 @@ mod tests {
         // legacy "no model configured").
         let mut cfg_off = server_test_config(&state, 1);
         cfg_off.model = None;
-        let (line_off, ok_off) = run_server("status", &cfg_off, &state).await.unwrap();
+        let (line_off, ok_off) = run_server("status", &cfg_off, &state, false).await.unwrap();
         assert_eq!(line_off, "unhealthy: canary failed (engine not healthy)");
         assert!(!ok_off, "offline status must exit 1");
 
@@ -766,17 +995,15 @@ mod tests {
 
     static INSTALL_TMP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-    fn install_tmp_dir() -> std::path::PathBuf {
+    fn install_tmp_dir() -> (std::path::PathBuf, crate::platform::TempDirGuard) {
         let n = INSTALL_TMP.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let p = std::env::temp_dir().join(format!("castor-install-{}-{}", std::process::id(), n));
-        let _ = std::fs::remove_dir_all(&p);
-        std::fs::create_dir_all(&p).unwrap();
-        p
+        let guard = crate::platform::TempDirGuard::new(&format!("castor-install-{n}"));
+        (guard.path().to_path_buf(), guard)
     }
 
     #[test]
     fn install_creates_entry_in_missing_file() {
-        let dir = install_tmp_dir();
+        let (dir, _guard) = install_tmp_dir();
         let cfg = dir.join("mcp_config.json");
         assert!(!cfg.exists());
 
@@ -796,7 +1023,7 @@ mod tests {
 
     #[test]
     fn install_is_idempotent() {
-        let dir = install_tmp_dir();
+        let (dir, _guard) = install_tmp_dir();
         let cfg = dir.join("mcp_config.json");
 
         let first = run_install("antigravity", Some(&cfg)).unwrap();
@@ -817,7 +1044,7 @@ mod tests {
 
     #[test]
     fn install_preserves_unrelated_keys() {
-        let dir = install_tmp_dir();
+        let (dir, _guard) = install_tmp_dir();
         let cfg = dir.join("mcp_config.json");
         std::fs::write(
             &cfg,
@@ -849,7 +1076,7 @@ mod tests {
 
     #[test]
     fn install_updates_existing_entry_in_place() {
-        let dir = install_tmp_dir();
+        let (dir, _guard) = install_tmp_dir();
         let cfg = dir.join("mcp_config.json");
         std::fs::write(
             &cfg,
@@ -872,7 +1099,7 @@ mod tests {
 
     #[test]
     fn install_rejects_invalid_client() {
-        let dir = install_tmp_dir();
+        let (dir, _guard) = install_tmp_dir();
         let cfg = dir.join("mcp_config.json");
         let err = run_install("gemini", Some(&cfg)).unwrap_err();
         assert!(err.contains("unknown client"), "{err}");
@@ -882,12 +1109,80 @@ mod tests {
 
     #[test]
     fn install_all_writes_both_targets() {
-        let dir = install_tmp_dir();
+        let (dir, _guard) = install_tmp_dir();
         let cfg = dir.join("mcp_config.json");
         let out = run_install("all", Some(&cfg)).unwrap();
         // With a single override path both targets write the same file;
         // the summary must mention it twice (one line per target).
         assert_eq!(out.lines().count(), 2, "{out}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- contracts subcommand tests -----------------------------------------
+
+    #[test]
+    fn contracts_parses_defaults() {
+        let cli = Cli::parse_from(["castor", "contracts"]);
+        match cli.command {
+            Some(Command::Contracts {
+                audience,
+                format,
+                out,
+                check,
+            }) => {
+                assert_eq!(audience, "all");
+                assert_eq!(format, "summary");
+                assert!(out.is_none());
+                assert!(!check);
+            }
+            other => panic!("expected Contracts, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn contracts_check_gate_passes() {
+        let out = run_contracts("all", "summary", None, true).expect("drift gate must pass");
+        assert!(out.contains("OK"), "{out}");
+    }
+
+    #[test]
+    fn contracts_rejects_unknown_format_and_audience_paths() {
+        let err = run_contracts("all", "yaml", None, false).unwrap_err();
+        assert!(err.contains("unknown format"), "{err}");
+        // An invalid audience is a hard contract of the filter kernel.
+        let result = std::panic::catch_unwind(|| {
+            crate::contracts::render::filter(&crate::contracts::all_contracts(), Some("bogus"))
+        });
+        assert!(result.is_err(), "unknown audience must panic");
+    }
+
+    #[test]
+    fn contracts_summary_json_html_render_clean() {
+        let summary = run_contracts("all", "summary", None, false).unwrap();
+        assert!(summary.contains("cloud.server-instructions"));
+        assert!(summary.contains("local.tool.bash"));
+        let json = run_contracts("cloud", "json", None, false).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert!(parsed.as_array().unwrap().iter().all(|e| e["audience"] == "cloud"));
+        let html = run_contracts("all", "html", None, false).unwrap();
+        assert!(html.starts_with("<!doctype html>"));
+        assert!(html.contains("cloud.server-instructions"));
+    }
+
+    #[test]
+    fn contracts_out_writes_file() {
+        let (dir, _guard) = install_tmp_dir();
+        let out_path = dir.join("contracts.html");
+        let summary = run_contracts(
+            "local",
+            "html",
+            Some(out_path.to_str().unwrap()),
+            false,
+        )
+        .unwrap();
+        assert!(summary.contains("wrote"), "{summary}");
+        let html = std::fs::read_to_string(&out_path).unwrap();
+        assert!(html.starts_with("<!doctype html>"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

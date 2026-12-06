@@ -148,7 +148,10 @@ fn pattern_blocks() -> &'static [(&'static str, Regex)] {
                 "disk partitioning",
                 Regex::new(r"\b(mkfs(\.[a-z0-9]+)?|fdisk|parted)\b").unwrap(),
             ),
-            ("drive format", Regex::new(r"\bformat\s+[A-Za-z]:").unwrap()),
+            (
+                "drive format",
+                Regex::new(r"\bformat(\.com|\.exe)?\s+[A-Za-z]:").unwrap(),
+            ),
             (
                 "dd to raw device",
                 Regex::new(r"\bdd\s+.*of=/dev/(sd[a-z]|nvme|hd[a-z]|vd[a-z])").unwrap(),
@@ -345,6 +348,60 @@ fn is_flag(token: &str) -> bool {
 
 fn has_unexpanded_ref(operand: &str) -> bool {
     operand.contains('$') || operand.contains('`')
+}
+
+/// Does this `git clean` flag carry a destructive action (`-f` force, `-d`
+/// directories, `-x` ignored files)? Handles single flags (`-f`, `-d`, `-x`),
+/// clusters (`-fd`, `-fdx`), and `--force` / `--dirs` / `--ignored` long forms.
+/// A cluster containing the dry-run flag `-n` is a preview, never destructive
+/// (`git clean -nd` lists what *would* be removed), so it never matches.
+fn git_clean_destructive(tok: &str) -> bool {
+    let lower = tok.to_ascii_lowercase();
+    if let Some(long) = lower.strip_prefix("--") {
+        return matches!(long, "force" | "force-ignore" | "dirs" | "ignored");
+    }
+    match lower.strip_prefix('-') {
+        Some(cluster) => {
+            !cluster.contains('n') && cluster.chars().any(|c| matches!(c, 'f' | 'd' | 'x'))
+        }
+        None => false,
+    }
+}
+
+/// If this token stream (at or after `head_idx`) contains a shell redirection
+/// operator (`>` or `>>`), return the raw target. `tokenize` strips whitespace,
+/// so both forms collapse differently: the separate-operator form
+/// (`cmd > /etc/hosts`) yields a bare `>` / `>>` token with the target as the
+/// NEXT token, while the attached form (`cmd >/etc/hosts`) yields one token
+/// whose tail after the operator is the target. A `>` that is part of an fd
+/// duplication (`2>&1`) is not a file redirection and is skipped.
+fn redirect_target(tokens: &[String], head_idx: usize) -> Option<String> {
+    let mut iter = tokens.iter().skip(head_idx).peekable();
+    while let Some(tok) = iter.next() {
+        if tok == ">" || tok == ">>" {
+            // Separate-operator form: the target is the following token.
+            if let Some(next) = iter.peek() {
+                return Some((*next).clone());
+            }
+            return None;
+        }
+        if let Some(pos) = tok.find('>') {
+            let before = &tok[..pos];
+            let after = &tok[pos + 1..];
+            // `2>&1`-style fd duplication, or a bare operator inside a larger
+            // token with nothing attached: not a file redirection.
+            if after.starts_with('&')
+                || (before.len() == 1 && before.chars().all(|c| c.is_ascii_digit()))
+            {
+                continue;
+            }
+            let attached = after.trim_start_matches('>').trim();
+            if !attached.is_empty() {
+                return Some(attached.to_string());
+            }
+        }
+    }
+    None
 }
 
 fn is_env_assignment(token: &str) -> bool {
@@ -1024,6 +1081,43 @@ fn analyze_segment(cmd: &str, cwd: &str, home: &str, depth: usize) -> Result<(),
             if is_protected_root(&normalized) {
                 return Err(ShellPolicyError::ProtectedRoot(operand.clone(), normalized));
             }
+        }
+    }
+
+    // `find ... -delete`: a destructive-verb operand scan cannot see it (the
+    // path operands are flags / predicates), so refuse the deletion action
+    // outright at any token position in the segment.
+    if name == "find" && tokens.iter().skip(i + 1).any(|t| t == "-delete") {
+        return Err(ShellPolicyError::ProhibitedPattern(
+            "find -delete (recursive file deletion)".to_string(),
+        ));
+    }
+
+    // `git clean` with destructive force / directory / ignored-file flags
+    // (`-f`, `-d`, `-x`, and clusters such as `-fdx`). Plain `git clean -n`
+    // (dry run) is allowed.
+    if name == "git"
+        && tokens
+            .get(i + 1)
+            .is_some_and(|t| t.eq_ignore_ascii_case("clean"))
+        && tokens.iter().skip(i + 2).any(|t| git_clean_destructive(t))
+    {
+        return Err(ShellPolicyError::ProhibitedPattern(
+            "git clean with force/dir/ignored flags".to_string(),
+        ));
+    }
+
+    // Shell redirections (`>` / `>>`) whose target is a protected system path
+    // or a protected root outside the workspace: in-place overwrite of
+    // protected files. Redirection into ordinary workspace paths is allowed.
+    if let Some(target) = redirect_target(&tokens, i) {
+        if has_unexpanded_ref(&target) {
+            return Err(ShellPolicyError::UnexpandedReference(target));
+        }
+        let is_win = is_windows_context(&name, cwd, home);
+        let normalized = normalize_operand(&target, cwd, home, is_win);
+        if is_protected_root(&normalized) {
+            return Err(ShellPolicyError::ProtectedRoot(target, normalized));
         }
     }
 

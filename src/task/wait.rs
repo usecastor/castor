@@ -24,7 +24,7 @@ use axum::Router;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -102,6 +102,7 @@ impl StatusServer {
         Router::new()
             .route("/task/{id}/wait", get(wait_handler))
             .route("/task/{id}/status", get(status_handler))
+            .route("/tasks/cancel_all", post(cancel_all_handler))
             .with_state(self.clone())
             .merge(super::trace::trace_router(
                 self.inner.registry.state_dir().clone(),
@@ -394,6 +395,43 @@ async fn status_handler(
         )
             .into_response(),
     }
+}
+
+/// POST /tasks/cancel_all
+///
+/// Cancels every active (queued or executing) task, sharing the exact
+/// cancellation semantics of the MCP `castor_task(action="cancel_all")`
+/// handler: kill each task's recorded worker process tree, cancel the record
+/// idempotently (a worker that already reached a different terminal state
+/// first keeps that state), and reap stale slot leases before and after.
+/// Returns `{"cancelled": count, "task_ids": [...]}`.
+async fn cancel_all_handler(State(server): State<StatusServer>) -> Response {
+    let inner = &server.inner;
+    let gate = crate::task::semaphore::TaskGate::new(&inner.state, 1);
+    let _ = gate.reap_slots();
+    let tasks = inner.registry.list().await;
+    let mut cancelled: Vec<String> = Vec::new();
+    for t in tasks {
+        if !t.status.is_terminal() {
+            if let Some(pid) = t.pid {
+                crate::platform::kill_process_tree(pid);
+            }
+            // Idempotent cancel: never errors on a task whose worker reached
+            // a different terminal state first.
+            let _ = inner
+                .registry
+                .cancel(&t.id, Some("Cancelled by request.".into()))
+                .await;
+            cancelled.push(t.id);
+        }
+    }
+    // Reap any stale slots left behind by killed workers.
+    let _ = gate.reap_slots();
+    (
+        StatusCode::OK,
+        json!({"cancelled": cancelled.len(), "task_ids": cancelled}).to_string(),
+    )
+        .into_response()
 }
 
 // ---------------------------------------------------------------------------
@@ -749,6 +787,13 @@ fn spawn_detached(state: &StateDir, port: u16) -> Option<std::process::Child> {
         // Do not combine with DETACHED_PROCESS (0x00000008), which is mutually
         // exclusive with CREATE_NO_WINDOW on CreateProcessW.
         cmd.creation_flags(0x0800_0200);
+        // Sever std-handle inheritance BEFORE spawning: `std::process` uses
+        // `CreateProcessW(bInheritHandles = TRUE)`, and this process's std
+        // handles are inheritable by default. Without this, a self-spawned
+        // status daemon under a piped-stdout caller (e.g. `cargo test`)
+        // holds the pipe write-end open after the parent exits, so upstream
+        // readers never see EOF and block forever.
+        crate::platform::clear_std_handle_inherit();
     }
     match cmd.spawn() {
         Ok(child) => {
@@ -877,12 +922,12 @@ mod tests {
 
     static TMP: AtomicUsize = AtomicUsize::new(0);
 
-    fn tmp_state() -> StateDir {
+    fn tmp_state() -> (StateDir, crate::platform::TempDirGuard) {
         let n = TMP.fetch_add(1, Ord::SeqCst);
-        let p = std::env::temp_dir().join(format!("castor-wait-{}-{}", std::process::id(), n));
-        let s = StateDir::new(p);
+        let guard = crate::platform::TempDirGuard::new(&format!("castor-wait-{n}"));
+        let s = StateDir::new(guard.path().to_path_buf());
         s.ensure().unwrap();
-        s
+        (s, guard)
     }
 
     /// A dead pid (spawn a child, wait for it to exit).
@@ -909,9 +954,80 @@ mod tests {
         (status, body)
     }
 
+    async fn http_post(addr: &SocketAddr, path: &str) -> (u16, String) {
+        let url = format!("http://{addr}{path}");
+        let client = reqwest::Client::new();
+        let res = client.post(&url).send().await.unwrap();
+        let status = res.status().as_u16();
+        let body = res.text().await.unwrap();
+        (status, body)
+    }
+
+    #[tokio::test]
+    async fn cancel_all_endpoint_cancels_every_active_task() {
+        let (state, _guard) = tmp_state();
+        let server = StatusServer::new(&state);
+        let reg = server.inner.registry.clone();
+        let addr = server.serve_ephemeral().await.unwrap();
+
+        // Seed two active tasks and one already-terminal task.
+        let id_q = reg.create("queued dispatch", "/tmp", "sq").await.unwrap();
+        let id_e = reg.create("executing dispatch", "/tmp", "se").await.unwrap();
+        let _ = reg
+            .transition(&id_e, TaskStatus::Executing, None)
+            .await
+            .unwrap();
+        let id_d = reg.create("done dispatch", "/tmp", "sd").await.unwrap();
+        let _ = reg
+            .transition(&id_d, TaskStatus::Completed, Some("ok".into()))
+            .await
+            .unwrap();
+
+        let (status, body) = http_post(&addr, "/tasks/cancel_all").await;
+        assert_eq!(status, 200);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["cancelled"], 2, "both active tasks must be cancelled: {body}");
+        let ids: Vec<String> = serde_json::from_value(v["task_ids"].clone()).unwrap();
+        assert!(ids.contains(&id_q) && ids.contains(&id_e), "ids: {ids:?}");
+        assert!(!ids.contains(&id_d), "terminal task must not be listed: {ids:?}");
+
+        // Both records are now cancelled on disk.
+        let q = reg.read_disk(&id_q);
+        let e = reg.read_disk(&id_e);
+        match q {
+            crate::task::registry::DiskRead::Ok(rec) => {
+                assert_eq!(rec.status, TaskStatus::Cancelled);
+            }
+            other => panic!("queued task should be readable on disk: {other:?}"),
+        }
+        match e {
+            crate::task::registry::DiskRead::Ok(rec) => {
+                assert_eq!(rec.status, TaskStatus::Cancelled);
+            }
+            other => panic!("executing task should be readable on disk: {other:?}"),
+        }
+
+        // A second call is idempotent: nothing left to cancel.
+        let (status2, body2) = http_post(&addr, "/tasks/cancel_all").await;
+        assert_eq!(status2, 200);
+        let v2: serde_json::Value = serde_json::from_str(&body2).unwrap();
+        assert_eq!(v2["cancelled"], 0);
+        assert_eq!(v2["task_ids"].as_array().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn cancel_all_requires_post() {
+        let (state, _guard) = tmp_state();
+        let server = StatusServer::new(&state);
+        let addr = server.serve_ephemeral().await.unwrap();
+        // GET on the cancel_all path must 405 (route is POST-only).
+        let (status, _) = http_get(&addr, "/tasks/cancel_all").await;
+        assert_eq!(status, 405);
+    }
+
     #[tokio::test]
     async fn wait_wakes_on_completed() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let server = StatusServer::new(&state);
         let reg = server.inner.registry.clone();
         let addr = server.serve_ephemeral().await.unwrap();
@@ -953,7 +1069,7 @@ mod tests {
 
     #[tokio::test]
     async fn wait_wakes_on_failed_with_honest_status() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let server = StatusServer::new(&state);
         let reg = server.inner.registry.clone();
         let addr = server.serve_ephemeral().await.unwrap();
@@ -988,7 +1104,7 @@ mod tests {
 
     #[tokio::test]
     async fn wait_timeout_path() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let server = StatusServer::new(&state);
         let reg = server.inner.registry.clone();
         let addr = server.serve_ephemeral().await.unwrap();
@@ -1005,7 +1121,7 @@ mod tests {
 
     #[tokio::test]
     async fn wait_404_unknown_id() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let server = StatusServer::new(&state);
         let addr = server.serve_ephemeral().await.unwrap();
 
@@ -1019,7 +1135,7 @@ mod tests {
 
     #[tokio::test]
     async fn status_malformed_file_returns_400() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let server = StatusServer::new(&state);
         let addr = server.serve_ephemeral().await.unwrap();
 
@@ -1038,7 +1154,7 @@ mod tests {
 
     #[tokio::test]
     async fn status_elapsed_queued_and_executing() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let server = StatusServer::new(&state);
         let reg = server.inner.registry.clone();
         let addr = server.serve_ephemeral().await.unwrap();
@@ -1087,7 +1203,7 @@ mod tests {
 
     #[tokio::test]
     async fn orphan_reaper_before_reads() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let server = StatusServer::new(&state);
         let reg = server.inner.registry.clone();
         let addr = server.serve_ephemeral().await.unwrap();
@@ -1117,7 +1233,7 @@ mod tests {
 
     #[tokio::test]
     async fn singleton_lock_held_exits_cleanly() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let server = StatusServer::new(&state);
         // First acquire succeeds.
         assert!(server.try_acquire_lock());
@@ -1135,7 +1251,7 @@ mod tests {
 
     #[tokio::test]
     async fn status_server_port_fallback_and_active_port_file() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let server = StatusServer::new(&state);
 
         // Bind an ephemeral listener to simulate a port conflict.
@@ -1180,7 +1296,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_run_wait_cli_instant_terminal_disk() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let reg = TaskRegistry::new(&state);
         let id = reg.create("quick", "/tmp", "s_quick").await.unwrap();
         reg.transition(&id, TaskStatus::Completed, Some("all done".into()))
@@ -1195,7 +1311,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_run_wait_cli_http_long_poll() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let server = StatusServer::new(&state);
         let reg = server.inner.registry.clone();
         let addr = server.serve_ephemeral().await.unwrap();
@@ -1228,7 +1344,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_run_wait_cli_disk_fallback_offline_server() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let reg = TaskRegistry::new(&state);
         let id = reg.create("offline_task", "/tmp", "s_off").await.unwrap();
         reg.transition(&id, TaskStatus::Executing, None)
@@ -1342,7 +1458,7 @@ mod tests {
         raw_accept.abort();
 
         // Live StatusServer must pass readiness probe on /api/context.
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let addr = StatusServer::new(&state).serve_ephemeral().await.unwrap();
         assert!(
             probe_status_port(addr.port()).await,
@@ -1352,7 +1468,7 @@ mod tests {
 
     #[tokio::test]
     async fn ensure_status_server_cleans_stale_status_port_and_finds_default_port() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let live_addr = StatusServer::new(&state).serve_ephemeral().await.unwrap();
         let live_port = live_addr.port();
 
@@ -1372,8 +1488,8 @@ mod tests {
 
     #[tokio::test]
     async fn probe_status_port_for_state_distinguishes_state_dirs() {
-        let state_a = tmp_state();
-        let state_b = tmp_state();
+        let (state_a, _guard) = tmp_state();
+        let (state_b, _guard) = tmp_state();
         let addr = StatusServer::new(&state_a).serve_ephemeral().await.unwrap();
 
         assert!(!probe_status_port_for_state(&state_a, 0).await);

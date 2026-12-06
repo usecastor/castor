@@ -63,24 +63,29 @@ SGLang, Ollama, LM Studio, or a remote API.
 ### 2. DGI (Decomposition Granularity Index)
 
 A **pre-execution firewall** that stops compound "mega-prompt" thrashing before it burns
-compute or leases a slot. A **1-forward-pass probe** against the serving engine — a
-strict `response_format: { type: "json_schema" }` schema-constrained decode with
-`max_tokens: 128` (`src/mcp/dgi.rs`) — classifies the dispatch prompt with a strictly
+compute or leases a slot. A **1-forward-pass logit classifier** against the serving engine —
+a single-token decode with `max_tokens: 1`, `temperature: 0`, `logprobs: true`,
+`top_logprobs: 20`, `reasoning_effort: "none"` and `chat_template_kwargs: {"enable_thinking":
+false}`, no `response_format` (`src/mcp/dgi.rs`) — classifies the dispatch prompt (wrapped in
+neutralizing `<dispatch>` tags the model must never execute or answer) with a strictly
 binary rule:
 
 ```
-delta_z = logP(OVERLOADED) − logP(ADMIT)
-REJECT  if delta_z > 0.75
+delta_z = logsumexp(OVER*) - logsumexp(AD*)   (token-0 top_logprobs)
+REJECT  if delta_z > 0.0
 ADMIT   otherwise
 ```
 
-The margin (`CASTOR_DGI_REJECT_MARGIN`, default `0.75`) is a hysteresis band that
-absorbs the near-tie scores of cohesive multi-file `ADMIT` slices while every genuine
-multi-subsystem monolith still clears it comfortably. The gate injects **no** advisory
-text into the worker prompt — it only decides admit vs. fail-fast. **Warm sessions**
-(continuations of an already-warm context) bypass the probe entirely with zero overhead.
-Because the probe uses the standard OpenAI `json_schema` contract, it works against any
-conformant endpoint without engine-specific branches.
+The margin (`CASTOR_DGI_REJECT_MARGIN`, default `0.0`) is calibrated against the live
+Strata probe (`evals/dgi/calibration_results.json`): every `ADMIT`-class dispatch scores
+strictly below -2 log-odds and every high-signal monolith clears 0.0 by a wide margin, so
+the old `0.75` hysteresis band bought zero false-reject protection while costing recall on
+genuine monoliths; a one-sided top-20 (ADMIT-only) is a confident ADMIT. The gate injects **no** advisory text into the worker prompt — it only
+decides admit vs. fail-fast. **Warm sessions** (continuations of an already-warm context)
+bypass the probe entirely with zero overhead. Because the probe is a plain
+`/v1/chat/completions` shape with no structured-output contract, it works against any
+conformant endpoint without engine-specific branches; backends that omit logprobs fall
+back to a token-0 / content prefix scan (fail-closed unless `CASTOR_DGI_FAIL_OPEN`).
 
 ### 3. Zero-Turn Reactive Lifecycle
 

@@ -308,7 +308,10 @@ async fn test_adversarial_web_fetch_large_page_section_outline() {
         axum::serve(listener, app).await.unwrap();
     });
 
-    let client = WebClient::new();
+    // The SSRF guard blocks loopback by default; the test-support seam lets
+    // this integration test reach the local axum mock (production builds
+    // never expose this opt-in).
+    let client = WebClient::new().allow_loopback_for_tests();
     let url = format!("http://{}/large_doc", addr);
     let result = client.fetch_docs(&url, None).await.unwrap();
 

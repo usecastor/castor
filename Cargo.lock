@@ -355,6 +355,7 @@ dependencies = [
  "async-trait",
  "axum",
  "base64",
+ "castor",
  "chrono",
  "clap",
  "content_inspector",

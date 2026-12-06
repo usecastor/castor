@@ -67,16 +67,36 @@ pub struct Config {
     /// Secret: never print the value.
     pub brave_api_key: Option<String>,
     pub boot_timeout_secs: u64,
+    /// Master switch for the DGI gatekeeper. When `false`, dispatches are
+    /// admitted without probing (no `dgi` telemetry event is emitted).
+    /// Default `true`. Env: `CASTOR_DGI_ENABLED`.
+    pub dgi_enabled: bool,
     /// DGI gatekeeper log-odds reject margin: the binary gate rejects when
-    /// `logP(OVERLOADED) - logP(ADMIT)` exceeds this (env-only).
-    /// Default `0.75` requires the model to prefer `OVERLOADED` over `ADMIT`
-    /// by at least ~0.75 log-odds — a hysteresis band that absorbs the near-tie
-    /// scores of cohesive multi-file slices while still failing fast on genuine
-    /// monoliths (calibrated on the live vLLM probe, `.scratch/dgi_margin_sweep`).
+    /// `logP(OVERLOADED) - logP(ADMIT)` exceeds this.
+    /// Default `0.0` — empirically calibrated against the live Strata probe
+    /// (`evals/dgi/calibration_results.json`): every ADMIT-class dispatch
+    /// scores strictly below -2 log-odds and every anchor clears the threshold
+    /// at 0.0, while the old `0.75` hysteresis band only cost recall (false
+    /// negatives on genuine monoliths) with zero false-reject benefit.
+    /// Env: `CASTOR_DGI_REJECT_MARGIN`.
     pub dgi_reject_margin: f64,
     /// DGI warm-session bypass: skip the probe for continuations that already
-    /// have a non-empty `messages.json` (env-only).
+    /// have a prior assistant turn in `messages.json`. Default `true`.
+    /// Env: `CASTOR_DGI_BYPASS_WARM_SESSION`.
     pub dgi_bypass_warm_session: bool,
+    /// `reasoning_effort` sent on the DGI probe. Default `"none"` — the probe
+    /// is a single-forward-pass 1-token logit classifier with `max_tokens: 1`,
+    /// so zero-thinking classification is both the calibrated and the only
+    /// affordable setting. Env: `CASTOR_DGI_REASONING_EFFORT`.
+    pub dgi_reasoning_effort: String,
+    /// Wall-clock ceiling (seconds) for the DGI probe HTTP request.
+    /// Default `30`. Env: `CASTOR_DGI_TIMEOUT_SECS`.
+    pub dgi_timeout_secs: u64,
+    /// When `true`, an unparseable probe verdict degrades to a bare-word
+    /// `ADMIT`/`OVERLOADED` scan of the content (logged as
+    /// `source: "prose_fallback"`) instead of failing the dispatch.
+    /// Default `false` (fail closed). Env: `CASTOR_DGI_FAIL_OPEN`.
+    pub dgi_fail_open: bool,
     /// Reasoning open tag the runner strips from assistant content and
     /// sanitizes in tool results. Defaulting to `concat!("<th","ink>")` keeps
     /// the literal byte sequence out of the tokenizer's special-token window
@@ -95,7 +115,7 @@ pub struct Config {
     /// Env: `CASTOR_MAX_TURN_REASONING_TOKENS`.
     pub max_turn_reasoning_tokens: u32,
     /// Maximum bytes of a single tool output before it is spilled to disk
-    /// (keeping only a head/tail preview in the conversation). Default 8192.
+    /// (keeping only a head/tail preview in the conversation). Default 16384.
     /// Env: `CASTOR_TOOL_SPILL_BYTES`.
     pub tool_spill_bytes: usize,
     /// When `true`, a compact `[Workspace Skeleton]` block listing the
@@ -145,8 +165,12 @@ pub struct Sources {
     pub searxng_url: Source,
     pub brave_api_key: Source,
     pub boot_timeout_secs: Source,
+    pub dgi_enabled: Source,
     pub dgi_reject_margin: Source,
     pub dgi_bypass_warm_session: Source,
+    pub dgi_reasoning_effort: Source,
+    pub dgi_timeout_secs: Source,
+    pub dgi_fail_open: Source,
     pub reasoning_open_tag: Source,
     pub reasoning_close_tag: Source,
     pub turn_timeout_secs: Source,
@@ -196,6 +220,12 @@ struct FileConfig {
     searxng_url: Option<String>,
     brave_api_key: Option<String>,
     boot_timeout_secs: Option<u64>,
+    dgi_enabled: Option<bool>,
+    dgi_reject_margin: Option<f64>,
+    dgi_bypass_warm_session: Option<bool>,
+    dgi_reasoning_effort: Option<String>,
+    dgi_timeout_secs: Option<u64>,
+    dgi_fail_open: Option<bool>,
     extra_body: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
@@ -397,11 +427,37 @@ pub fn load_with(get_env: impl Fn(&str) -> Option<String>) -> Result<LoadedConfi
     );
     let (extra_body, src_extra_body) = pick_extra_body(file.and_then(|f| f.extra_body.clone()));
 
-    // DGI tuning knobs: env-only settings (no config.json keys).
-    let (dgi_reject_margin, src_dgi_reject_margin) =
-        pick_f64(env_f64("CASTOR_DGI_REJECT_MARGIN")?, 0.75);
-    let (dgi_bypass_warm_session, src_dgi_bypass_warm_session) =
-        pick_bool(env_bool("CASTOR_DGI_BYPASS_WARM_SESSION")?, true);
+    // DGI tuning knobs: env > config.json > default for every knob.
+    let (dgi_enabled, src_dgi_enabled) = pick_bool3(
+        env_bool("CASTOR_DGI_ENABLED")?,
+        file.and_then(|f| f.dgi_enabled),
+        true,
+    );
+    let (dgi_reject_margin, src_dgi_reject_margin) = pick_f64_3(
+        env_f64("CASTOR_DGI_REJECT_MARGIN")?,
+        file.and_then(|f| f.dgi_reject_margin),
+        0.0,
+    );
+    let (dgi_bypass_warm_session, src_dgi_bypass_warm_session) = pick_bool3(
+        env_bool("CASTOR_DGI_BYPASS_WARM_SESSION")?,
+        file.and_then(|f| f.dgi_bypass_warm_session),
+        true,
+    );
+    let (dgi_reasoning_effort, src_dgi_reasoning_effort) = pick_str_default(
+        env_str("CASTOR_DGI_REASONING_EFFORT"),
+        file.and_then(|f| f.dgi_reasoning_effort.clone()),
+        "none".to_string(),
+    );
+    let (dgi_timeout_secs, src_dgi_timeout_secs) = pick_u64(
+        env_u64("CASTOR_DGI_TIMEOUT_SECS")?,
+        file.and_then(|f| f.dgi_timeout_secs),
+        30,
+    );
+    let (dgi_fail_open, src_dgi_fail_open) = pick_bool3(
+        env_bool("CASTOR_DGI_FAIL_OPEN")?,
+        file.and_then(|f| f.dgi_fail_open),
+        false,
+    );
 
     // Reasoning tag delimiters: env-only settings (no config.json keys). The
     // defaults are built with `concat!` so the literal ` think` byte sequence
@@ -427,7 +483,7 @@ pub fn load_with(get_env: impl Fn(&str) -> Option<String>) -> Result<LoadedConfi
 
     // KV prefix-caching efficiency knobs (env-only, no config.json keys).
     let (tool_spill_bytes, src_tool_spill_bytes) =
-        pick_usize(env_usize("CASTOR_TOOL_SPILL_BYTES")?, None, 8192);
+        pick_usize(env_usize("CASTOR_TOOL_SPILL_BYTES")?, None, 16_384);
     let (workspace_skeleton_prefix, src_workspace_skeleton_prefix) =
         pick_bool(env_bool("CASTOR_WORKSPACE_SKELETON")?, true);
 
@@ -445,8 +501,12 @@ pub fn load_with(get_env: impl Fn(&str) -> Option<String>) -> Result<LoadedConfi
             searxng_url,
             brave_api_key,
             boot_timeout_secs,
+            dgi_enabled,
             dgi_reject_margin,
             dgi_bypass_warm_session,
+            dgi_reasoning_effort,
+            dgi_timeout_secs,
+            dgi_fail_open,
             reasoning_open_tag,
             reasoning_close_tag,
             turn_timeout_secs,
@@ -470,8 +530,12 @@ pub fn load_with(get_env: impl Fn(&str) -> Option<String>) -> Result<LoadedConfi
             searxng_url: src_searxng_url,
             brave_api_key: src_brave_api_key,
             boot_timeout_secs: src_boot_timeout_secs,
+            dgi_enabled: src_dgi_enabled,
             dgi_reject_margin: src_dgi_reject_margin,
             dgi_bypass_warm_session: src_dgi_bypass_warm_session,
+            dgi_reasoning_effort: src_dgi_reasoning_effort,
+            dgi_timeout_secs: src_dgi_timeout_secs,
+            dgi_fail_open: src_dgi_fail_open,
             reasoning_open_tag: src_reasoning_open_tag,
             reasoning_close_tag: src_reasoning_close_tag,
             turn_timeout_secs: src_turn_timeout_secs,
@@ -561,6 +625,12 @@ pub fn format_loaded(loaded: &LoadedConfig) -> String {
     );
     row(
         &mut out,
+        "dgi_enabled",
+        &c.dgi_enabled.to_string(),
+        s.dgi_enabled,
+    );
+    row(
+        &mut out,
         "dgi_reject_margin",
         &c.dgi_reject_margin.to_string(),
         s.dgi_reject_margin,
@@ -570,6 +640,24 @@ pub fn format_loaded(loaded: &LoadedConfig) -> String {
         "dgi_bypass_warm_session",
         &c.dgi_bypass_warm_session.to_string(),
         s.dgi_bypass_warm_session,
+    );
+    row(
+        &mut out,
+        "dgi_reasoning_effort",
+        &c.dgi_reasoning_effort,
+        s.dgi_reasoning_effort,
+    );
+    row(
+        &mut out,
+        "dgi_timeout_secs",
+        &c.dgi_timeout_secs.to_string(),
+        s.dgi_timeout_secs,
+    );
+    row(
+        &mut out,
+        "dgi_fail_open",
+        &c.dgi_fail_open.to_string(),
+        s.dgi_fail_open,
     );
     row(
         &mut out,
@@ -723,17 +811,29 @@ fn pick_usize(env: Option<usize>, file: Option<usize>, default: usize) -> (usize
     }
 }
 
-fn pick_f64(env: Option<f64>, default: f64) -> (f64, Source) {
+fn pick_bool(env: Option<bool>, default: bool) -> (bool, Source) {
     match env {
         Some(v) => (v, Source::Env),
         None => (default, Source::Default),
     }
 }
 
-fn pick_bool(env: Option<bool>, default: bool) -> (bool, Source) {
-    match env {
-        Some(v) => (v, Source::Env),
-        None => (default, Source::Default),
+/// Three-tier pick: env > file > default (the standard precedence for
+/// `config.json`-backed knobs).
+fn pick_f64_3(env: Option<f64>, file: Option<f64>, default: f64) -> (f64, Source) {
+    match (env, file) {
+        (Some(v), _) => (v, Source::Env),
+        (None, Some(v)) => (v, Source::File),
+        (None, None) => (default, Source::Default),
+    }
+}
+
+/// Three-tier bool pick: env > file > default.
+fn pick_bool3(env: Option<bool>, file: Option<bool>, default: bool) -> (bool, Source) {
+    match (env, file) {
+        (Some(v), _) => (v, Source::Env),
+        (None, Some(v)) => (v, Source::File),
+        (None, None) => (default, Source::Default),
     }
 }
 
@@ -766,10 +866,50 @@ pub fn load_isolated_defaults() -> Result<LoadedConfig, ConfigError> {
     ));
     std::fs::create_dir_all(&dir)
         .map_err(|e| ConfigError::Read { path: dir.clone(), source: e })?;
+    #[cfg(test)]
+    {
+        if let Ok(mut dirs) = ISOLATED_CFG_TMP_DIRS.lock() {
+            dirs.push(dir.clone());
+        }
+    }
     load_with(|key| {
         (key == "CASTOR_STATE_DIR")
             .then(|| dir.to_string_lossy().into_owned())
     })
+}
+
+/// Test-only: remove one `castor-isolated-cfg-*` temp dir recorded by
+/// [`load_isolated_defaults`]. Called from the test's own scope exit (or a
+/// panic-safe guard) so cleanup never races a parallel test module's drain —
+/// a shared "drain everything" registry loses the race whenever two modules
+/// create isolated configs concurrently.
+#[cfg(test)]
+pub(crate) fn remove_isolated_cfg_dir(dir: &std::path::Path) {
+    if let Ok(mut dirs) = ISOLATED_CFG_TMP_DIRS.lock()
+        && let Some(pos) = dirs.iter().position(|d| d == dir)
+    {
+        dirs.swap_remove(pos);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Test-only registry of `castor-isolated-cfg-*` temp dirs created by
+/// [`load_isolated_defaults`]; a backstop for callers that never remove their
+/// dir explicitly (leak-safety only, not failure-safety).
+#[cfg(test)]
+static ISOLATED_CFG_TMP_DIRS: std::sync::LazyLock<std::sync::Mutex<Vec<std::path::PathBuf>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(Vec::new()));
+
+/// Test-only: remove every `castor-isolated-cfg-*` temp dir still recorded
+/// (the isolated-config dirs are only ever test scratch). Prefer per-test
+/// [`remove_isolated_cfg_dir`]; this exists solely as an end-of-run backstop.
+#[cfg(test)]
+pub(crate) fn cleanup_isolated_cfg_dirs() {
+    if let Ok(mut dirs) = ISOLATED_CFG_TMP_DIRS.lock() {
+        for dir in dirs.drain(..) {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -779,17 +919,16 @@ mod tests {
 
     static TMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
-    fn tmp_dir() -> PathBuf {
+    fn tmp_dir() -> (PathBuf, crate::platform::TempDirGuard) {
         let n = TMP_COUNTER.fetch_add(1, Ordering::SeqCst);
-        let p = std::env::temp_dir().join(format!("castor-cfg-{}-{}", std::process::id(), n));
-        std::fs::create_dir_all(&p).unwrap();
-        p
+        let guard = crate::platform::TempDirGuard::new(&format!("castor-cfg-{n}"));
+        (guard.path().to_path_buf(), guard)
     }
 
     /// Load with the given env pairs; the state dir is pinned to a fresh
     /// temp dir (unless the test overrides CASTOR_STATE_DIR itself).
     fn load_case(env: &[(&str, &str)], file_json: Option<&str>) -> LoadedConfig {
-        let dir = tmp_dir();
+        let (dir, _guard) = tmp_dir();
         if let Some(json) = file_json {
             std::fs::write(dir.join("config.json"), json).unwrap();
         }
@@ -888,6 +1027,12 @@ mod tests {
             "searxng_url": "https://searxng.example",
             "brave_api_key": "bkey",
             "boot_timeout_secs": 240,
+            "dgi_enabled": false,
+            "dgi_reject_margin": 1.25,
+            "dgi_bypass_warm_session": false,
+            "dgi_reasoning_effort": "medium",
+            "dgi_timeout_secs": 45,
+            "dgi_fail_open": true,
             "extra_body": { "chat_template_kwargs": { "thinking": true } }
         }"#;
         let l = load_case(&[], Some(json));
@@ -915,6 +1060,12 @@ mod tests {
         );
         assert_eq!(l.config.brave_api_key.as_deref(), Some("bkey"));
         assert_eq!(l.config.boot_timeout_secs, 240);
+        assert!(!l.config.dgi_enabled);
+        assert_eq!(l.config.dgi_reject_margin, 1.25);
+        assert!(!l.config.dgi_bypass_warm_session);
+        assert_eq!(l.config.dgi_reasoning_effort, "medium");
+        assert_eq!(l.config.dgi_timeout_secs, 45);
+        assert!(l.config.dgi_fail_open);
         assert_eq!(
             l.config.extra_body.as_ref().and_then(|m| m.get("chat_template_kwargs")),
             Some(&serde_json::json!({ "thinking": true }))
@@ -933,6 +1084,12 @@ mod tests {
         assert_eq!(l.sources.searxng_url, Source::File);
         assert_eq!(l.sources.brave_api_key, Source::File);
         assert_eq!(l.sources.boot_timeout_secs, Source::File);
+        assert_eq!(l.sources.dgi_enabled, Source::File);
+        assert_eq!(l.sources.dgi_reject_margin, Source::File);
+        assert_eq!(l.sources.dgi_bypass_warm_session, Source::File);
+        assert_eq!(l.sources.dgi_reasoning_effort, Source::File);
+        assert_eq!(l.sources.dgi_timeout_secs, Source::File);
+        assert_eq!(l.sources.dgi_fail_open, Source::File);
         assert_eq!(l.sources.extra_body, Source::File);
         // state dir comes from the env pin in load_case
         assert_eq!(l.sources.state_dir, Source::Env);
@@ -1137,7 +1294,7 @@ mod tests {
 
     #[test]
     fn invalid_json_fails_fast() {
-        let dir = tmp_dir();
+        let (dir, _guard) = tmp_dir();
         std::fs::write(dir.join("config.json"), "{ not json !").unwrap();
         let err = load_with_env(&[("CASTOR_STATE_DIR", &dir.display().to_string())]).unwrap_err();
         match &err {
@@ -1153,7 +1310,7 @@ mod tests {
 
     #[test]
     fn unknown_key_in_file_fails() {
-        let dir = tmp_dir();
+        let (dir, _guard) = tmp_dir();
         std::fs::write(
             dir.join("config.json"),
             r#"{"model":"m","model_alias":"x"}"#,
@@ -1170,7 +1327,7 @@ mod tests {
     fn profile_keys_in_file_fail() {
         // v2.0.0 has no profiles: any profile-shaped key is rejected fail-fast
         // by `deny_unknown_fields`.
-        let dir = tmp_dir();
+        let (dir, _guard) = tmp_dir();
         std::fs::write(
             dir.join("config.json"),
             r#"{"model":"m","profile":"turbo"}"#,
@@ -1183,7 +1340,7 @@ mod tests {
             }
             other => panic!("expected Parse error for profile key, got {other:?}"),
         }
-        let dir = tmp_dir();
+        let (dir, _guard) = tmp_dir();
         std::fs::write(
             dir.join("config.json"),
             r#"{"profiles":{"turbo":{"model":"t"}}}"#,
@@ -1202,7 +1359,7 @@ mod tests {
     fn engine_type_key_in_file_fails() {
         // The engine is backend-agnostic OpenAI-compatible: `engine_type` is
         // not a v2.0.0 key and is rejected fail-fast.
-        let dir = tmp_dir();
+        let (dir, _guard) = tmp_dir();
         std::fs::write(
             dir.join("config.json"),
             r#"{"model":"m","engine_type":"vllm"}"#,
@@ -1219,7 +1376,7 @@ mod tests {
 
     #[test]
     fn invalid_env_number_fails() {
-        let dir = tmp_dir();
+        let (dir, _guard) = tmp_dir();
         let err = load_with_env(&[
             ("CASTOR_STATE_DIR", &dir.display().to_string()),
             ("CASTOR_MAX_CONTEXT", "not-a-number"),
@@ -1235,18 +1392,27 @@ mod tests {
     }
 
     #[test]
-    fn dgi_reject_margin_env_and_default() {
-        let l = load_case(&[("CASTOR_DGI_REJECT_MARGIN", "2.25")], None);
+    fn dgi_reject_margin_precedence() {
+        // env > file > default.
+        let l = load_case(
+            &[("CASTOR_DGI_REJECT_MARGIN", "2.25")],
+            Some(r#"{"dgi_reject_margin": 1.25}"#),
+        );
         assert_eq!(
             (l.config.dgi_reject_margin, l.sources.dgi_reject_margin),
             (2.25, Source::Env)
         );
+        let l = load_case(&[], Some(r#"{"dgi_reject_margin": 1.25}"#));
+        assert_eq!(
+            (l.config.dgi_reject_margin, l.sources.dgi_reject_margin),
+            (1.25, Source::File)
+        );
         let l = load_case(&[], None);
         assert_eq!(
             (l.config.dgi_reject_margin, l.sources.dgi_reject_margin),
-            (0.75, Source::Default)
+            (0.0, Source::Default)
         );
-        let dir = tmp_dir();
+        let (dir, _guard) = tmp_dir();
         let err = load_with_env(&[
             ("CASTOR_STATE_DIR", &dir.display().to_string()),
             ("CASTOR_DGI_REJECT_MARGIN", "not-a-float"),
@@ -1261,8 +1427,11 @@ mod tests {
     }
 
     #[test]
-    fn dgi_bypass_warm_session_env_and_default() {
-        let l = load_case(&[("CASTOR_DGI_BYPASS_WARM_SESSION", "false")], None);
+    fn dgi_bypass_warm_session_precedence() {
+        let l = load_case(
+            &[("CASTOR_DGI_BYPASS_WARM_SESSION", "false")],
+            Some(r#"{"dgi_bypass_warm_session": true}"#),
+        );
         assert_eq!(
             (
                 l.config.dgi_bypass_warm_session,
@@ -1270,13 +1439,13 @@ mod tests {
             ),
             (false, Source::Env)
         );
-        let l = load_case(&[("CASTOR_DGI_BYPASS_WARM_SESSION", "1")], None);
+        let l = load_case(&[], Some(r#"{"dgi_bypass_warm_session": false}"#));
         assert_eq!(
             (
                 l.config.dgi_bypass_warm_session,
                 l.sources.dgi_bypass_warm_session
             ),
-            (true, Source::Env)
+            (false, Source::File)
         );
         let l = load_case(&[], None);
         assert_eq!(
@@ -1286,7 +1455,7 @@ mod tests {
             ),
             (true, Source::Default)
         );
-        let dir = tmp_dir();
+        let (dir, _guard) = tmp_dir();
         let err = load_with_env(&[
             ("CASTOR_STATE_DIR", &dir.display().to_string()),
             ("CASTOR_DGI_BYPASS_WARM_SESSION", "banana"),
@@ -1297,6 +1466,112 @@ mod tests {
                 assert_eq!(key, "CASTOR_DGI_BYPASS_WARM_SESSION");
             }
             other => panic!("expected InvalidValue, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dgi_enabled_precedence() {
+        let l = load_case(
+            &[("CASTOR_DGI_ENABLED", "false")],
+            Some(r#"{"dgi_enabled": true}"#),
+        );
+        assert_eq!(
+            (l.config.dgi_enabled, l.sources.dgi_enabled),
+            (false, Source::Env)
+        );
+        let l = load_case(&[], Some(r#"{"dgi_enabled": false}"#));
+        assert_eq!(
+            (l.config.dgi_enabled, l.sources.dgi_enabled),
+            (false, Source::File)
+        );
+        let l = load_case(&[], None);
+        assert_eq!(
+            (l.config.dgi_enabled, l.sources.dgi_enabled),
+            (true, Source::Default)
+        );
+    }
+
+    #[test]
+    fn dgi_reasoning_effort_precedence() {
+        let l = load_case(
+            &[("CASTOR_DGI_REASONING_EFFORT", "high")],
+            Some(r#"{"dgi_reasoning_effort": "medium"}"#),
+        );
+        assert_eq!(
+            (l.config.dgi_reasoning_effort.as_str(), l.sources.dgi_reasoning_effort),
+            ("high", Source::Env)
+        );
+        let l = load_case(&[], Some(r#"{"dgi_reasoning_effort": "medium"}"#));
+        assert_eq!(
+            (l.config.dgi_reasoning_effort.as_str(), l.sources.dgi_reasoning_effort),
+            ("medium", Source::File)
+        );
+        // Default is "none": the DGI probe is a single-forward-pass 1-token
+        // logit classifier, so zero-thinking classification is calibrated.
+        let l = load_case(&[], None);
+        assert_eq!(
+            (l.config.dgi_reasoning_effort.as_str(), l.sources.dgi_reasoning_effort),
+            ("none", Source::Default)
+        );
+    }
+
+    #[test]
+    fn dgi_timeout_secs_precedence() {
+        let l = load_case(
+            &[("CASTOR_DGI_TIMEOUT_SECS", "60")],
+            Some(r#"{"dgi_timeout_secs": 45}"#),
+        );
+        assert_eq!(
+            (l.config.dgi_timeout_secs, l.sources.dgi_timeout_secs),
+            (60, Source::Env)
+        );
+        let l = load_case(&[], Some(r#"{"dgi_timeout_secs": 45}"#));
+        assert_eq!(
+            (l.config.dgi_timeout_secs, l.sources.dgi_timeout_secs),
+            (45, Source::File)
+        );
+        let l = load_case(&[], None);
+        assert_eq!(
+            (l.config.dgi_timeout_secs, l.sources.dgi_timeout_secs),
+            (30, Source::Default)
+        );
+    }
+
+    #[test]
+    fn dgi_fail_open_precedence() {
+        let l = load_case(
+            &[("CASTOR_DGI_FAIL_OPEN", "true")],
+            Some(r#"{"dgi_fail_open": false}"#),
+        );
+        assert_eq!(
+            (l.config.dgi_fail_open, l.sources.dgi_fail_open),
+            (true, Source::Env)
+        );
+        let l = load_case(&[], Some(r#"{"dgi_fail_open": true}"#));
+        assert_eq!(
+            (l.config.dgi_fail_open, l.sources.dgi_fail_open),
+            (true, Source::File)
+        );
+        let l = load_case(&[], None);
+        assert_eq!(
+            (l.config.dgi_fail_open, l.sources.dgi_fail_open),
+            (false, Source::Default)
+        );
+    }
+
+    #[test]
+    fn dgi_kns_rendered_in_format_loaded() {
+        let l = load_case(&[], None);
+        let out = crate::config::format_loaded(&l);
+        for key in [
+            "dgi_enabled",
+            "dgi_reject_margin",
+            "dgi_bypass_warm_session",
+            "dgi_reasoning_effort",
+            "dgi_timeout_secs",
+            "dgi_fail_open",
+        ] {
+            assert!(out.contains(key), "format_loaded must render {key}, got:\n{out}");
         }
     }
 
@@ -1394,6 +1669,20 @@ mod tests {
             (l.config.extra_body, l.sources.extra_body),
             (None, Source::Default)
         );
+    }
+
+    #[test]
+    fn tool_spill_bytes_defaults_to_16kib() {
+        // The coupled spill default: 16 KiB keeps every `read_file` output
+        // (capped at `tools::fs::MAX_TOTAL_READ_BYTES`, 12 KiB) below the
+        // spill threshold — the zero-spill read invariant.
+        let l = load_case(&[], None);
+        assert_eq!(l.config.tool_spill_bytes, 16_384);
+        assert_eq!(l.sources.tool_spill_bytes, Source::Default);
+        // Env override still wins.
+        let l = load_case(&[("CASTOR_TOOL_SPILL_BYTES", "4096")], None);
+        assert_eq!(l.config.tool_spill_bytes, 4096);
+        assert_eq!(l.sources.tool_spill_bytes, Source::Env);
     }
 
     #[test]

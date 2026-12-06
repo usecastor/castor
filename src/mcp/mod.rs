@@ -17,7 +17,7 @@ use rmcp::service::RequestContext;
 use rmcp::transport::stdio;
 use rmcp::{RoleServer, ServerHandler};
 use schemars::JsonSchema;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::state::StateDir;
@@ -50,7 +50,8 @@ pub struct CoworkerParams {
     /// Optional stdio extensions (e.g. `["uvx free-search-mcp"]`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extensions: Option<Vec<String>>,
-    /// Explicit list of skill names to inject (bypasses keyword auto-matching).
+    /// Explicit list of skill names to inject (there is no keyword
+    /// auto-matching: this is the only skill-selection mechanism).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skills: Option<Vec<String>>,
     /// Optional verification test/benchmark command.
@@ -68,6 +69,7 @@ pub struct TaskParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
     /// Action to perform (status, cancel, cancel_all, list, kill, stats, extend_lease).
+    #[schemars(with = "TaskActionKind")]
     pub action: String,
 }
 
@@ -75,10 +77,109 @@ pub struct TaskParams {
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct ServerParams {
     /// Lifecycle action (status, start, stop).
+    #[schemars(with = "ServerActionKind")]
     pub action: String,
     /// Force stop even if a task is actively executing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub force: Option<bool>,
+}
+
+/// Valid `task` actions. The JSON Schema carries this as an explicit enum
+/// (`TaskActionKind`) so MCP clients can self-validate before dispatch.
+pub const TASK_ACTIONS: [&str; 7] = [
+    "status",
+    "cancel",
+    "cancel_all",
+    "list",
+    "kill",
+    "stats",
+    "extend_lease",
+];
+
+/// Valid `server` lifecycle actions (explicit JSON Schema enum via
+/// [`ServerActionKind`]).
+pub const SERVER_ACTIONS: [&str; 3] = ["status", "start", "stop"];
+
+/// Schema-side enum view of [`TASK_ACTIONS`]. The `serde` renames pin the
+/// wire values to the snake_case action strings the dispatch match arms
+/// expect (schemars derives the JSON Schema consts from them).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[allow(dead_code)]
+pub enum TaskActionKind {
+    /// Inspect a live task's status, turn metrics, and output.
+    Status,
+    /// Cancel one task by id.
+    Cancel,
+    /// Cancel every active/queued task.
+    CancelAll,
+    /// List all task records.
+    List,
+    /// Kill a task's worker process tree and cancel it.
+    Kill,
+    /// View operational telemetry stats.
+    Stats,
+    /// Extend a task's turn budget.
+    ExtendLease,
+}
+
+/// Schema-side enum view of [`SERVER_ACTIONS`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[allow(dead_code)]
+pub enum ServerActionKind {
+    /// Check engine health and active model.
+    Status,
+    /// Boot the serving engine.
+    Start,
+    /// Stop the serving engine.
+    Stop,
+}
+
+/// Safe wall-clock bounds for a dispatch `timeout_ms` (10 s ..= 1 h).
+pub const TIMEOUT_MS_MIN: u64 = 10_000;
+pub const TIMEOUT_MS_MAX: u64 = 3_600_000;
+
+/// Clamp a dispatch `timeout_ms` into [`TIMEOUT_MS_MIN`, [`TIMEOUT_MS_MAX`]].
+/// Values below the floor are raised (a sub-10 s ceiling would kill any real
+/// session before its first turn completes); values above the cap are
+/// lowered (a >1 h ceiling hides wedged workers from the gate).
+pub fn clamp_timeout_ms(ms: u64) -> u64 {
+    ms.clamp(TIMEOUT_MS_MIN, TIMEOUT_MS_MAX)
+}
+
+/// Monotonic/atomic counter folded into auto-generated default session ids so
+/// two dispatches within the same millisecond cannot collide on
+/// `castor_session_{ms}`.
+static DEFAULT_SESSION_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Generate a collision-resistant default session id:
+/// `castor_session_{epoch_ms}_{seq}` where `seq` is a process-local monotonic
+/// counter, so back-to-back dispatches in the same millisecond get distinct
+/// ids.
+pub fn generate_default_session_id() -> String {
+    let seq = DEFAULT_SESSION_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("castor_session_{}_{}", now_epoch_ms(), seq)
+}
+
+/// Validate a dispatch `cwd` at dispatch time, before any worker spawn: the
+/// path must exist and be a directory. Fails fast with a clear error instead
+/// of spawning a worker that dies on its first tool call.
+pub fn validate_cwd_dir(cwd: &str) -> Result<(), String> {
+    let path = std::path::Path::new(cwd);
+    if !path.exists() {
+        return Err(format!(
+            "Error: cwd '{cwd}' does not exist. Provide an explicit, existing working \
+             directory."
+        ));
+    }
+    if !path.is_dir() {
+        return Err(format!(
+            "Error: cwd '{cwd}' is not a directory. Provide an explicit, existing \
+             directory."
+        ));
+    }
+    Ok(())
 }
 
 fn now_epoch_ms() -> u64 {
@@ -111,6 +212,62 @@ pub fn validate_reasoning_effort(v: Option<&str>) -> Result<(), String> {
     }
 }
 
+/// Platform executable suffix for the castor binary (`exe` on Windows,
+/// empty elsewhere): `target/release/castor{EXE_SUFFIX}`.
+fn worker_bin_name() -> String {
+    format!("castor{}", std::env::consts::EXE_SUFFIX)
+}
+
+/// Pure resolution core of [`CastorMcpServer::resolve_worker_bin`], split
+/// out so the preference rules are unit-testable without spawning processes.
+///
+/// Preference order:
+/// 1. A canonical `target/{release,debug}/castor{EXE_SUFFIX}` that is NEWER
+///    than `current_exe`: after `scripts/dev_swap_binary.ps1` renames a
+///    running binary to `.prev` and rebuilds, spawned `__worker` processes
+///    automatically pick up the fresh release binary without restarting the
+///    long-lived MCP server. This also covers `deps/` test binaries, whose
+///    canonical build output is the intended dogfood target.
+/// 2. `current_exe` itself when it exists — an installed copy outside
+///    `target/`, or a `deps/` test binary when no canonical build output
+///    exists yet (the historical behavior).
+/// 3. The platform fallback `target/{release,debug}/castor{EXE_SUFFIX}`
+///    (debug preferred) when `current_exe` no longer exists (e.g. deleted
+///    by a rebuild).
+fn resolve_worker_bin_with(current_exe: &std::path::Path, cwd: &std::path::Path) -> std::path::PathBuf {
+    let name = worker_bin_name();
+    let release_bin = cwd.join("target").join("release").join(&name);
+    let debug_bin = cwd.join("target").join("debug").join(&name);
+
+    // 1. Dogfood a freshly built canonical binary newer than current_exe.
+    let exe_mtime = std::fs::metadata(current_exe).and_then(|m| m.modified()).ok();
+    for candidate in [&release_bin, &debug_bin] {
+        let Some(cand_mtime) = std::fs::metadata(candidate).and_then(|m| m.modified()).ok()
+        else {
+            continue;
+        };
+        // Require a meaningfully newer candidate so same-second rebuilds
+        // during `cargo test` do not flap between binaries.
+        if exe_mtime.is_none_or(|exe_t| cand_mtime > exe_t) && candidate.exists() {
+            return candidate.clone();
+        }
+    }
+
+    // 2. current_exe is the worker binary.
+    if current_exe.exists() {
+        return current_exe.to_path_buf();
+    }
+
+    // 3. Platform fallback with EXE_SUFFIX.
+    if release_bin.exists() {
+        return release_bin;
+    }
+    if debug_bin.exists() {
+        return debug_bin;
+    }
+    current_exe.to_path_buf()
+}
+
 /// The MCP server handler.
 #[derive(Debug, Clone)]
 pub struct CastorMcpServer {
@@ -141,33 +298,26 @@ impl CastorMcpServer {
         // The coworker description is feature-aware: the default build exposes
         // the lean 8-tool surface; `ast` adds structural AST surgery. Git and
         // Python run via `bash`.
+        // Canonical descriptions come from the contract registry
+        // (`crate::contracts::cloud`): the single source of truth for the
+        // bytes a Cloud client sees in `tools/list`.
         let coworker_desc = if cfg!(feature = "ast") {
-            "Autonomous Senior Peer Engineer (Castor Microkernel). Executes single-concern \
-             slices across a sandboxed environment: structural AST search/replace \
-             (ast_search, ast_replace), file I/O with native image & PDF inspection \
-             (read_file, write_file, edit_file, list_dir, search_code), Git & Python via the \
-             isolated shell (bash), and web research (web_search, web_fetch)."
+            crate::contracts::cloud::COWORKER_TOOL_DESCRIPTION_AST
         } else {
-            "Autonomous Senior Peer Engineer (Castor Microkernel). Executes single-concern \
-             slices across a lean 8-tool sandboxed environment: file I/O with native image & \
-             PDF inspection (read_file, write_file, edit_file, list_dir, search_code), Git & \
-             Python via the isolated shell (bash), and web research (web_search, web_fetch)."
+            crate::contracts::cloud::COWORKER_TOOL_DESCRIPTION
         };
         vec![
             Tool::new(self.tool_name(TOOL_COWORKER), coworker_desc, empty.clone())
                 .with_input_schema::<CoworkerParams>(),
             Tool::new(
                 self.tool_name(TOOL_TASK),
-                "Manage coworker tasks and telemetry: inspect live turn metrics and output \
-                 (status), list tasks (list), view operational telemetry (stats), extend turn \
-                 budget (extend_lease), or cancel tasks (cancel, cancel_all, kill).",
+                crate::contracts::cloud::TASK_TOOL_DESCRIPTION,
                 empty.clone(),
             )
             .with_input_schema::<TaskParams>(),
             Tool::new(
                 self.tool_name(TOOL_SERVER),
-                "Manage the local OpenAI-compatible serving engine lifecycle: check health \
-                 and active model (status), boot engine (start), or stop engine (stop).",
+                crate::contracts::cloud::SERVER_TOOL_DESCRIPTION,
                 empty,
             )
             .with_input_schema::<ServerParams>(),
@@ -179,7 +329,7 @@ impl CastorMcpServer {
         let Some(v) = args else {
             return Err("Missing arguments for coworker tool".into());
         };
-        let params: CoworkerParams =
+        let mut params: CoworkerParams =
             serde_json::from_value(v).map_err(|e| format!("Invalid coworker arguments: {e}"))?;
         if params.prompt.trim().is_empty() {
             return Err("Error: Prompt cannot be empty.".into());
@@ -188,30 +338,26 @@ impl CastorMcpServer {
         // the whole session later, so reject at dispatch instead.
         validate_reasoning_effort(params.reasoning_effort.as_deref())
             .map_err(|e| format!("Error: {e}"))?;
+        // Fail fast on a missing/non-directory `cwd` before any worker spawn:
+        // a worker dispatched into a bad cwd dies on its first tool call and
+        // burns a task record for nothing.
+        validate_cwd_dir(params.cwd.trim())?;
+        // Clamp the wall-clock deadline into safe bounds (10 s ..= 1 h):
+        // a sub-10 s ceiling would kill any real session before its first
+        // turn completes; a >1 h ceiling hides wedged workers from the gate.
+        if let Some(ms) = params.timeout_ms {
+            params.timeout_ms = Some(clamp_timeout_ms(ms));
+        }
         Ok(params)
     }
 
-    /// Resolve the path to the castor worker binary, handling test-binary
-    /// suffixes and debug/release fallbacks.
+    /// Resolve the path to the castor worker binary (see
+    /// [`resolve_worker_bin_with`]).
     fn resolve_worker_bin() -> std::path::PathBuf {
-        let mut bin =
+        let exe =
             std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("castor"));
-        let bin_str = bin.to_string_lossy();
-        if let Some(clean) = bin_str.strip_suffix(" (deleted)") {
-            bin = std::path::PathBuf::from(clean);
-        }
-        if !bin.exists()
-            && let Ok(cwd) = std::env::current_dir()
-        {
-            let debug_bin = cwd.join("target/debug/castor");
-            let release_bin = cwd.join("target/release/castor");
-            if debug_bin.exists() {
-                bin = debug_bin;
-            } else if release_bin.exists() {
-                bin = release_bin;
-            }
-        }
-        bin
+        let cwd = std::env::current_dir().unwrap_or_default();
+        resolve_worker_bin_with(&exe, &cwd)
     }
 
     async fn handle_coworker(&self, args: Option<Value>) -> CallToolResult {
@@ -245,9 +391,9 @@ impl CastorMcpServer {
             )]);
         }
 
-        let session_id = params
-            .session_id
-            .unwrap_or_else(|| format!("castor_session_{}", now_epoch_ms()));
+        // Auto-generated ids carry a monotonic/atomic sequence suffix so two
+        // dispatches in the same millisecond never collide.
+        let session_id = params.session_id.unwrap_or_else(generate_default_session_id);
 
         let registry = crate::task::registry::TaskRegistry::new(&state);
         let task_id = match registry.create(&params.prompt, &cwd, &session_id).await {
@@ -284,27 +430,37 @@ impl CastorMcpServer {
             ))]);
         }
 
-        // Spawn detached worker process.
+        // Spawn detached worker process. Every stdio stream is explicitly
+        // redirected so none of the spawner's pipes can reach the child:
+        // stdin/stdout are NUL, stderr goes to the per-task worker log.
         let bin = Self::resolve_worker_bin();
         let mut cmd = tokio::process::Command::new(&bin);
         cmd.arg("__worker").arg(&spec_path);
         let log_file = jobs_dir.join(format!("worker_{task_id}.log"));
         cmd.stdin(std::process::Stdio::null());
+        cmd.stdout(std::process::Stdio::null());
         if let Ok(file) = std::fs::File::create(&log_file) {
-            if let Ok(dup) = file.try_clone() {
-                cmd.stdout(dup);
-            } else {
-                cmd.stdout(std::process::Stdio::null());
-            }
-            cmd.stderr(file);
+            cmd.stderr(std::process::Stdio::from(file));
         } else {
-            cmd.stdout(std::process::Stdio::null());
             cmd.stderr(std::process::Stdio::null());
         }
         #[cfg(unix)]
         cmd.process_group(0);
         #[cfg(windows)]
-        cmd.creation_flags(0x0800_0200);
+        {
+            // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP: no console window
+            // and a detached process group.
+            cmd.creation_flags(0x0800_0200);
+            // Sever std-handle inheritance BEFORE spawning: `std::process`
+            // uses `CreateProcessW(bInheritHandles = TRUE)`, and this
+            // process's std handles are inheritable by default. When the MCP
+            // server (or a `cargo test` harness) runs with piped stdout, an
+            // inheriting detached worker would hold the pipe write-end open
+            // after the spawner exits, so upstream readers never see EOF and
+            // block forever (`cargo test | tail` hang). The child's explicit
+            // NUL/log-file redirects above are unaffected.
+            crate::platform::clear_std_handle_inherit();
+        }
 
         match cmd.spawn() {
             Ok(mut child) => {
@@ -333,6 +489,10 @@ impl CastorMcpServer {
                             }
                         });
 
+                        // The child exited inside the sync window: never fall
+                        // through to the background ack below — that would
+                        // report `queued` / `ACTIVELY EXECUTING` for an
+                        // already-dead task.
                         if let Some(r) = rec {
                             match r.status {
                                 crate::task::registry::TaskStatus::Completed
@@ -357,9 +517,38 @@ impl CastorMcpServer {
                                         format!("Task failed: {err}"),
                                     )]);
                                 }
-                                _ => {}
+                                crate::task::registry::TaskStatus::Cancelled => {
+                                    return CallToolResult::success(vec![ContentBlock::text(
+                                        format!("Task '{task_id}' was cancelled."),
+                                    )]);
+                                }
+                                // A terminal status we do not map above (or a
+                                // non-terminal one stamped by a worker that
+                                // already exited): report the record honestly
+                                // instead of claiming background execution.
+                                other => {
+                                    let reason = r.reason.unwrap_or_else(|| {
+                                        "Worker exited without a recorded outcome.".to_string()
+                                    });
+                                    return CallToolResult::error(vec![ContentBlock::text(
+                                        format!("Task '{task_id}' ended with status '{other}': {reason}"),
+                                    )]);
+                                }
                             }
                         }
+                        // The child exited but left no readable record: still
+                        // terminal — fail honestly rather than pretend the
+                        // task is running in the background.
+                        let _ = registry
+                            .transition(
+                                &task_id,
+                                crate::task::registry::TaskStatus::Failed,
+                                Some("Worker exited before recording a task status.".into()),
+                            )
+                            .await;
+                        return CallToolResult::error(vec![ContentBlock::text(
+                            format!("Task '{task_id}' worker exited before recording a status."),
+                        )]);
                     }
                 }
             }
@@ -399,13 +588,15 @@ impl CastorMcpServer {
             self.prefix
         );
 
+        // Honest background ack: the task is queued for a worker slot, not
+        // "actively executing" — the ack must not contradict its own status
+        // line with a false live-execution claim.
         let text = format!(
             "### Castor Task Dispatched (Background Execution)\n\
              - **Task ID**: `{task_id}` | **Session**: `{session_id}` | **Status**: `queued`\n\
              - **Working Directory**: `{cwd}`\n\
-             > [!TIP]\n\
-             > **Castor Engine Status: ACTIVELY EXECUTING**\n\
-             > Task `{task_id}` dispatched to background worker.\n\
+             Task `{task_id}` dispatched to a background worker; it will start \
+             executing when an execution slot is available.\n\
              - **CLI Wait (Fallback)**: `castor wait {task_id}`\n\
              - **Wait Command**: `{wait_cmd}`\n\
              - **Status Command**: `{status_cmd}`"
@@ -686,7 +877,14 @@ impl CastorMcpServer {
         let state = crate::state::StateDir::from_config(&loaded.config);
         let _ = state.ensure();
 
-        match crate::run_server(&params.action, &loaded.config, &state).await {
+        match crate::run_server(
+            &params.action,
+            &loaded.config,
+            &state,
+            params.force.unwrap_or(false),
+        )
+        .await
+        {
             Ok((text, ok)) => {
                 if ok {
                     CallToolResult::success(vec![ContentBlock::text(text)])
@@ -701,10 +899,12 @@ impl CastorMcpServer {
 
 impl ServerHandler for CastorMcpServer {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_server_info(
-            rmcp::model::Implementation::new("castor", env!("CARGO_PKG_VERSION"))
-                .with_description("Castor: Rust MCP toolchain"),
-        )
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(
+                rmcp::model::Implementation::new("castor", env!("CARGO_PKG_VERSION"))
+                    .with_description("Castor: Rust MCP toolchain"),
+            )
+            .with_instructions(crate::contracts::cloud::SERVER_INSTRUCTIONS)
     }
 
     async fn list_tools(
@@ -936,6 +1136,18 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// A workspace-root dispatch cwd for stdio dispatch tests. The dispatch
+    /// contract requires an existing directory (`validate_cwd_dir`), and the
+    /// literal `/tmp` is not a directory on Windows (MSYS path mangling and
+    /// `C:\tmp` confusion made it flaky there), so dispatch tests target the
+    /// real repo root.
+    fn test_dispatch_cwd() -> String {
+        std::env::current_dir()
+            .expect("current dir")
+            .to_string_lossy()
+            .into_owned()
+    }
+
     // ------------------------------------------------------------------
     // Long-poll wait command: must embed an explicit `?timeout_s=3600`
     // (otherwise the status server's 30 s default yields a premature
@@ -1012,6 +1224,102 @@ mod tests {
                 && field_desc.contains("low"),
             "the field description must advertise the valid tier set: {field_desc}"
         );
+    }
+
+    // ------------------------------------------------------------------
+    // Dispatch surface: cwd validation, session-id uniqueness, timeout
+    // clamping, and explicit action enums on the task/server schemas.
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn validate_cwd_dir_rejects_missing_paths_and_files() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(validate_cwd_dir(dir.path().to_str().unwrap()).is_ok());
+
+        let missing = dir.path().join("does_not_exist");
+        let err = validate_cwd_dir(missing.to_str().unwrap()).unwrap_err();
+        assert!(err.contains("does not exist"), "clear error: {err}");
+
+        let file = dir.path().join("a_file.txt");
+        std::fs::write(&file, "x").unwrap();
+        let err = validate_cwd_dir(file.to_str().unwrap()).unwrap_err();
+        assert!(err.contains("not a directory"), "clear error: {err}");
+
+        // The empty-cwd guard still fires earlier in `parse_coworker_args`,
+        // but a blank path must never pass validation either.
+        assert!(validate_cwd_dir("").is_err());
+    }
+
+    #[test]
+    fn default_session_ids_are_collision_resistant() {
+        // Even dispatches "in the same millisecond" get distinct ids: the
+        // monotonic/atomic sequence suffix differs.
+        let a = generate_default_session_id();
+        let b = generate_default_session_id();
+        assert_ne!(a, b, "back-to-back default session ids must differ");
+        assert!(
+            a.starts_with("castor_session_") && b.starts_with("castor_session_"),
+            "ids keep the castor_session_ prefix: {a}, {b}"
+        );
+        // Format: castor_session_{ms}_{seq}
+        for id in [&a, &b] {
+            let parts: Vec<&str> = id.split('_').collect();
+            assert_eq!(parts.len(), 4, "unexpected id shape: {id}");
+            assert!(parts[2].parse::<u64>().is_ok(), "ms slot: {id}");
+            assert!(parts[3].parse::<u64>().is_ok(), "seq slot: {id}");
+        }
+    }
+
+    #[test]
+    fn timeout_ms_clamps_into_safe_bounds() {
+        assert_eq!(clamp_timeout_ms(0), TIMEOUT_MS_MIN);
+        assert_eq!(clamp_timeout_ms(1), TIMEOUT_MS_MIN);
+        assert_eq!(clamp_timeout_ms(9_999), TIMEOUT_MS_MIN);
+        assert_eq!(clamp_timeout_ms(10_000), 10_000);
+        assert_eq!(clamp_timeout_ms(600_000), 600_000);
+        assert_eq!(clamp_timeout_ms(3_600_000), 3_600_000);
+        assert_eq!(clamp_timeout_ms(3_600_001), TIMEOUT_MS_MAX);
+        assert_eq!(clamp_timeout_ms(u64::MAX), TIMEOUT_MS_MAX);
+    }
+
+    #[test]
+    fn task_and_server_schemas_expose_explicit_action_enums() {
+        let server = CastorMcpServer::new(DEFAULT_TOOL_PREFIX);
+        let tools = server.tools();
+
+        // schemars emits `#[schemars(with)]` enums as `$ref` + `$defs` with
+        // oneOf consts; the enum values live in `$defs.<Name>.oneOf[*].const`
+        // and the property carries the `$ref`.
+        let resolve_const_enum = |schema: &serde_json::Map<String, Value>, prop: &str| -> Option<Vec<String>> {
+            let prop_def = schema.get("properties")?.get(prop)?;
+            let ref_name = prop_def.get("$ref")?.as_str()?.trim_start_matches("#/$defs/");
+            let one_of = schema.get("$defs")?.get(ref_name)?.get("oneOf")?.as_array()?;
+            Some(
+                one_of
+                    .iter()
+                    .filter_map(|v| v.get("const")?.as_str())
+                    .map(str::to_lowercase)
+                    .collect(),
+            )
+        };
+
+        let task_schema = tools[1].input_schema.as_ref();
+        let task_enum = resolve_const_enum(task_schema, "action")
+            .expect("task action must carry an explicit enum");
+        let mut expected = TASK_ACTIONS.map(str::to_string);
+        expected.sort();
+        let mut got = task_enum.clone();
+        got.sort();
+        assert_eq!(got, expected, "task action enum mismatch: {task_enum:?}");
+
+        let server_schema = tools[2].input_schema.as_ref();
+        let server_enum = resolve_const_enum(server_schema, "action")
+            .expect("server action must carry an explicit enum");
+        let mut expected = SERVER_ACTIONS.map(str::to_string);
+        expected.sort();
+        let mut got = server_enum.clone();
+        got.sort();
+        assert_eq!(got, expected, "server action enum mismatch: {server_enum:?}");
     }
 
     #[test]
@@ -1124,6 +1432,7 @@ mod tests {
         tokio::process::Child,
         tokio::io::BufReader<tokio::process::ChildStdout>,
         tokio::process::ChildStdin,
+        crate::platform::TempDirGuard,
     ) {
         let ext = std::env::consts::EXE_SUFFIX;
         let mut bin = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -1143,6 +1452,10 @@ mod tests {
             }
         }
         let mut cmd = tokio::process::Command::new(&bin);
+        // The child must die with the test even if the test panics before
+        // `child.wait()`, so its state-dir handles release and the TempDirGuard
+        // can remove the dir on Windows.
+        cmd.kill_on_drop(true);
         cmd.args(args);
         cmd.stdin(std::process::Stdio::piped());
         cmd.stdout(std::process::Stdio::piped());
@@ -1151,15 +1464,10 @@ mod tests {
         if let Ok(path) = std::env::var("PATH") {
             cmd.env("PATH", path);
         }
-        let state_dir = std::env::temp_dir().join(format!(
-            "castor-mcp-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let _ = std::fs::create_dir_all(&state_dir);
+        // Guarded so the spawned child's state dir is removed when the test
+        // ends — even on panic (the child has already exited by then).
+        let state_guard = crate::platform::TempDirGuard::new("castor-mcp-test");
+        let state_dir = state_guard.path().to_path_buf();
         cmd.env("CASTOR_STATE_DIR", state_dir.to_str().unwrap());
         cmd.env("CASTOR_DISABLE_DAEMONS", "1");
         for (k, v) in extra_env {
@@ -1168,7 +1476,7 @@ mod tests {
         let mut child = cmd.spawn().expect("failed to spawn castor binary");
         let stdout = child.stdout.take().expect("no stdout");
         let stdin = child.stdin.take().expect("no stdin");
-        (child, tokio::io::BufReader::new(stdout), stdin)
+        (child, tokio::io::BufReader::new(stdout), stdin, state_guard)
     }
 
     async fn send_line(stdin: &mut tokio::process::ChildStdin, line: &str) {
@@ -1205,7 +1513,7 @@ mod tests {
 
     #[tokio::test]
     async fn stdio_purity_initialize_and_tools_list() {
-        let (mut child, mut reader, mut stdin) =
+        let (mut child, mut reader, mut stdin, _state_guard) =
             spawn_and_handshake(&[], &[("CASTOR_SYNC_TIMEOUT_SECS", "0")]).await;
 
         // 1. initialize
@@ -1256,8 +1564,9 @@ mod tests {
         send_line(
             &mut stdin,
             &format!(
-                r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"{}","arguments":{{"prompt":"hello test","cwd":"/tmp"}}}}}}"#,
-                expected[0]
+                r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"{}","arguments":{{"prompt":"hello test","cwd":{}}}}}}}"#,
+                expected[0],
+                serde_json::to_string(&test_dispatch_cwd()).unwrap()
             ),
         )
         .await;
@@ -1282,7 +1591,7 @@ mod tests {
 
     #[tokio::test]
     async fn stdio_purity_tool_prefix_env_override() {
-        let (mut child, mut reader, mut stdin) =
+        let (mut child, mut reader, mut stdin, _state_guard) =
             spawn_and_handshake(&[], &[("CASTOR_TOOL_PREFIX", "acme")]).await;
 
         send_line(
@@ -1320,7 +1629,7 @@ mod tests {
 
     #[tokio::test]
     async fn default_subcommand_is_mcp_server() {
-        let (mut child, mut reader, mut stdin) = spawn_and_handshake(&[], &[]).await;
+        let (mut child, mut reader, mut stdin, _state_guard) = spawn_and_handshake(&[], &[]).await;
 
         send_line(
             &mut stdin,
@@ -1341,7 +1650,7 @@ mod tests {
 
     #[tokio::test]
     async fn stdio_task_status_and_cancel() {
-        let (mut child, mut reader, mut stdin) =
+        let (mut child, mut reader, mut stdin, _state_guard) =
             spawn_and_handshake(&[], &[("CASTOR_SYNC_TIMEOUT_SECS", "0")]).await;
 
         send_line(
@@ -1359,7 +1668,10 @@ mod tests {
         // 1. Dispatch a task
         send_line(
             &mut stdin,
-            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"castor_coworker","arguments":{"prompt":"check task test","cwd":"/tmp"}}}"#,
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"castor_coworker","arguments":{{"prompt":"check task test","cwd":{}}}}}}}"#,
+                serde_json::to_string(&test_dispatch_cwd()).unwrap()
+            ),
         )
         .await;
         let call_resp = read_jsonrpc_line(&mut reader).await;
@@ -1496,5 +1808,76 @@ mod tests {
         assert!(format_live_turn_status(&ghost, &ghost_rec).is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ------------------------------------------------------------------
+    // Worker-binary resolution: EXE_SUFFIX-aware fallbacks plus fresh
+    // release dogfooding (the dev_swap_binary.ps1 hot-swap flow).
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn resolve_worker_bin_prefers_newer_canonical_release_binary() {
+        let dir = std::env::temp_dir().join(format!(
+            "castor_resolve_bin_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("target/release")).unwrap();
+        std::fs::create_dir_all(dir.join("fake_deps")).unwrap();
+
+        let name = worker_bin_name();
+        // current_exe: a deps/ test binary stand-in.
+        let exe = dir.join("fake_deps").join("castor_test_exe");
+        std::fs::write(&exe, b"old test binary").unwrap();
+
+        let release = dir.join("target/release").join(&name);
+
+        // No canonical binary yet: current_exe wins (historical behavior).
+        assert_eq!(resolve_worker_bin_with(&exe, &dir), exe);
+
+        // A freshly built canonical release binary NEWER than current_exe
+        // is dogfooded by spawned __worker processes.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::fs::write(&release, b"fresh release binary").unwrap();
+        let newer = std::fs::metadata(&release).unwrap().modified().unwrap();
+        // Ensure strict ordering on coarse-granularity filesystems.
+        while std::fs::metadata(&exe).unwrap().modified().unwrap() >= newer {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert_eq!(resolve_worker_bin_with(&exe, &dir), release);
+
+        // An OLDER canonical binary must NOT displace a live current_exe
+        // (e.g. a stale target/release after an installed copy upgrade).
+        std::fs::write(&exe, b"newer installed binary").unwrap();
+        while std::fs::metadata(&exe).unwrap().modified().unwrap() <= newer {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert_eq!(resolve_worker_bin_with(&exe, &dir), exe);
+
+        // A missing current_exe falls back to the EXE_SUFFIX canonical path.
+        let missing = dir.join("fake_deps").join("gone");
+        assert_eq!(resolve_worker_bin_with(&missing, &dir), release);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_worker_bin_uses_exe_suffix_candidates() {
+        // The fallback candidates must carry the platform executable suffix
+        // (`.exe` on Windows) so a spawned worker can actually exec them.
+        let name = worker_bin_name();
+        if cfg!(windows) {
+            assert!(name.ends_with(".exe"), "worker bin name must carry .exe: {name}");
+        } else {
+            assert_eq!(name, "castor");
+        }
+        // resolve_worker_bin() itself must always yield an existing path or
+        // the unmodified current_exe (never a suffix-less castor).
+        let bin = CastorMcpServer::resolve_worker_bin();
+        assert!(bin.exists() || bin.to_string_lossy().ends_with(&name));
     }
 }

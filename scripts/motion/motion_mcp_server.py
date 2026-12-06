@@ -200,7 +200,13 @@ def _render_scene(args: dict) -> str:
     height = 360
     seed = 42
 
-    out_dir = Path(tempfile.mkdtemp(prefix="motion_frames_"))
+    # Frames live next to the caller's output MP4 when that directory exists
+    # (the caller owns cleanup of the dir); otherwise fall back to the system
+    # temp dir. This keeps renders inside the caller's workspace instead of
+    # leaking `motion_frames_*` dirs under the shared temp root.
+    out_parent = Path(output_mp4).parent if output_mp4 else None
+    use_dir = str(out_parent) if out_parent and out_parent.is_dir() else None
+    out_dir = Path(tempfile.mkdtemp(prefix="motion_frames_", dir=use_dir))
 
     # Try Playwright first; fall back to deterministic keyframe generation
     used_playwright = False

@@ -494,15 +494,31 @@ async fn constrained_gate_validates_verdicts_and_request() {
         let base = mock(Router::new().route("/v1/chat/completions", post(move |headers: axum::http::HeaderMap, Json(body): Json<Value>| async move {
             assert_eq!(headers["authorization"], "Bearer fixture-key");
             assert_eq!(body["reasoning_effort"], "none");
-            assert_eq!(body["max_tokens"], 512);
+            assert_eq!(body["max_tokens"], 1);
+            assert_eq!(body["temperature"], 0);
             assert_eq!(body["logprobs"], true);
             assert_eq!(body["top_logprobs"], 20);
-            assert_eq!(body["response_format"]["type"], "json_schema");
-            assert_eq!(body["response_format"]["json_schema"]["name"], "dgi_verdict");
-            assert_eq!(body["response_format"]["json_schema"]["strict"], true);
-            assert_eq!(body["response_format"]["json_schema"]["schema"]["properties"]["verdict"]["enum"], json!(["ADMIT", "OVERLOADED"]));
-            let content = if verdict == "EXTRA" { json!({"verdict":"ADMIT", "extra":true}) } else { json!({"verdict":verdict}) };
-            Json(json!({"choices":[{"finish_reason":"stop", "message":{"content":content.to_string()}}]}))
+            assert_eq!(body["chat_template_kwargs"], json!({"enable_thinking": false}));
+            assert!(body.get("response_format").is_none());
+            let user_msg = body["messages"][1]["content"].as_str().unwrap();
+            assert!(user_msg.starts_with("<dispatch>\ntask\n</dispatch>"));
+            // "INVALID" simulates a non-terminal finish_reason (the gate
+            // fail-closes); the rest decode from the token-0 verdict logit.
+            let (finish, token, top) = match verdict {
+                "INVALID" => ("tool_calls".to_string(), String::new(), json!([])),
+                "OVERLOADED" => (
+                    "length".to_string(),
+                    "OVER".to_string(),
+                    json!([{"token":"OVER","logprob":-0.2},{"token":"AD","logprob":-3.0}]),
+                ),
+                other => (
+                    "length".to_string(),
+                    if other == "EXTRA" { "AD".to_string() } else { other.to_string() },
+                    json!([{"token":"AD","logprob":-0.00014},{"token":"OVER","logprob":-10.5}]),
+                ),
+            };
+            Json(json!({"choices":[{"finish_reason":finish, "message":{"content":token},
+                "logprobs":{"content":[{"token":token,"logprob":top[0]["logprob"],"top_logprobs":top}]}}]}))
         }))).await;
         let mut fixture = Fixture::new(&base);
         fixture.config.api_key = Some("fixture-key".into());
@@ -519,6 +535,8 @@ async fn constrained_gate_validates_verdicts_and_request() {
         match verdict {
             "ADMIT" => assert_eq!(result.unwrap(), castor::mcp::dgi::DgiVerdict::Admit),
             "OVERLOADED" => assert!(result.unwrap().is_reject()),
+            // "EXTRA" (a token-0 ADMIT logit) must decode as Admit.
+            "EXTRA" => assert_eq!(result.unwrap(), castor::mcp::dgi::DgiVerdict::Admit),
             _ => assert!(result.is_err()),
         }
     }

@@ -690,12 +690,12 @@ mod tests {
 
     static TMP: AtomicUsize = AtomicUsize::new(0);
 
-    fn tmp_state() -> StateDir {
+    fn tmp_state() -> (StateDir, crate::platform::TempDirGuard) {
         let n = TMP.fetch_add(1, Ord::SeqCst);
-        let p = std::env::temp_dir().join(format!("castor-reg-{}-{}", std::process::id(), n));
-        let s = StateDir::new(p);
+        let guard = crate::platform::TempDirGuard::new(&format!("castor-reg-{n}"));
+        let s = StateDir::new(guard.path().to_path_buf());
         s.ensure().unwrap();
-        s
+        (s, guard)
     }
 
     /// A pid that is (almost certainly) dead: spawn a child and wait for it.
@@ -714,7 +714,7 @@ mod tests {
 
     #[tokio::test]
     async fn create_get_list_update() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let reg = TaskRegistry::new(&state);
         let id = reg.create("do the thing", "/tmp", "sess-1").await.unwrap();
         assert!(id.starts_with("task_"));
@@ -748,7 +748,7 @@ mod tests {
 
     #[tokio::test]
     async fn transition_stamps_times_and_mirrors() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let reg = TaskRegistry::new(&state);
         let id = reg.create("p", "/tmp", "s").await.unwrap();
 
@@ -783,7 +783,7 @@ mod tests {
     #[tokio::test]
     async fn cancel_marks_queued_and_executing_tasks_cancelled_immediately() {
         for status in [TaskStatus::Queued, TaskStatus::Executing] {
-            let state = tmp_state();
+            let (state, _guard) = tmp_state();
             let reg = TaskRegistry::new(&state);
             let tid = reg.create("p", "/tmp", "s").await.unwrap();
             if status == TaskStatus::Executing {
@@ -828,7 +828,7 @@ mod tests {
     /// state lands first wins, and both operations return `Ok`.
     #[tokio::test]
     async fn cancel_after_worker_terminal_state_is_ok_and_preserves_state() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let reg = TaskRegistry::new(&state);
         let id = reg.create("p", "/tmp", "s").await.unwrap();
         let _ = reg
@@ -850,7 +850,7 @@ mod tests {
 
     #[tokio::test]
     async fn terminal_exactly_once() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let reg = TaskRegistry::new(&state);
         let id = reg.create("p", "/tmp", "s").await.unwrap();
         let _ = reg
@@ -883,7 +883,7 @@ mod tests {
 
     #[tokio::test]
     async fn orphan_reap_on_dead_pid() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let reg = TaskRegistry::new(&state);
         let id = reg.create("p", "/tmp", "s").await.unwrap();
         let _ = reg
@@ -905,7 +905,7 @@ mod tests {
 
     #[tokio::test]
     async fn orphan_reap_skips_live_pid() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let reg = TaskRegistry::new(&state);
         let id = reg.create("p", "/tmp", "s").await.unwrap();
         let _ = reg
@@ -933,7 +933,7 @@ mod tests {
 
     #[tokio::test]
     async fn reap_orphans_disk_reboots_orphans_to_terminal() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let reg = TaskRegistry::new(&state);
         let now = now_ms();
         let old = now - 3_600_000; // 1 h ago (well past both the 5 min and 60 s thresholds)
@@ -1081,7 +1081,7 @@ mod tests {
 
     #[tokio::test]
     async fn reap_orphans_grace_period_protects_cross_os_executing_task() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let reg = TaskRegistry::new(&state);
         let now = now_ms();
         let dead = dead_pid();
@@ -1142,7 +1142,7 @@ mod tests {
 
     #[tokio::test]
     async fn reap_orphans_reaps_legacy_october_queued_task_missing_turns_budget() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let reg = TaskRegistry::new(&state);
         let task_id = "task_comment_hygiene_task_and_state_1792868815446";
         let raw = r#"{
@@ -1179,7 +1179,7 @@ mod tests {
     async fn reap_slots_reclaims_dead_owner_slot_files_only() {
         use crate::task::semaphore::{Slot, TaskGate};
 
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let reg = TaskRegistry::new(&state);
         let gate = TaskGate::new(&state, 4);
         let now = now_ms();
@@ -1231,7 +1231,7 @@ mod tests {
 
     #[tokio::test]
     async fn extend_budget_clamps_and_fail_fast() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let reg = TaskRegistry::new(&state);
         let id = reg.create("p", "/tmp", "s").await.unwrap();
         let _ = reg
@@ -1280,7 +1280,7 @@ mod tests {
 
     #[tokio::test]
     async fn task_id_format_and_collision_resistance() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let reg = TaskRegistry::new(&state);
 
         let id = reg

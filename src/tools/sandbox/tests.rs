@@ -5,16 +5,13 @@ use super::path::*;
 use super::*;
 use crate::tools::shell::{self, ShellPolicyError};
 
-fn test_root(name: &str) -> PathBuf {
-    let root = std::env::temp_dir().join(format!("castor_sandbox_{}_{}", std::process::id(), name));
-    let _ = fs::remove_dir_all(&root);
-    fs::create_dir_all(root.join("src")).unwrap();
-    root
-}
+
 
 #[test]
 fn workspace_root_resolves_to_canonical() {
-    let root = test_root("root_ok");
+    let _guard = crate::platform::TempDirGuard::new("castor_sandbox_root_ok");
+    let root = _guard.path().to_path_buf();
+    fs::create_dir_all(root.join("src")).unwrap();
     let resolved = resolve_workspace_root(&root).unwrap();
     assert_eq!(resolved, dunce::canonicalize(&root).unwrap());
 }
@@ -30,7 +27,9 @@ fn workspace_root_missing_rejected() {
 
 #[test]
 fn traversal_escape_rejected() {
-    let root = test_root("traversal");
+    let _guard = crate::platform::TempDirGuard::new("castor_sandbox_traversal");
+    let root = _guard.path().to_path_buf();
+    fs::create_dir_all(root.join("src")).unwrap();
     for input in ["../outside.txt", "src/../../outside.txt", "a/b/../../../c"] {
         let err = normalize_traversal(&root, input).unwrap_err();
         assert!(matches!(err, SandboxError::PathEscape(_)), "{input}");
@@ -39,7 +38,9 @@ fn traversal_escape_rejected() {
 
 #[test]
 fn null_byte_rejected() {
-    let root = test_root("nullbyte");
+    let _guard = crate::platform::TempDirGuard::new("castor_sandbox_nullbyte");
+    let root = _guard.path().to_path_buf();
+    fs::create_dir_all(root.join("src")).unwrap();
     assert!(matches!(
         normalize_traversal(&root, "a\0b"),
         Err(SandboxError::NullByte(_))
@@ -48,7 +49,9 @@ fn null_byte_rejected() {
 
 #[test]
 fn device_name_rejected() {
-    let root = test_root("device");
+    let _guard = crate::platform::TempDirGuard::new("castor_sandbox_device");
+    let root = _guard.path().to_path_buf();
+    fs::create_dir_all(root.join("src")).unwrap();
     assert!(matches!(
         normalize_traversal(&root, "NUL"),
         Err(SandboxError::DeviceName(_))
@@ -61,14 +64,18 @@ fn device_name_rejected() {
 
 #[test]
 fn out_of_tree_absolute_rejected() {
-    let root = test_root("outofree");
+    let _guard = crate::platform::TempDirGuard::new("castor_sandbox_outofree");
+    let root = _guard.path().to_path_buf();
+    fs::create_dir_all(root.join("src")).unwrap();
     let err = refuse_out_of_tree(&root, Path::new("/etc/passwd")).unwrap_err();
     assert!(matches!(err, SandboxError::PathEscape(_)));
 }
 
 #[test]
 fn in_tree_absolute_allowed() {
-    let root = test_root("intree_abs");
+    let _guard = crate::platform::TempDirGuard::new("castor_sandbox_intree_abs");
+    let root = _guard.path().to_path_buf();
+    fs::create_dir_all(root.join("src")).unwrap();
     let target = root.join("src").join("main.rs");
     assert!(refuse_out_of_tree(&root, &target).is_ok());
 }
@@ -76,7 +83,9 @@ fn in_tree_absolute_allowed() {
 #[cfg(unix)]
 #[test]
 fn symlink_escape_rejected() {
-    let root = test_root("symlink_out");
+    let _guard = crate::platform::TempDirGuard::new("castor_sandbox_symlink_out");
+    let root = _guard.path().to_path_buf();
+    fs::create_dir_all(root.join("src")).unwrap();
     let outside = std::env::temp_dir().join(format!(
         "castor_sandbox_outside_{}_symlink_out",
         std::process::id()
@@ -94,7 +103,9 @@ fn symlink_escape_rejected() {
 #[cfg(unix)]
 #[test]
 fn in_tree_symlink_allowed() {
-    let root = test_root("symlink_in");
+    let _guard = crate::platform::TempDirGuard::new("castor_sandbox_symlink_in");
+    let root = _guard.path().to_path_buf();
+    fs::create_dir_all(root.join("src")).unwrap();
     let target = root.join("src").join("main.rs");
     fs::write(&target, "fn main() {}\n").unwrap();
     let link = root.join("alias.rs");
@@ -104,7 +115,9 @@ fn in_tree_symlink_allowed() {
 
 #[test]
 fn binary_magic_fail_fast() {
-    let root = test_root("binary");
+    let _guard = crate::platform::TempDirGuard::new("castor_sandbox_binary");
+    let root = _guard.path().to_path_buf();
+    fs::create_dir_all(root.join("src")).unwrap();
     let png = root.join("img.png");
     fs::write(
         &png,
@@ -127,7 +140,9 @@ fn binary_magic_fail_fast() {
 
 #[test]
 fn text_file_passes_binary_check() {
-    let root = test_root("text");
+    let _guard = crate::platform::TempDirGuard::new("castor_sandbox_text");
+    let root = _guard.path().to_path_buf();
+    fs::create_dir_all(root.join("src")).unwrap();
     let txt = root.join("notes.txt");
     fs::write(&txt, "hello world\n").unwrap();
     assert!(check_binary(&txt).is_ok());
@@ -135,7 +150,9 @@ fn text_file_passes_binary_check() {
 
 #[test]
 fn legit_in_tree_paths_pass() {
-    let root = test_root("legit");
+    let _guard = crate::platform::TempDirGuard::new("castor_sandbox_legit");
+    let root = _guard.path().to_path_buf();
+    fs::create_dir_all(root.join("src")).unwrap();
     let resolved = normalize_traversal(&root, "src/main.rs").unwrap();
     assert_eq!(resolved, root.join("src").join("main.rs"));
     let resolved = normalize_traversal(&root, "./src/../src/main.rs").unwrap();
@@ -165,7 +182,9 @@ fn canonical_identity_case_insensitivity() {
     // Canonicalize the temp root so `root` and its case-flipped sibling share
     // an identical parent prefix (e.g., when `std::env::temp_dir()` returns an
     // 8.3 short path on Windows).
-    let root = canonical_or_self(&test_root("ci_identity"));
+    let _guard_ci = crate::platform::TempDirGuard::new("castor_sandbox_ci_identity");
+    let root = canonical_or_self(_guard_ci.path());
+    fs::create_dir_all(root.join("src")).unwrap();
     // A differently-cased spelling of the *root itself* matches iff the
     // volume is case-insensitive — the primary byte-wise check fails on
     // the case difference, so a `true` outcome proves the canonical
@@ -193,7 +212,9 @@ fn canonical_identity_case_insensitivity() {
     // A *different* location with the same lowercased form is never
     // treated as inside (no byte-wise or case-insensitive prefix match
     // can relate them), regardless of the store's case policy.
-    let other = canonical_or_self(&test_root("ci_identity_other"));
+    let _guard_other = crate::platform::TempDirGuard::new("castor_sandbox_ci_identity_other");
+    let other = canonical_or_self(_guard_other.path());
+    fs::create_dir_all(other.join("src")).unwrap();
     assert!(!is_within(&other, &root));
 }
 
@@ -583,7 +604,9 @@ fn security_vector_table_137() {
     //    - `ShellPolicy` rows are asserted against `shell::validate`
     //      (the Rust shell-command policy) and must yield a typed refusal.
     //    - Path-layer rows are asserted against `normalize_traversal`.
-    let root = test_root("security_table");
+    let _guard = crate::platform::TempDirGuard::new("castor_sandbox_security_table");
+    let root = _guard.path().to_path_buf();
+    fs::create_dir_all(root.join("src")).unwrap();
     for v in vectors.iter().filter(|v| v.runnable) {
         if v.layer == "ShellPolicy" {
             let res = shell::validate(v.input);
@@ -627,13 +650,11 @@ fn security_vector_table_137() {
 /// Build a stand-in `~/.castor` state dir under a *fake* home directory
 /// (under `temp_dir()`, but not under the workspace), mirroring the
 /// production `$HOME/.castor` layout.
-fn fake_home_state_dir(tag: &str) -> PathBuf {
-    let home =
-        std::env::temp_dir().join(format!("castor_fake_home_{}_{}", std::process::id(), tag));
-    let _ = fs::remove_dir_all(&home);
-    let state = home.join(".castor");
+fn fake_home_state_dir(tag: &str) -> (PathBuf, crate::platform::TempDirGuard) {
+    let guard = crate::platform::TempDirGuard::new(&format!("castor_fake_home_{tag}"));
+    let state = guard.path().join(".castor");
     fs::create_dir_all(&state).unwrap();
-    state
+    (state, guard)
 }
 
 /// A policy whose write roots are exactly `[workspace]` and whose read roots
@@ -649,8 +670,10 @@ fn rw_ro_policy(ws: &Path, state: &Path) -> SandboxPolicy {
 
 #[test]
 fn policy_read_in_state_dir_succeeds_write_fails() {
-    let ws = test_root("policy_state");
-    let state = fake_home_state_dir("state");
+        let _guard = crate::platform::TempDirGuard::new("castor_sandbox_policy_state");
+    let ws = _guard.path().to_path_buf();
+    fs::create_dir_all(ws.join("src")).unwrap();
+    let (state, _fh_guard) = fake_home_state_dir("state");
     let policy = rw_ro_policy(&ws, &state);
 
     // Reading a file under the state dir is permitted (read-only root).
@@ -678,8 +701,10 @@ fn policy_read_in_state_dir_succeeds_write_fails() {
 fn policy_write_in_state_dir_fails_read_only() {
     // Even though the state dir is readable, it is read-only: `resolve`
     // must classify it `ReadOnly` so write tools can refuse it.
-    let ws = test_root("policy_rw_split");
-    let state = fake_home_state_dir("ro");
+        let _guard = crate::platform::TempDirGuard::new("castor_sandbox_policy_rw_split");
+    let ws = _guard.path().to_path_buf();
+    fs::create_dir_all(ws.join("src")).unwrap();
+    let (state, _fh_guard) = fake_home_state_dir("ro");
     let policy = rw_ro_policy(&ws, &state);
     let file = state.join("x.txt");
     fs::write(&file, "x\n").unwrap();
@@ -691,7 +716,9 @@ fn policy_write_in_state_dir_fails_read_only() {
 
 #[test]
 fn policy_out_of_tree_path_fails() {
-    let ws = test_root("policy_oot");
+        let _guard = crate::platform::TempDirGuard::new("castor_sandbox_policy_oot");
+    let ws = _guard.path().to_path_buf();
+    fs::create_dir_all(ws.join("src")).unwrap();
     let policy = SandboxPolicy::for_workspace(&ws, None);
     // /proc is neither a read nor write root on any platform (and is
     // guaranteed to escape the temp-dir workspace), so it must be denied.
@@ -706,7 +733,9 @@ fn policy_out_of_tree_path_fails() {
 fn policy_linux_system_read_roots_are_readable() {
     #[cfg(target_os = "linux")]
     {
-        let ws = test_root("policy_linux_sys");
+            let _guard = crate::platform::TempDirGuard::new("castor_sandbox_policy_linux_sys");
+    let ws = _guard.path().to_path_buf();
+    fs::create_dir_all(ws.join("src")).unwrap();
         let policy = SandboxPolicy::for_workspace(&ws, None);
         // /etc is a read-only root on Linux.
         let resolved = policy.resolve("/etc/hostname").unwrap();
@@ -716,13 +745,16 @@ fn policy_linux_system_read_roots_are_readable() {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = test_root("policy_nolinux");
+        let _guard = crate::platform::TempDirGuard::new("castor_sandbox_policy_nolinux");
+    let _ = _guard.path();
     }
 }
 
 #[test]
 fn policy_tilde_expansion_classifies() {
-    let ws = test_root("policy_tilde");
+        let _guard = crate::platform::TempDirGuard::new("castor_sandbox_policy_tilde");
+    let ws = _guard.path().to_path_buf();
+    fs::create_dir_all(ws.join("src")).unwrap();
     let policy = SandboxPolicy::workspace_only(&ws);
     // No HOME-based roots here, so a tilde path resolves to $HOME, which
     // is outside the tight workspace policy -> PathEscape (still classified,
@@ -740,7 +772,9 @@ fn policy_tilde_expansion_classifies() {
 
 #[test]
 fn policy_null_byte_and_device_refused() {
-    let ws = test_root("policy_nulldev");
+        let _guard = crate::platform::TempDirGuard::new("castor_sandbox_policy_nulldev");
+    let ws = _guard.path().to_path_buf();
+    fs::create_dir_all(ws.join("src")).unwrap();
     let policy = SandboxPolicy::workspace_only(&ws);
     assert!(matches!(
         policy.resolve("a\0b"),
@@ -754,7 +788,9 @@ fn policy_null_byte_and_device_refused() {
 
 #[test]
 fn workspace_only_policy_matches_single_root() {
-    let ws = test_root("policy_ws_only");
+        let _guard = crate::platform::TempDirGuard::new("castor_sandbox_policy_ws_only");
+    let ws = _guard.path().to_path_buf();
+    fs::create_dir_all(ws.join("src")).unwrap();
     let policy = SandboxPolicy::workspace_only(&ws);
     // In-tree read/write.
     let in_tree = policy.resolve("src/a.txt").unwrap();
@@ -768,7 +804,9 @@ fn workspace_only_policy_matches_single_root() {
 #[cfg(unix)]
 #[test]
 fn policy_symlink_escaping_workspace_is_symlink_escape() {
-    let ws = test_root("policy_symlink");
+        let _guard = crate::platform::TempDirGuard::new("castor_sandbox_policy_symlink");
+    let ws = _guard.path().to_path_buf();
+    fs::create_dir_all(ws.join("src")).unwrap();
     let policy = SandboxPolicy::workspace_only(&ws);
     // A target that exists outside the workspace but is lexically inside it
     // (a symlink whose target is elsewhere) must be refused as SymlinkEscape,
@@ -799,7 +837,9 @@ fn policy_symlink_escaping_workspace_is_symlink_escape() {
 #[cfg(unix)]
 #[test]
 fn policy_symlink_within_workspace_is_allowed() {
-    let ws = test_root("policy_symlink_in");
+        let _guard = crate::platform::TempDirGuard::new("castor_sandbox_policy_symlink_in");
+    let ws = _guard.path().to_path_buf();
+    fs::create_dir_all(ws.join("src")).unwrap();
     let policy = SandboxPolicy::workspace_only(&ws);
     let target = ws.join("src").join("real.txt");
     fs::write(&target, "hello\n").unwrap();
@@ -821,7 +861,9 @@ fn policy_symlink_within_workspace_is_allowed() {
 
 #[test]
 fn path_escape_denial_carries_binding_directive() {
-    let ws = test_root("directive_escape");
+        let _guard = crate::platform::TempDirGuard::new("castor_sandbox_directive_escape");
+    let ws = _guard.path().to_path_buf();
+    fs::create_dir_all(ws.join("src")).unwrap();
     let policy = SandboxPolicy::workspace_only(&ws);
     // Absolute out-of-tree path under the tight policy.
     let err = policy.resolve("/etc/passwd").unwrap_err();
@@ -845,7 +887,9 @@ fn path_escape_denial_carries_binding_directive() {
 #[cfg(unix)]
 #[test]
 fn symlink_escape_denial_carries_binding_directive() {
-    let ws = test_root("directive_symlink");
+        let _guard = crate::platform::TempDirGuard::new("castor_sandbox_directive_symlink");
+    let ws = _guard.path().to_path_buf();
+    fs::create_dir_all(ws.join("src")).unwrap();
     let policy = SandboxPolicy::workspace_only(&ws);
     let outside = std::env::temp_dir().join(format!(
         "castor_directive_symlink_target_{}_{}",
@@ -881,7 +925,9 @@ fn symlink_escape_denial_carries_binding_directive() {
 
 #[test]
 fn binary_file_denial_scopes_the_bash_exception() {
-    let ws = test_root("directive_binary");
+        let _guard = crate::platform::TempDirGuard::new("castor_sandbox_directive_binary");
+    let ws = _guard.path().to_path_buf();
+    fs::create_dir_all(ws.join("src")).unwrap();
     let bin = ws.join("blob.bin");
     fs::write(&bin, [0x00, 0x01, 0x02, 0xFF, 0xFE]).unwrap();
     let err = check_binary(&bin).unwrap_err();
@@ -917,7 +963,9 @@ fn binary_file_denial_scopes_the_bash_exception() {
 
 #[test]
 fn policy_drive_relative_paths_rejected() {
-    let ws = test_root("policy_drive_rel");
+        let _guard = crate::platform::TempDirGuard::new("castor_sandbox_policy_drive_rel");
+    let ws = _guard.path().to_path_buf();
+    fs::create_dir_all(ws.join("src")).unwrap();
     let sub = ws.join("src");
     let policy = SandboxPolicy::workspace_only(&ws);
 
@@ -954,7 +1002,9 @@ fn policy_drive_relative_paths_rejected() {
 #[cfg(windows)]
 #[test]
 fn policy_windows_foreign_absolute_paths_rejected() {
-    let ws = test_root("policy_win_mnt");
+        let _guard = crate::platform::TempDirGuard::new("castor_sandbox_policy_win_mnt");
+    let ws = _guard.path().to_path_buf();
+    fs::create_dir_all(ws.join("src")).unwrap();
     let policy = SandboxPolicy::workspace_only(&ws);
     for raw in ["/etc/passwd", "/etc/hosts", "/usr/lib/foo.so"] {
         let err = policy.resolve_with_base(raw, Some(&ws)).unwrap_err();

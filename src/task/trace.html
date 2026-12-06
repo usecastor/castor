@@ -6,19 +6,20 @@
   <title>Castor Trace</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23F7F9FC'/%3E%3Cpath d='M5 51L17.5 24L22 29L27 11L34.5 28L38 24L47 17L59 51H41.2C39 45.8 34.5 42.6 36.8 37.8C38.6 34 35.8 30 33 27.4C30.8 25.4 29.5 22.8 28.4 19.8C27.2 24.4 29.8 28.6 27.4 33.4C24.8 38.8 28.6 43.8 22.5 51H5Z' fill='%230B1324'/%3E%3Cpath d='M28.2 19.4C27.6 24.2 30.6 28.2 27.8 33.4C25.2 38.4 28.8 43.6 22.4 51H41C38.8 45.4 34.2 42.4 36.6 37.8C38.6 33.8 35.4 29.6 32.6 26.8C30.6 24.6 29.2 22.4 28.2 19.4Z' fill='%230F52EE'/%3E%3C/svg%3E">
   <style>
+    /* Alabaster Daylight (default ground) */
     :root {
-      --bg: #f7f9fc;
+      --bg: #fafafa;
       --surface: #ffffff;
-      --recessed: #edf2f7;
-      --recessed-hover: #e5ecf4;
-      --border: #e2e8f0;
-      --border-strong: #cbd5e1;
-      --ink: #0b1324;
-      --ink-secondary: #334155;
-      --ink-muted: #526075;
+      --recessed: #f4f4f5;
+      --recessed-hover: #e4e4e7;
+      --border: #e4e4e7;
+      --border-strong: #d4d4d8;
+      --ink: #09090b;
+      --ink-secondary: #3f3f46;
+      --ink-muted: #71717a;
       --accent: #0f52ee;
       --accent-hover: #0b3ec2;
-      --accent-soft: #edf3ff;
+      --accent-soft: #eef4ff;
       --accent-border: #bfd4ff;
       --emerald: #047857;
       --emerald-soft: #ecfdf5;
@@ -31,16 +32,20 @@
       --rose-border: #fecdd3;
       --cyan: #0e7490;
       --cyan-soft: #ecfeff;
-      --purple: #6d28d9;
-      --purple-soft: #f5f3ff;
-      --instrument-bg: #0a101d;
-      --instrument-surface: #111827;
-      --instrument-border: #1e293b;
-      --instrument-ink: #f1f5f9;
-      --instrument-muted: #94a3b8;
+      --instrument-bg: #09090b;
+      --instrument-surface: #18181b;
+      --instrument-border: #27272a;
+      --instrument-ink: #ededed;
+      --instrument-muted: #a1a1aa;
+      --chart-grid: #e4e4e7;
+      --chart-empty: #a1a1aa;
+      --chart-dot-stroke: #ffffff;
+      --gauge-empty: #e4e4e7;
+      --nav-group-bg: rgba(255, 255, 255, 0.85);
+      --brief-bg: rgba(244, 244, 245, 0.85);
       --art-opacity: 0.92;
-      --shadow-sm: 0 1px 2px rgba(11, 19, 36, 0.04);
-      --shadow-md: 0 6px 20px rgba(11, 19, 36, 0.08);
+      --shadow-sm: 0 1px 2px rgba(9, 9, 11, 0.04);
+      --shadow-md: 0 6px 20px rgba(9, 9, 11, 0.08);
       --sans: 'IBM Plex Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
       --mono: 'IBM Plex Mono', 'JetBrains Mono', 'Cascadia Mono', ui-monospace, Consolas, monospace;
       --radius-sm: 6px;
@@ -48,44 +53,73 @@
       --radius-lg: 14px;
     }
 
+    /* Obsidian Graphite (true neutral; surgical cobalt accent) */
     [data-theme="dark"] {
-      --bg: #080d18;
-      --surface: #0f172a;
-      --recessed: #141e33;
-      --recessed-hover: #1b2842;
-      --border: #1e293b;
-      --border-strong: #334155;
-      --ink: #f1f5f9;
-      --ink-secondary: #cbd5e1;
-      --ink-muted: #94a3b8;
+      --bg: #09090b;
+      --surface: #111113;
+      --recessed: #141417;
+      --recessed-hover: #1c1c1f;
+      --border: rgba(255, 255, 255, 0.08);
+      --border-strong: rgba(255, 255, 255, 0.16);
+      --ink: #ededed;
+      --ink-secondary: #a1a1aa;
+      --ink-muted: #71717a;
       --accent: #3b82f6;
       --accent-hover: #60a5fa;
-      --accent-soft: rgba(59, 130, 246, 0.14);
-      --accent-border: rgba(59, 130, 246, 0.36);
+      --accent-soft: rgba(59, 130, 246, 0.13);
+      --accent-border: rgba(59, 130, 246, 0.34);
       --emerald: #34d399;
-      --emerald-soft: rgba(16, 185, 129, 0.12);
-      --emerald-border: rgba(16, 185, 129, 0.32);
+      --emerald-soft: rgba(52, 211, 153, 0.11);
+      --emerald-border: rgba(52, 211, 153, 0.3);
       --amber: #fbbf24;
-      --amber-soft: rgba(245, 158, 11, 0.12);
-      --amber-border: rgba(245, 158, 11, 0.32);
+      --amber-soft: rgba(251, 191, 36, 0.11);
+      --amber-border: rgba(251, 191, 36, 0.3);
       --rose: #fb7185;
-      --rose-soft: rgba(244, 63, 94, 0.14);
-      --rose-border: rgba(244, 63, 94, 0.34);
+      --rose-soft: rgba(251, 113, 133, 0.12);
+      --rose-border: rgba(251, 113, 133, 0.3);
       --cyan: #22d3ee;
-      --cyan-soft: rgba(6, 182, 212, 0.12);
-      --purple: #c4b5fd;
-      --purple-soft: rgba(139, 92, 246, 0.14);
-      --instrument-bg: #050912;
-      --instrument-surface: #0b1220;
-      --instrument-border: #1e293b;
-      --instrument-ink: #f8fafc;
-      --instrument-muted: #94a3b8;
-      --art-opacity: 0.42;
+      --cyan-soft: rgba(34, 211, 238, 0.11);
+      --instrument-bg: #09090b;
+      --instrument-surface: #111113;
+      --instrument-border: rgba(255, 255, 255, 0.1);
+      --instrument-ink: #ededed;
+      --instrument-muted: #a1a1aa;
+      --chart-grid: rgba(255, 255, 255, 0.1);
+      --chart-empty: #52525b;
+      --chart-dot-stroke: #111113;
+      --gauge-empty: #18181b;
+      --nav-group-bg: rgba(17, 17, 19, 0.88);
+      --brief-bg: rgba(20, 20, 23, 0.8);
+      --art-opacity: 0.4;
       --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.24);
-      --shadow-md: 0 10px 28px rgba(0, 0, 0, 0.42);
+      --shadow-md: 0 10px 28px rgba(0, 0, 0, 0.4);
     }
 
     *, *::before, *::after { box-sizing: border-box; }
+
+    /* Explicit motion contract: theme + chrome transitions only (never `all`),
+       and the whole motion layer collapses under prefers-reduced-motion. */
+    html, body, .topbar, .pane-sessions, .pane-timeline, .pane-inspector,
+    .task-card, .turn-row, .nav-seg-btn, .filter-btn, .chip-btn, .tab-btn,
+    .ctrl-btn, .mini-link-btn, .tool-switch-btn, .search-input {
+      transition-property: background-color, border-color, color, box-shadow;
+      transition-duration: 140ms;
+      transition-timing-function: ease;
+    }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        transition: none !important;
+        animation: none !important;
+        scroll-behavior: auto !important;
+      }
+    }
+
+    /* Clean keyboard focus rings (explicit outline, no glow) */
+    :focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+      border-radius: 6px;
+    }
 
     html, body {
       margin: 0;
@@ -377,8 +411,8 @@
     }
     [data-theme="dark"] .sidebar-art-fade {
       background:
-        linear-gradient(90deg, var(--surface) 0%, var(--surface) 46%, rgba(15,23,42,0) 100%),
-        linear-gradient(180deg, var(--surface) 0%, rgba(15,23,42,0.15) 45%, var(--surface) 100%);
+        linear-gradient(90deg, var(--surface) 0%, var(--surface) 46%, rgba(9,9,11,0) 100%),
+        linear-gradient(180deg, var(--surface) 0%, rgba(9,9,11,0.15) 45%, var(--surface) 100%);
     }
     .sidebar-header-content {
       position: relative;
@@ -469,7 +503,6 @@
       display: inline-flex;
       align-items: center;
       gap: 4px;
-      transition: all 120ms ease;
     }
     .chip-btn:hover { color: var(--ink); border-color: var(--border); }
     .chip-btn.active {
@@ -871,21 +904,18 @@
     }
     [data-theme="dark"] .task-header-fade {
       background:
-        linear-gradient(90deg, var(--surface) 0%, var(--surface) 48%, rgba(15,23,42,0.72) 74%, rgba(15,23,42,0.38) 100%),
-        linear-gradient(180deg, rgba(15,23,42,0.76) 0%, rgba(15,23,42,0.16) 48%, var(--surface) 100%);
+        linear-gradient(90deg, var(--surface) 0%, var(--surface) 48%, rgba(9,9,11,0.72) 74%, rgba(9,9,11,0.38) 100%),
+        linear-gradient(180deg, rgba(9,9,11,0.76) 0%, rgba(9,9,11,0.16) 48%, var(--surface) 100%);
     }
     .turn-nav-group {
       display: flex;
       align-items: center;
       gap: 6px;
       flex-shrink: 0;
-      background: rgba(255, 255, 255, 0.85);
+      background: var(--nav-group-bg);
       padding: 2px 4px;
       border-radius: 8px;
       border: 1px solid var(--border);
-    }
-    [data-theme="dark"] .turn-nav-group {
-      background: rgba(15, 23, 42, 0.88);
     }
     .task-header-inner {
       position: relative;
@@ -913,8 +943,6 @@
       font-family: var(--mono);
       font-size: 10.5px;
       font-weight: 700;
-      text-transform: uppercase;
-      letter-spacing: 0.04em;
       padding: 2px 8px;
       border-radius: 6px;
       border: 1px solid var(--border);
@@ -958,12 +986,9 @@
       gap: 10px;
       padding: 6px 10px;
       border-radius: 8px;
-      background: rgba(237, 242, 247, 0.78);
+      background: var(--brief-bg);
       border: 1px solid var(--border);
       backdrop-filter: blur(4px);
-    }
-    [data-theme="dark"] .task-brief-row {
-      background: rgba(20, 30, 51, 0.84);
     }
     .task-brief-text {
       font-size: 12px;
@@ -1011,12 +1036,9 @@
       gap: 8px;
       padding: 8px 12px;
       border-radius: 9px;
-      background: rgba(247, 249, 252, 0.9);
+      background: var(--recessed);
       border: 1px solid var(--border);
       backdrop-filter: blur(4px);
-    }
-    [data-theme="dark"] .agg-grid {
-      background: rgba(15, 23, 42, 0.88);
     }
     .agg-cell {
       display: flex;
@@ -1027,8 +1049,6 @@
     .agg-label {
       font-size: 10px;
       font-weight: 600;
-      text-transform: uppercase;
-      letter-spacing: 0.05em;
       color: var(--ink-muted);
     }
     .agg-value {
@@ -1116,8 +1136,6 @@
     .turn-strip-k {
       font-size: 10px;
       font-weight: 600;
-      text-transform: uppercase;
-      letter-spacing: 0.05em;
       color: var(--ink-muted);
     }
     .turn-strip-v {
@@ -1166,6 +1184,10 @@
       color: var(--ink-secondary);
       white-space: pre-wrap;
       word-break: break-word;
+    }
+    .rationale-body.muted-note {
+      color: var(--ink-muted);
+      font-style: italic;
     }
 
     .tool-switcher {
@@ -1286,7 +1308,7 @@
     }
     .instrument-frame.expanded { max-height: 78vh; }
 
-    /* Built-in Syntax Highlight Tokens (High Contrast on #0a101d) */
+    /* Built-in Syntax Highlight Tokens (High Contrast on #09090b) */
     .tok-key { color: #93c5fd; }
     .tok-str { color: #86efac; }
     .tok-num { color: #fcd34d; }
@@ -1316,8 +1338,6 @@
     .tel-kpi-k {
       font-size: 10px;
       font-weight: 600;
-      text-transform: uppercase;
-      letter-spacing: 0.05em;
       color: var(--ink-muted);
     }
     .tel-kpi-v {
@@ -1406,7 +1426,7 @@
       background: linear-gradient(180deg, var(--surface) 0%, var(--surface) 44%, rgba(255,255,255,0.2) 100%);
     }
     [data-theme="dark"] .art-empty-fade {
-      background: linear-gradient(180deg, var(--surface) 0%, var(--surface) 48%, rgba(15,23,42,0.2) 100%);
+      background: linear-gradient(180deg, var(--surface) 0%, var(--surface) 48%, rgba(9,9,11,0.2) 100%);
     }
     .art-empty-content { position: relative; z-index: 2; }
 
@@ -1453,8 +1473,8 @@
     }
     [data-theme="dark"] .fleet-hero-fade {
       background:
-        linear-gradient(90deg, var(--surface) 0%, var(--surface) 42%, rgba(15,23,42,0.6) 78%, rgba(15,23,42,0.2) 100%),
-        linear-gradient(180deg, rgba(15,23,42,0.35) 0%, rgba(15,23,42,0.08) 60%, rgba(15,23,42,0.8) 100%);
+        linear-gradient(90deg, var(--surface) 0%, var(--surface) 42%, rgba(9,9,11,0.6) 78%, rgba(9,9,11,0.2) 100%),
+        linear-gradient(180deg, rgba(9,9,11,0.35) 0%, rgba(9,9,11,0.08) 60%, rgba(9,9,11,0.8) 100%);
     }
     .fleet-hero-body {
       position: relative;
@@ -1469,8 +1489,6 @@
       font-size: 11px;
       font-weight: 600;
       color: var(--accent);
-      text-transform: uppercase;
-      letter-spacing: 0.06em;
     }
     .fleet-hero-title {
       margin: 0;
@@ -1499,7 +1517,7 @@
     }
     .bar-row {
       display: grid;
-      grid-template-columns: minmax(120px, 168px) minmax(0, 1fr) auto;
+      grid-template-columns: minmax(196px, 210px) minmax(0, 1fr) auto;
       align-items: center;
       gap: 12px;
       padding: 5px 0;
@@ -1604,7 +1622,7 @@
       .fleet-kpi-grid { grid-template-columns: 1fr; }
       .fleet-hero { padding: 18px; }
       .fleet-hero-title { font-size: 21px; }
-      .bar-row { grid-template-columns: minmax(90px, 130px) minmax(0, 1fr) auto; gap: 8px; }
+      .bar-row { grid-template-columns: minmax(150px, 180px) minmax(0, 1fr) auto; gap: 8px; }
     }
   </style>
 </head>
@@ -1624,17 +1642,17 @@
         <path d="M109,315l6,4l10,9l8,7l13,12l8,7l8,12l11,16l10,14l10,9l19,19l6,7l13,8l23,14l45,27l28,17l15,9l17,11l-4-5l-9-10l-15-16l-9-9l-7-8l-7-7l-7-8l-1-2l9,3l41,16l15,8l8,9l6,13l6,17l6,10l8,6l12,5l49,18l34,14l10,6l4,5l0,7l-8,8l-16,9l-21,9l-16,7l-16,10l-5,4l-4,7l0,8l4,6l8,6l16,8l29,13l16,8l8,7l2,4l-1,8l-6,7l-18,8l-30,10l-10,2l-14,0l-28-8l-35-9l-14-4l-26-7l-21-6l-16-4l-7-1l-32,0l-23,6l-62,19l-24,7L86,747L52,757l-24,7l-14,4L0,768L0,437l7,6l10,9l8,7l20,18l11,9l42,18l47,20l7,4l6,7l9,3l27,5l55,10l19,4l57,10l43,19l36,16l-4-11l-5-18l-7-21l-3,8l-4,13l-2,0l-4-18l1-4l0-4l-7-21l-4,14l0,7l-4,15l-2,1l-8-17l0-2l-5,5l-6,8l-2-2l-5-21l-3-15l-5,17l-3,14l-2,0l-4-17l-1-7l-7-27l-2-7l0-5l-2,0l-1,8l-6,24l-2,5l-1,9l-3-4l0-6l-3-8l-1-6l-2,2l-2,7l-3-1l-9-13l-14-20l-24-34l-6-8l-45-20l-21-9l-33-14l-17-7l0-3l12-11l7-7l1-2l-4-2l-14-10l-5-4l0-30Z" fill="#F9FBFD"/>
         <path d="M0,100l5,5l12,17l11,16l13,18l24,34l11,18l9,12l15,16l10,11l23,1l9,17l10,18l14,25l13,23l14,25l15,27l12,22l4,4l28,13l-2-22l7,6l30,32l3,3l2-12l3-8l0-7l-4-4l-17-7l-43-14l-12-5l-6-4l-3-4l0-10l5-8l7-7l4-7l0-7l-4-6l-10-7l-15-8l4-1l11,4l14,7l8,7l1,2l0,11l-14,18l-1,2l0,7l2,4l10,6l50,16l21,8l4,4l0,11l-3,8l0,9l5,6l12,6l41,15l11,6l7,6l7,11l5,12l6,16l9,10l9,6l25,10l41,15l35,13l7,4l4,7l0,6l-4,6l-13,8l-52,26l-13,9l-4,5l0,6l7,8l10,6l23,9l30,11l14,7l9,7l7,8l0,10l-5,6l-14,9l-29,14l-23,10l-11,3l-7,1l-22,0l-47-12l-29-8l-43-11l-15-4l-23,0l-10,4l-29,15l-22,12l-25,13l-3,2L14,768l4-2l27-8l21-6l72-22l24-7l62-19l23-6l32,0l15,3l27,7l24,7l15,4l33,9l25,7l8,2l14,0l17-4l28-10l14-7l4-5l1-8l-4-6l-9-6l-16-8l-25-11l-16-8l-8-6l-4-5l-1-2l0-8l6-9l15-10l16-8l24-10l15-8l10-9l0-7l-4-5l-16-8l-30-12l-49-18l-14-7l-7-8l-5-11l-6-17l-6-11l-8-7l-19-9l-37-14l-4-1l16,17l14,15l9,9l7,8l13,14l-3,0l-18-11l-56-34l-29-17l-19-12l-15-9l-9-8l-7-8l-19-19l-5-4l-16-23l-12-18l-13-12l-8-7l-13-12l-9-7l-1,7l0,30l16,12l6,4l-2,4l-18,18l31,13l23,10l28,12l27,12l8,4l11,15l14,20l12,17l10,14l6,9l2,1l2-9l2-2l5,16l0,6l1,2l2-10l6-21l3-13l2,0l6,23l5,19l1,9l2,7l0,5l2,0l2-14l5-20l2,3l8,36l2,0l8-11l2,0l8,17l1,1l4-17l1-7l3-12l2-1l8,25l-1,3l-1-1l2,11l1,10l2,0l1-7l5-15l2,1l11,34l4,13l0,3l-9-3l-40-18l-30-13l-45-8l-28-5l-24-5l-34-6l-31-6l-6-3l-6-7l-9-4l-39-17L56,487l-11-9l-7-7l-8-7L19,454l-8-7L1,438l-1-1Z" fill="#CDD7E2"/>
         <path d="M1375,100l1,0l0,380l-11,8l-22,14l-15,10l-22,14l-27,18l-9,5l-54,9l-39,7l-45,8l-30,15l-23,11l-48,24l-23,11l-15,7l1-8l8-36l2-2l5,18l0,6l2,0l1-8l2-4l4,5l2,2l4-10l-2-1l9-16l3,0l8,12l3-10l7-31l1-4l2,0l4,17l2,6l6-19l2,1l5,17l4-13l4-16l5-17l2,1l9,27l0,4l2,0l1-11l4-14l-2,0l2-12l2-8l2,2l7,19l-1,4l5,14l2-4l2,0l1,2l7-18l-2,0l1-7l7-18l3,3l8,15l-1,3l-2,0l4,8l6-18l-2,0l1-7l3-9l-13,1l-15,2l-35,11l-14,5l-3-1l8-18l12-18l3-5l9-11l11-11l6-7l18-11l9-6l2,0l1-5l14-28l13-23l71-142l1-3l2,0l4,17l4,13l2-2l10-22l9-16l10-14l11-16l14-20l11-16l14-20l12-17l14-21l2,0Z" fill="#CCD6E1"/>
-        <path d="M1375,526l1,0l0,242l-614,0l2-2l70-26l33-12l21-8l14-4l26-5l28-6l32-6l24-5l28-6l24-5l8-6l14-12l13-11l11-9l14-12l10-8l15-13l13-10l24-7l14-4l58-17l31-9l41-12l18-5l11-9l13-11Z" fill="#4C6179"/>
+        <path d="M1375,526l1,0l0,242l-614,0l2-2l70-26l33-12l21-8l14-4l26-5l28-6l32-6l24-5l28-6l24-5l8-6l14-12l13-11l11-9l14-12l10-8l15-13l13-10l24-7l14-4l58-17l31-9l41-12l18-5l11-9l13-11Z" fill="#26262d"/>
         <path d="M1375,480l1,0l0,46l-13,11l-11,9l-4,3l-35,10l-41,12l-65,19l-27,8l-18,5l-10,8l-26,22l-11,9l-14,12l-10,8l-15,13l-10,8l-16,4l-30,6l-48,10l-41,8l-23,5l-14,3l-30,11l-52,19l-40,15l-10,4l-124,0l5-5l12-8l20-14l18-12l18-5l28-7l23-7l44-12l25-7l32-9l61-17l25-7l20-6l17-8l5-2l1-3l1,2l19-10l47-23l30-15l23-11l20-10l45-8l52-9l41-7l15-9l15-10l17-11l25-16l15-10Z" fill="#FDFDFE"/>
-        <path d="M1344,549l3,1l-10,9l-9,7l-26,22l-12,10l-13,10l-18,11l-25,16l-17,11l-16,10l-13,9l-11,9l-13,11l-14,11l-14,12l-10,8l-13,11l-6,3l-21,6l-22,6l-20,6l-22,6l-21,6l-23,7l-4,1l-212,0l2-2l70-26l33-12l21-8l14-4l26-5l28-6l32-6l24-5l28-6l24-5l8-6l14-12l13-11l11-9l14-12l10-8l15-13l13-10l24-7l14-4l58-17l31-9l41-12Z" fill="#76879D"/>
+        <path d="M1344,549l3,1l-10,9l-9,7l-26,22l-12,10l-13,10l-18,11l-25,16l-17,11l-16,10l-13,9l-11,9l-13,11l-14,11l-14,12l-10,8l-13,11l-6,3l-21,6l-22,6l-20,6l-22,6l-21,6l-23,7l-4,1l-212,0l2-2l70-26l33-12l21-8l14-4l26-5l28-6l32-6l24-5l28-6l24-5l8-6l14-12l13-11l11-9l14-12l10-8l15-13l13-10l24-7l14-4l58-17l31-9l41-12Z" fill="#45454e"/>
         <path d="M1015,266l3,4l13,34l6,16l0,5l-11,13l-2,4l9,9l6,5l0,2l4,2l8,8l16,33l1,2l-5-2l-27-15l-22-13l-3-1l2,10l9,33l3,9l0,4l9,2l-4,3l-27,14l-8,5l-9,9l-7,8l-7,7l-7,8l-10,10l-7,8l-7,7l-7,8l-5,4l0-8l-17,9l-15,9l-11,6l-25,14l-17,10l-14,8l-9,5l-2-1l12-12l7-8l9-9l7-8l6-6l-10,2l-35,10l-32,9l-24,7l-48,13l-17,5l-3-1l23-13l25-14l22-13l11-6l24-13l9-6l5-3l14-19l13-17l16-21l9-12l4-5l11,1l13,2l2-4l12-17l13-16l7-9l10-13l11-13l11-14l8-10l7-11l11-15l13-19l12-17Z" fill="#CDD7E1"/>
-        <path d="M11,331l2,0l6,20l2,8l1,6l-1,1l4,13l1,1l5-12l2,2l5,17l2,3l3-8l-3,0l1-10l4-13l2-1l7,23l1,6l-2,0l4,13l1,1l10-29l2-1l9,24l4,11l-1,3l-5-1l5,11l0,2l2,0l1-7l1-6l1-7l7-25l2-2l7,24l2,11l2,10l2-3l3-9l2,0l4,17l2,6l0,7l4,15l1-2l1-5l7-14l3,1l8,16l0,3l-2,0l2,10l2,0l2-9l3-8l2,1l5,15l2,10l0,4l2,0l1-6l1-2l-2,0l2-9l5-15l2,0l7,25l2,10l2,8l2-3l6-15l-3,0l1-10l5-17l2-2l10,26l0,4l-3,0l3,11l4,13l3-8l2-7l2,0l6,22l3,12l1-3l1-7l7-16l3,3l3,6l2-2l4-12l2,0l9,27l0,4l-2,1l4,15l2,3l9-20l2-1l5,16l2,3l6-19l2-2l5,16l0,6l1,2l2-10l6-21l3-13l2,0l6,23l5,19l1,9l2,7l0,5l2,0l2-14l5-20l2,3l8,36l2,0l8-11l2,0l8,17l1,1l4-17l1-7l3-12l2-1l8,25l-1,3l-1-1l2,11l1,10l2,0l1-7l5-15l2,1l11,34l4,13l0,3l-9-3l-40-18l-30-13l-45-8l-28-5l-24-5l-34-6l-31-6l-6-3l-6-7l-9-4l-39-17L56,487l-11-9l-7-7l-8-7L19,454l-8-7L1,438l-1-1l0-81l6-9Z" fill="#121F33"/>
-        <path d="M1365,362l3,4l7,20l1,2l0,92l-11,8l-22,14l-15,10l-22,14l-27,18l-9,5l-54,9l-39,7l-45,8l-30,15l-23,11l-48,24l-23,11l-15,7l1-8l8-36l2-2l5,18l0,6l2,0l1-8l2-4l4,5l2,2l4-10l-2-1l9-16l3,0l8,12l3-10l7-31l1-4l2,0l4,17l2,6l6-19l2,1l5,17l4-13l4-16l5-17l2,1l9,27l0,4l2,0l1-11l4-14l-2,0l2-12l2-8l2,2l7,19l-1,4l5,14l2-4l2,0l1,2l7-18l-2,0l1-7l7-18l3,3l8,15l-1,3l-2,0l4,8l6-18l-2,0l1-7l6-17l2,1l3,10l1,1l5-15l6-23l2-2l5,12l8,24l3,8l6-15l2,2l4,12l1,1l11-35l1-8l7-23l1-4l2,0l2,8l5,14l0,3l-2,1l8,19l3-9l-2-1l1-6l9-20l2-1l9,19l8-26l0-3l1-8l4-11l3-12l2,0l6,19l2,10l2,0l2-10l2-2l4,14l3-9l6-21l6-24l2-5l2,2l10,32l2,7l0,4l2,0l1-10l1-8l6-20l2,0l7,21l0,3l2,0l1-9l1-11Z" fill="#121F33"/>
+        <path d="M11,331l2,0l6,20l2,8l1,6l-1,1l4,13l1,1l5-12l2,2l5,17l2,3l3-8l-3,0l1-10l4-13l2-1l7,23l1,6l-2,0l4,13l1,1l10-29l2-1l9,24l4,11l-1,3l-5-1l5,11l0,2l2,0l1-7l1-6l1-7l7-25l2-2l7,24l2,11l2,10l2-3l3-9l2,0l4,17l2,6l0,7l4,15l1-2l1-5l7-14l3,1l8,16l0,3l-2,0l2,10l2,0l2-9l3-8l2,1l5,15l2,10l0,4l2,0l1-6l1-2l-2,0l2-9l5-15l2,0l7,25l2,10l2,8l2-3l6-15l-3,0l1-10l5-17l2-2l10,26l0,4l-3,0l3,11l4,13l3-8l2-7l2,0l6,22l3,12l1-3l1-7l7-16l3,3l3,6l2-2l4-12l2,0l9,27l0,4l-2,1l4,15l2,3l9-20l2-1l5,16l2,3l6-19l2-2l5,16l0,6l1,2l2-10l6-21l3-13l2,0l6,23l5,19l1,9l2,7l0,5l2,0l2-14l5-20l2,3l8,36l2,0l8-11l2,0l8,17l1,1l4-17l1-7l3-12l2-1l8,25l-1,3l-1-1l2,11l1,10l2,0l1-7l5-15l2,1l11,34l4,13l0,3l-9-3l-40-18l-30-13l-45-8l-28-5l-24-5l-34-6l-31-6l-6-3l-6-7l-9-4l-39-17L56,487l-11-9l-7-7l-8-7L19,454l-8-7L1,438l-1-1l0-81l6-9Z" fill="#1e1e24"/>
+        <path d="M1365,362l3,4l7,20l1,2l0,92l-11,8l-22,14l-15,10l-22,14l-27,18l-9,5l-54,9l-39,7l-45,8l-30,15l-23,11l-48,24l-23,11l-15,7l1-8l8-36l2-2l5,18l0,6l2,0l1-8l2-4l4,5l2,2l4-10l-2-1l9-16l3,0l8,12l3-10l7-31l1-4l2,0l4,17l2,6l6-19l2,1l5,17l4-13l4-16l5-17l2,1l9,27l0,4l2,0l1-11l4-14l-2,0l2-12l2-8l2,2l7,19l-1,4l5,14l2-4l2,0l1,2l7-18l-2,0l1-7l7-18l3,3l8,15l-1,3l-2,0l4,8l6-18l-2,0l1-7l6-17l2,1l3,10l1,1l5-15l6-23l2-2l5,12l8,24l3,8l6-15l2,2l4,12l1,1l11-35l1-8l7-23l1-4l2,0l2,8l5,14l0,3l-2,1l8,19l3-9l-2-1l1-6l9-20l2-1l9,19l8-26l0-3l1-8l4-11l3-12l2,0l6,19l2,10l2,0l2-10l2-2l4,14l3-9l6-21l6-24l2-5l2,2l10,32l2,7l0,4l2,0l1-10l1-8l6-20l2,0l7,21l0,3l2,0l1-9l1-11Z" fill="#1e1e24"/>
         <path d="M462,629l5,1l12,5l22,10l18,8l25,11l23,2l26,1l48,3l73,4l48,4l38,4l-1,2l-13,2l-18,3l-18,2l-19,3l-63,9l-22,3l-11,2l-9,1l-13,11l-13,10l-17,14l-17,13l-13,11l-368,0l5-4l25-13l22-12l33-17l4-1l23,0l38,10l31,8l49,13l16,4l22,0l14-3l13-5l29-13l21-11l10-8l1-2l0-10l-7-8l-11-8l-19-8l-33-12l-16-7l-9-7l-5-6l0-6l6-7l4-3Z" fill="#FDFEFE"/>
         <path d="M0,557l6,4l13,10l12,10l17,13l14,11l18,14l13,10l14,11l10,8l11,9l13,12l11,9l10,9l22,18l0,2l4,2l2,2l7,0l8-3l11-3l4-3l5-1l6,1l-3,2l-43,13l-29,9l-34,10L52,757l-24,7l-14,4L0,768Z" fill="#CFD9E3"/>
-        <path d="M197,315l8,1l13,6l11,6l6,7l0,11l-14,18l-1,2l0,7l2,4l10,6l50,16l21,8l4,4l0,11l-3,8l0,9l5,6l12,6l41,15l11,6l7,6l7,11l5,12l6,16l9,10l9,6l25,10l41,15l35,13l7,4l4,7l0,6l-4,6l-13,8l-52,26l-13,9l-4,5l0,6l7,8l10,6l23,9l30,11l14,7l9,7l7,8l0,10l-5,6l-14,9l-29,14l-23,10l-11,3l-7,1l-22,0l-47-12l-29-8l-43-11l-15-4l-23,0l-10,4l-29,15l-22,12l-25,13l-3,2L14,768l4-2l27-8l21-6l72-22l24-7l62-19l23-6l32,0l15,3l27,7l24,7l15,4l33,9l25,7l8,2l14,0l17-4l28-10l14-7l4-5l1-8l-4-6l-9-6l-16-8l-25-11l-16-8l-8-6l-4-5l-1-2l0-8l6-9l15-10l16-8l24-10l15-8l10-9l0-7l-4-5l-16-8l-30-12l-49-18l-14-7l-7-8l-5-11l-6-17l-6-11l-8-7l-19-9l-37-14l-10-6l-4-5l-1-2l0-10l4-11l0-7l-4-4l-17-7l-43-14l-12-5l-6-4l-3-4l0-10l5-8l7-7l4-7l0-7l-4-6l-10-7l-15-8Z" fill="#105FEB"/>
-        <path d="M1375,217l1,0l0,171l-2-2l-7-20l-1-2l-7,22l-2,8l-2,15l-1,5l-2,0l-7-21l0-3l-2,0l-1,7l-5,17l0,8l-2,6l-2,0l-7-24l-6-19l-2,3l-8,31l-7,26l-2-3l-3-12l-1,0l-3,10l-2,0l-6-19l-2-6l0-4l-2,0l-2,12l-5,14l1,7l-3,7l-6,22l-3-4l-8-16l-10,22l-1,4l3,1l-3,9l-2,1l-8-20l1-2l2,1l-7-19l0-6l-2,0l-1,7l-7,24l-1,7l-10,32l-2,2l-5-15l-2,2l-4,13l-3-4l-4-10l-5-17l-5-14l-3,9l-7,25l-3,8l-2-4l-3-10l-3,6l-29,4l-35,11l-14,5l-3-1l25-15l18-11l20-13l14-11l11-10l11-9l14-12l15-13l10-8l40-40l6-7l5-5l6-5l-2,6l-29,58l16-8l23-12l27-14l-6-8l-14-15l-4-5l1-5l18-38l15-33l9-19l8,0l5,7l2,1l2-5l15-29l8-14l7-14Z" fill="#5C6F88"/>
-        <path d="M42,305l2,0l0,33l20-8l42-17l2,0l1,40l16,12l6,4l-2,4l-18,18l31,13l23,10l28,12l27,12l8,4l11,15l14,20l12,17l10,14l6,9l2,2l-4,12l-2-3l-5-17l-1-1l-10,23l-2-4l-3-8l-2-11l3,1l-9-28l0-3l-2,0l-1,7l-4,9l-3-4l-3-6l-4,8l-4,10l-1,9l-2-2l-7-28l-1-6l-2,0l-1,7l-3,10l-2-2l-7-22l1-3l3,1l-7-20l-3-8l-2,3l-5,18l-1,6l3,0l-7,21l-2-3l-2-8l-4-17l-4-13l0-5l-2,0l-2,9l-5,15l2,0l-2,8l-2,0l-4-16l-4-13l-4,10l-2,6l-2,0l-3-8l1-3l2,1l-9-19l-2-1l-2,6l-5,10l0,5l-3,0l-4-17l-1-9l-4-14l0-5l-2,0l-3,12l-2,3l-3-10l-1-10l-6-22l-2-4l-8,28l0,8l-3,9l-2,0l-5-11l0-2l5,0l-3-10l-8-22l-2-4L59,401l-2,2l-5-16l1-2l1,0l-7-25l-1-1l-5,17l-1,6l3,0l-3,11l-2-3l-5-16l-2-4l-5,12l-2-3l-4-14l2,0l-3-8l-4-16l-1-3l5-5l12-14l9-11Z" fill="#5A6D85"/>
+        <path d="M197,315l8,1l13,6l11,6l6,7l0,11l-14,18l-1,2l0,7l2,4l10,6l50,16l21,8l4,4l0,11l-3,8l0,9l5,6l12,6l41,15l11,6l7,6l7,11l5,12l6,16l9,10l9,6l25,10l41,15l35,13l7,4l4,7l0,6l-4,6l-13,8l-52,26l-13,9l-4,5l0,6l7,8l10,6l23,9l30,11l14,7l9,7l7,8l0,10l-5,6l-14,9l-29,14l-23,10l-11,3l-7,1l-22,0l-47-12l-29-8l-43-11l-15-4l-23,0l-10,4l-29,15l-22,12l-25,13l-3,2L14,768l4-2l27-8l21-6l72-22l24-7l62-19l23-6l32,0l15,3l27,7l24,7l15,4l33,9l25,7l8,2l14,0l17-4l28-10l14-7l4-5l1-8l-4-6l-9-6l-16-8l-25-11l-16-8l-8-6l-4-5l-1-2l0-8l6-9l15-10l16-8l24-10l15-8l10-9l0-7l-4-5l-16-8l-30-12l-49-18l-14-7l-7-8l-5-11l-6-17l-6-11l-8-7l-19-9l-37-14l-10-6l-4-5l-1-2l0-10l4-11l0-7l-4-4l-17-7l-43-14l-12-5l-6-4l-3-4l0-10l5-8l7-7l4-7l0-7l-4-6l-10-7l-15-8Z" fill="#3b82f6"/>
+        <path d="M1375,217l1,0l0,171l-2-2l-7-20l-1-2l-7,22l-2,8l-2,15l-1,5l-2,0l-7-21l0-3l-2,0l-1,7l-5,17l0,8l-2,6l-2,0l-7-24l-6-19l-2,3l-8,31l-7,26l-2-3l-3-12l-1,0l-3,10l-2,0l-6-19l-2-6l0-4l-2,0l-2,12l-5,14l1,7l-3,7l-6,22l-3-4l-8-16l-10,22l-1,4l3,1l-3,9l-2,1l-8-20l1-2l2,1l-7-19l0-6l-2,0l-1,7l-7,24l-1,7l-10,32l-2,2l-5-15l-2,2l-4,13l-3-4l-4-10l-5-17l-5-14l-3,9l-7,25l-3,8l-2-4l-3-10l-3,6l-29,4l-35,11l-14,5l-3-1l25-15l18-11l20-13l14-11l11-10l11-9l14-12l15-13l10-8l40-40l6-7l5-5l6-5l-2,6l-29,58l16-8l23-12l27-14l-6-8l-14-15l-4-5l1-5l18-38l15-33l9-19l8,0l5,7l2,1l2-5l15-29l8-14l7-14Z" fill="#33333b"/>
+        <path d="M42,305l2,0l0,33l20-8l42-17l2,0l1,40l16,12l6,4l-2,4l-18,18l31,13l23,10l28,12l27,12l8,4l11,15l14,20l12,17l10,14l6,9l2,2l-4,12l-2-3l-5-17l-1-1l-10,23l-2-4l-3-8l-2-11l3,1l-9-28l0-3l-2,0l-1,7l-4,9l-3-4l-3-6l-4,8l-4,10l-1,9l-2-2l-7-28l-1-6l-2,0l-1,7l-3,10l-2-2l-7-22l1-3l3,1l-7-20l-3-8l-2,3l-5,18l-1,6l3,0l-7,21l-2-3l-2-8l-4-17l-4-13l0-5l-2,0l-2,9l-5,15l2,0l-2,8l-2,0l-4-16l-4-13l-4,10l-2,6l-2,0l-3-8l1-3l2,1l-9-19l-2-1l-2,6l-5,10l0,5l-3,0l-4-17l-1-9l-4-14l0-5l-2,0l-3,12l-2,3l-3-10l-1-10l-6-22l-2-4l-8,28l0,8l-3,9l-2,0l-5-11l0-2l5,0l-3-10l-8-22l-2-4L59,401l-2,2l-5-16l1-2l1,0l-7-25l-1-1l-5,17l-1,6l3,0l-3,11l-2-3l-5-16l-2-4l-5,12l-2-3l-4-14l2,0l-3-8l-4-16l-1-3l5-5l12-14l9-11Z" fill="#303038"/>
         <path d="M1156,604l3,1l-14,12l-11,9l-14,12l-11,9l-13,11l-11,9l-15,13l-6,4l-28,6L931,711l-23,5l-14,3l-30,11l-52,19l-40,15l-10,4l-46,0l3-2l37-14l27-10l17-6l18-7l10-3l12-5l16-6l20-7l7-3l17-6l24-9l51-19l19-7l27-10l43-16l30-11l20-7l20-8l10-3Z" fill="#CDD7E1"/>
         <path d="M0,437l7,6l10,9l8,7l20,18l11,9l42,18l47,20l7,4l6,7l3,3l7,9l11,11l8,7l13,12l11,9l10,10l8,7l14,14l-5-2l-23-12l-22-12l-52-28L85,533l-43-8l-23-5L0,516Z" fill="#9FAFC0"/>
         <path d="M274,721l23,0l38,10l31,8l49,13l16,4l22,0l14-3l11-4l2,0l-3,6l7,1l31,9l6,2l0,1l-336,0l5-4l25-13l22-12l33-17Z" fill="#E9F0F7"/>
@@ -1727,8 +1745,8 @@
       <div class="topbar-left">
         <div class="brand">
           <svg class="brand-logo" aria-hidden="true"><use href="#castor-logo-mark"/></svg>
-          <span class="brand-title">CASTOR TRACE</span>
-          <span class="version-pill">v2.0.0</span>
+          <span class="brand-title">Castor Trace</span>
+          <span class="version-pill" id="versionBadge" title="Castor build version">__CASTOR_VERSION__</span>
         </div>
 
         <nav class="nav-seg" aria-label="Workspace view">
@@ -1740,7 +1758,7 @@
       </div>
 
       <div class="topbar-right">
-        <div class="ctx-pill" title="Context Window Saturation: peak prompt tokens vs engine max context window">
+        <div class="ctx-pill" title="Context Window Saturation: live prompt tokens of the latest turn vs engine max context window">
           <span class="ctx-key">CTX</span>
           <svg id="ctxGauge" width="112" height="16" viewBox="0 0 112 16" aria-label="Context saturation gauge"></svg>
           <span class="ctx-val" id="ctxGaugeLabel">0 / auto</span>
@@ -1922,16 +1940,16 @@
                 <span class="agg-value" id="headerTokens">0</span>
               </div>
               <div class="agg-cell" title="Aggregate decode throughput: sum completion tokens / sum decode time">
-                <span class="agg-label">AGG DECODE</span>
+                <span class="agg-label">Agg decode</span>
                 <span class="agg-value emerald" id="headerDecodeSpeed">-- tok/s</span>
               </div>
-              <div class="agg-cell" title="Aggregate prefill throughput: sum prompt tokens / sum TTFT">
+              <div class="agg-cell" title="Aggregate prefill throughput: sum uncached engine prompt tokens / sum engine prefill time">
                 <span class="agg-label">Prefill</span>
                 <span class="agg-value cyan" id="headerPrefillSpeed">-- tok/s</span>
               </div>
-              <div class="agg-cell" title="Local inference API cost">
-                <span class="agg-label">Cost</span>
-                <span class="agg-value emerald">$0.00</span>
+              <div class="agg-cell" title="Share of prompt tokens served from the engine KV prefix cache">
+                <span class="agg-label">KV cache hit</span>
+                <span class="agg-value emerald" id="headerCacheHit">--</span>
               </div>
             </div>
           </div>
@@ -1979,7 +1997,7 @@
                 <span class="turn-strip-v cyan" id="stripTtft">--</span>
               </div>
               <div class="turn-strip-cell" title="Pure decode rate: completion tokens / (total - TTFT)">
-                <span class="turn-strip-k">PURE DECODE</span>
+                <span class="turn-strip-k">Pure decode</span>
                 <span class="turn-strip-v emerald" id="stripDecode">--</span>
               </div>
               <div class="turn-strip-cell" title="Prompt / Completion tokens in this turn">
@@ -2059,11 +2077,11 @@
           <div id="panel-telemetry" class="tab-panel hidden">
             <div class="tel-kpi-grid">
               <div class="tel-kpi" title="Pure decode throughput: completion tokens / (total - TTFT)">
-                <span class="tel-kpi-k">PURE DECODE</span>
+                <span class="tel-kpi-k">Pure decode</span>
                 <span class="tel-kpi-v emerald" id="telDecodeSpeed">-- tok/s</span>
               </div>
               <div class="tel-kpi" title="Raw engine-reported turn effective TPS">
-                <span class="tel-kpi-k">TURN EFFECTIVE TPS</span>
+                <span class="tel-kpi-k">Turn effective</span>
                 <span class="tel-kpi-v" id="telEffectiveTps">-- tok/s</span>
               </div>
               <div class="tel-kpi" title="Prompt prefill rate: prompt tokens / TTFT">
@@ -2237,7 +2255,7 @@
       lastActiveStatus: null,
       autoSync: true,
       followLive: localStorage.getItem('castor_trace_follow_live') !== 'false',
-      theme: localStorage.getItem('castor_trace_theme') || 'light',
+      theme: 'light', // resolved from storedTheme() || systemTheme() below
     };
 
     const TERMINAL_STATUSES = new Set(['completed', 'failed', 'cancelled', 'orphaned']);
@@ -2246,6 +2264,10 @@
 
     // Elements
     const el = (id) => document.getElementById(id);
+    const cssVar = (name, fallback) => {
+      const v = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+      return v || fallback;
+    };
     const headerCwd = el('headerCwd');
     const headerTaskId = el('headerTaskId');
     const headerStatusBadge = el('headerStatusBadge');
@@ -2283,25 +2305,51 @@
     const ctxGauge = el('ctxGauge');
     const ctxGaugeLabel = el('ctxGaugeLabel');
 
-    // Theme Setup
-    function applyTheme(t) {
+    // Theme Setup: Alpine Daylight / Alpine Night. Explicit user choice
+    // persists in localStorage; with no stored preference we follow
+    // prefers-color-scheme live.
+    const THEME_STORE_KEY = 'castor_trace_theme';
+    function storedTheme() {
+      try {
+        const v = localStorage.getItem(THEME_STORE_KEY);
+        return v === 'dark' || v === 'light' ? v : null;
+      } catch {
+        return null;
+      }
+    }
+    function systemTheme() {
+      return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches
+        ? 'dark'
+        : 'light';
+    }
+
+    function applyTheme(t, persist) {
       state.theme = t === 'dark' ? 'dark' : 'light';
       if (state.theme === 'dark') {
         document.documentElement.setAttribute('data-theme', 'dark');
       } else {
         document.documentElement.removeAttribute('data-theme');
       }
-      localStorage.setItem('castor_trace_theme', state.theme);
+      if (persist) {
+        try { localStorage.setItem(THEME_STORE_KEY, state.theme); } catch {}
+      }
       el('themeIcon').innerHTML = state.theme === 'dark'
         ? '<circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/>'
         : '<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>';
-      if (state.activeTaskData) renderCtxGauge(state.maxContext);
+      renderCtxGauge(state.maxContext);
       if (state.activeTaskData && state.activeTab === 'telemetry') renderSparklines();
     }
-    applyTheme(state.theme);
+    applyTheme(storedTheme() || systemTheme(), false);
+
+    // Follow the OS theme live until the user makes an explicit choice.
+    if (window.matchMedia) {
+      window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', (e) => {
+        if (!storedTheme()) applyTheme(e.matches ? 'dark' : 'light', false);
+      });
+    }
 
     el('btnTheme').addEventListener('click', () => {
-      applyTheme(state.theme === 'dark' ? 'light' : 'dark');
+      applyTheme(state.theme === 'dark' ? 'light' : 'dark', true);
     });
 
     // Safe field accessor across TaskSummary (camelCase) & raw task JSON (snake_case)
@@ -2420,21 +2468,46 @@
       state.activeToolIndex = freshestToolIndexForTurn(lastTurn);
     }
 
+    // Live context prompt tokens: the latest turn's actual prompt_tokens, or
+    // the selected turn while browsing. Compaction drops the active context,
+    // so the tracker must never pin to a session-peak prompt value.
+    function ctxPromptTokens() {
+      const turns = state.activeTaskData?.turns || [];
+      if (turns.length === 0) return 0;
+      let idx = turns.length - 1;
+      if (state.activeTurnIndex != null && state.activeTurnIndex >= 0 && state.activeTurnIndex < turns.length) {
+        idx = state.activeTurnIndex;
+      }
+      return Number(turns[idx]?.dispatch?.metrics?.prompt_tokens || 0);
+    }
+
+    // Session-peak prompt tokens, surfaced only as quiet tooltip context.
+    function ctxPeakPromptTokens() {
+      const turns = state.activeTaskData?.turns || [];
+      let peak = 0;
+      for (const t of turns) peak = Math.max(peak, Number(t.dispatch?.metrics?.prompt_tokens || 0));
+      return peak;
+    }
+
     // Context Window Saturation Bullet Gauge (zero clipping inside viewBox="0 0 112 16")
     function renderCtxGauge(maxContext) {
-      const turns = state.activeTaskData?.turns || [];
-      let maxPrompt = 0;
-      for (const t of turns) {
-        maxPrompt = Math.max(maxPrompt, Number(t.dispatch?.metrics?.prompt_tokens || 0));
-      }
+      const livePrompt = ctxPromptTokens();
+      const peakPrompt = ctxPeakPromptTokens();
 
-      const hasData = maxContext > 0 && maxPrompt > 0;
-      const ratio = hasData ? maxPrompt / maxContext : 0;
+      const hasData = maxContext > 0 && livePrompt > 0;
+      const ratio = hasData ? livePrompt / maxContext : 0;
       const pct = Math.min(1, ratio);
 
       ctxGaugeLabel.textContent = hasData
-        ? `${fmtTokens(maxPrompt)} / ${fmtTokens(maxContext)} (${Math.round(ratio * 100)}%)`
-        : (maxPrompt > 0 ? `${fmtTokens(maxPrompt)} tok` : '0 / auto');
+        ? `${fmtTokens(livePrompt)} / ${fmtTokens(maxContext)} (${Math.round(ratio * 100)}%)`
+        : (livePrompt > 0 ? `${fmtTokens(livePrompt)} tok` : '0 / auto');
+
+      const pill = ctxGauge.closest('.ctx-pill');
+      if (pill) {
+        pill.title = peakPrompt > livePrompt
+          ? `Live context: latest turn prompt tokens vs engine max context window · session peak ${fmtTokens(peakPrompt)}`
+          : 'Context Window Saturation: latest turn prompt tokens vs engine max context window';
+      }
 
       let color = '#059669';
       if (ratio >= 0.9) color = '#e11d48';
@@ -2445,7 +2518,7 @@
       const gap = 3;
       const startX = 2;
       const filled = hasData ? Math.max(1, Math.round(pct * segs)) : 0;
-      const emptyFill = state.theme === 'dark' ? '#1e293b' : '#dbe3ef';
+      const emptyFill = cssVar('--gauge-empty', state.theme === 'dark' ? '#18181b' : '#e4e4e7');
 
       let svg = '';
       for (let i = 0; i < segs; i++) {
@@ -2474,26 +2547,55 @@
       const totalMs = metrics.total_ms || 0;
       const ttftMs = metrics.ttft_ms || 0;
       const compTokens = metrics.completion_tokens || 0;
-      const promptTokens = metrics.prompt_tokens || 0;
       const decodeMs = Math.max(0, totalMs - ttftMs);
 
       let decodeTps = '--';
       let decodeTpsNum = null;
       if (decodeMs >= 50 && compTokens > 0) {
         decodeTpsNum = compTokens / (decodeMs / 1000.0);
-        decodeTps = `${decodeTpsNum.toFixed(1)} tok/s`;
+        decodeTps = `${fmtTokens(decodeTpsNum)} tok/s`;
       } else if (metrics.tokens_per_sec) {
         decodeTpsNum = metrics.tokens_per_sec;
-        decodeTps = `${decodeTpsNum.toFixed(1)} tok/s`;
+        decodeTps = `${fmtTokens(decodeTpsNum)} tok/s`;
       }
 
-      let prefillTps = '--';
-      let prefillTpsNum = null;
-      if (ttftMs > 0 && promptTokens > 0) {
-        prefillTpsNum = promptTokens / (ttftMs / 1000.0);
-        prefillTps = `${prefillTpsNum.toFixed(0)} tok/s`;
+      const prefill = computePrefillTps(metrics);
+      return { decodeTps, prefillTps: prefill.text, decodeMs, decodeTpsNum, prefillTpsNum: prefill.tps };
+    }
+
+    // Prefill throughput, strictly from uncached engine prompt tokens:
+    // engine_prompt_tokens / engine_prompt_ms. Client-side prompt_tokens
+    // include KV-cache hits and TTFT includes engine queueing, so using them
+    // inflates the prefill rate; the raw prompt value is a last-resort
+    // fallback only when the engine reported no prefill timing.
+    function computePrefillTps(metrics) {
+      if (!metrics) return { tps: null, text: '--' };
+      const engineTokens = Number(metrics.engine_prompt_tokens || 0);
+      const engineMs = Number(metrics.engine_prompt_ms || 0);
+      if (engineTokens > 0 && engineMs > 0) {
+        const tps = engineTokens / (engineMs / 1000.0);
+        return { tps, text: `${fmtTokens(tps)} tok/s` };
       }
-      return { decodeTps, prefillTps, decodeMs, decodeTpsNum, prefillTpsNum };
+      const fallbackTokens = Number(metrics.prompt_tokens || 0);
+      const fallbackMs = Number(metrics.ttft_ms || 0);
+      if (fallbackTokens > 0 && fallbackMs > 0) {
+        const tps = fallbackTokens / (fallbackMs / 1000.0);
+        return { tps, text: `${fmtTokens(tps)} tok/s` };
+      }
+      return { tps: null, text: '--' };
+    }
+
+    // Grammatical reasoning-token copy: "1 reasoning token" / "N reasoning tokens".
+    function reasoningTokenLabel(n) {
+      const count = Number(n || 0);
+      return count === 1 ? '1 reasoning token' : `${count.toLocaleString()} reasoning tokens`;
+    }
+
+    // Compact speed formatting with tabular digits: "914 tok/s", "14.6k tok/s".
+    // Raw multi-digit rates like "110966 tok/s" are never rendered.
+    function fmtSpeed(n) {
+      if (n == null || !isFinite(n) || n <= 0) return '--';
+      return `${fmtTokens(n)} tok/s`;
     }
 
     // Filters
@@ -2546,7 +2648,8 @@
     // Aggregates (reads both camelCase and snake_case task timestamps cleanly)
     function computeDispatchAggregates(turns) {
       let sumTotalMs = 0, sumDecodeMs = 0, sumComp = 0;
-      let sumPrompt = 0, sumReason = 0, sumPrefillMs = 0, sumPrefillPrompt = 0;
+      let sumPrompt = 0, sumReason = 0, sumPrefillMs = 0, sumPrefillTokens = 0;
+      let sumCached = 0;
       for (const t of turns) {
         const m = t.dispatch?.metrics;
         if (!m) continue;
@@ -2557,12 +2660,20 @@
         sumComp += m.completion_tokens || 0;
         sumPrompt += m.prompt_tokens || 0;
         sumReason += m.reasoning_tokens || 0;
-        sumPrefillMs += ttftMs;
-        sumPrefillPrompt += m.prompt_tokens || 0;
+        sumCached += m.cached_tokens || 0;
+        // Prefill accounts only for uncached engine prompt work; cached KV
+        // hits are reported separately as the cache-hit rate.
+        const engineTokens = Number(m.engine_prompt_tokens || 0);
+        const engineMs = Number(m.engine_prompt_ms || 0);
+        if (engineTokens > 0 && engineMs > 0) {
+          sumPrefillMs += engineMs;
+          sumPrefillTokens += engineTokens;
+        }
       }
 
       const aggDecode = (sumDecodeMs >= 50 && sumComp > 0) ? sumComp / (sumDecodeMs / 1000.0) : null;
-      const aggPrefill = (sumPrefillMs > 0 && sumPrefillPrompt > 0) ? sumPrefillPrompt / (sumPrefillMs / 1000.0) : null;
+      const aggPrefill = (sumPrefillMs > 0 && sumPrefillTokens > 0) ? sumPrefillTokens / (sumPrefillMs / 1000.0) : null;
+      const cacheHitPct = sumPrompt > 0 ? (sumCached / sumPrompt) * 100 : null;
 
       const task = state.activeTaskData?.task;
       const started = getTaskField(task, 'startedAt', 'started_at') || getTaskField(task, 'createdAt', 'created_at');
@@ -2579,6 +2690,7 @@
         totalTokens: sumPrompt + sumComp + sumReason,
         aggDecode,
         aggPrefill,
+        cacheHitPct,
       };
     }
 
@@ -2718,8 +2830,9 @@
       el('mobileTurnCount').textContent = agg.turnCount;
       headerDuration.textContent = fmtDuration(agg.aggMs);
       headerTokens.textContent = fmtTokens(agg.totalTokens);
-      headerDecodeSpeed.textContent = agg.aggDecode != null ? `${agg.aggDecode.toFixed(1)} tok/s` : '-- tok/s';
-      headerPrefillSpeed.textContent = agg.aggPrefill != null ? `${agg.aggPrefill.toFixed(0)} tok/s` : '-- tok/s';
+      headerDecodeSpeed.textContent = agg.aggDecode != null ? `${fmtTokens(agg.aggDecode)} tok/s` : '-- tok/s';
+      headerPrefillSpeed.textContent = agg.aggPrefill != null ? `${fmtTokens(agg.aggPrefill)} tok/s` : '-- tok/s';
+      el('headerCacheHit').textContent = agg.cacheHitPct != null ? `${agg.cacheHitPct.toFixed(1)}%` : '--';
 
       el('taskBriefSummary').textContent = cleanTitleFromPrompt(task.prompt, 'No prompt text recorded.');
       const hasOutcome = !!(task.reason && String(task.reason).trim());
@@ -2963,9 +3076,9 @@
       const W = 320, H = 64, padX = 8, padY = 8;
       svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
 
-      const gridColor = state.theme === 'dark' ? '#1e293b' : '#cbd5e1';
-      const emptyColor = state.theme === 'dark' ? '#64748b' : '#64748b';
-      const dotStroke = state.theme === 'dark' ? '#0f172a' : '#ffffff';
+      const gridColor = cssVar('--chart-grid', '#d3dce8');
+      const emptyColor = cssVar('--chart-empty', '#97a5ba');
+      const dotStroke = cssVar('--chart-dot-stroke', '#ffffff');
 
       if (!vals || vals.length === 0) {
         svg.innerHTML = `<text x="${W / 2}" y="${H / 2 + 3}" fill="${emptyColor}" font-size="10" text-anchor="middle" font-family="monospace">No turn metrics yet</text>`;
@@ -3177,6 +3290,10 @@
     }
 
     function renderInspector() {
+      // The CTX tracker tracks the selected (or latest) turn's live context,
+      // so it must re-render on every turn selection.
+      renderCtxGauge(state.maxContext);
+
       const turns = state.activeTaskData?.turns || [];
       const turn = turns[state.activeTurnIndex];
       const task = state.activeTaskData?.task;
@@ -3217,14 +3334,21 @@
       // Rationale
       const reasoningText = (dispatch?.content || '').trim();
       const reasoningTokens = metrics.reasoning_tokens || 0;
+      const rationaleEl = el('execRationaleText');
       if (reasoningText) {
-        el('execRationaleText').textContent = reasoningText;
-      } else if (reasoningTokens > 0) {
-        el('execRationaleText').textContent = `Model generated ${reasoningTokens.toLocaleString()} reasoning tokens before dispatching tool calls below.`;
+        rationaleEl.classList.remove('muted-note');
+        rationaleEl.textContent = reasoningText;
+      } else if (reasoningTokens === 1) {
+        rationaleEl.classList.add('muted-note');
+        rationaleEl.textContent = 'Direct tool call (1 reasoning token)';
+      } else if (reasoningTokens > 1) {
+        rationaleEl.classList.remove('muted-note');
+        rationaleEl.textContent = `Model generated ${reasoningTokens.toLocaleString()} reasoning tokens before dispatching tool calls below.`;
       } else {
-        el('execRationaleText').textContent = '(No text rationale preceded this action)';
+        rationaleEl.classList.add('muted-note');
+        rationaleEl.textContent = '(No text rationale preceded this action)';
       }
-      el('execReasoningTokens').textContent = `${reasoningTokens.toLocaleString()} reasoning tokens`;
+      el('execReasoningTokens').textContent = reasoningTokenLabel(reasoningTokens);
 
       // Multi-tool switcher
       const toolSwitcherBar = el('toolSwitcherBar');
@@ -3303,7 +3427,7 @@
       // Telemetry Tab
       const tps = computeRustTps(metrics);
       el('telDecodeSpeed').textContent = tps.decodeTps;
-      el('telEffectiveTps').textContent = metrics.tokens_per_sec ? `${metrics.tokens_per_sec.toFixed(1)} tok/s` : '-- tok/s';
+      el('telEffectiveTps').textContent = fmtSpeed(metrics.tokens_per_sec);
       el('telPrefillSpeed').textContent = tps.prefillTps;
       el('telTtft').textContent = metrics.ttft_ms ? `${(metrics.ttft_ms / 1000).toFixed(2)}s` : '--';
       el('telDecodeTime').textContent = `${(tps.decodeMs / 1000).toFixed(2)}s`;
@@ -3506,7 +3630,6 @@
     function renderFleetStats(s) {
       const netSavings = Number(s.net_savings_usd || 0);
       const elecCost = Number(s.estimated_electricity_cost_usd || 0);
-      const benchModel = s.benchmark_model || 'Frontier cloud baseline';
       const promptTok = Number(s.total_prompt_tokens || 0);
       const cachedTok = Number(s.total_cached_tokens || 0);
       const eligible = Number(s.total_cache_eligible_prompt_tokens || promptTok);
@@ -3515,12 +3638,25 @@
       const totalToolErrs = Number(s.total_tool_errors || 0);
       const toolSuccessPct = totalTools > 0 ? (((totalTools - totalToolErrs) / totalTools) * 100).toFixed(1) : '100.0';
 
-      el('fleetHeroHeadline').textContent = `$${netSavings.toLocaleString(undefined, { maximumFractionDigits: 2 })} net savings vs ${benchModel}`;
+      // Headline performance metrics quote the certified v2 engine cohort
+      // (Qwen4-Strata, post 2026-12-05) when present; cumulative fields are
+      // the lifetime volume/economics ledger and only serve as fallback.
+      const v2 = (s.v2_cohort && Number(s.v2_cohort.sessions || 0) > 0) ? s.v2_cohort : null;
+
+      el('fleetHeroHeadline').textContent = `$${netSavings.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} net savings vs cloud peer API`;
       el('fleetHeroSub').textContent = `${(s.total_sessions || 0).toLocaleString()} sessions and ${(s.total_turns || 0).toLocaleString()} turns run locally, consuming ${Number(s.estimated_energy_kwh || 0).toFixed(1)} kWh ($${elecCost.toFixed(2)} electricity).`;
 
+      const fmtTps = (n) => (n == null || !isFinite(n) || n <= 0 ? '--' : `${fmtTokens(n)} tok/s`);
+      const cacheKpi = v2
+        ? { k: 'Cache Hit Rate', v: `${Number(v2.cache_hit_pct || 0).toFixed(1)}%`, sub: `Qwen4 · Strata (${v2.sessions} sessions · ${fmtTokens(v2.cached_tokens)}/${fmtTokens(v2.prompt_tokens)})`, cls: 'emerald' }
+        : { k: 'Cache Hit Rate', v: `${cachePct}%`, sub: `${fmtTokens(cachedTok)} / ${fmtTokens(promptTok)} prompt tokens`, cls: 'emerald' };
+      const decodeKpi = v2
+        ? { k: 'Engine Decode', v: fmtTps(v2.decode_tps), sub: `Prefill ${fmtTps(v2.prefill_tps)} · ${Math.round(v2.decode_peak_tps || 0)} peak`, cls: 'cyan' }
+        : { k: 'Engine Decode', v: fmtTps(Number(s.headline_decode_tps || s.avg_decode_tps || 0)), sub: `Prefill ${fmtTps(Number(s.headline_prefill_tps || 0))}`, cls: 'cyan' };
+
       const kpis = [
-        { k: 'Cache Hit Rate', v: `${cachePct}%`, sub: `${fmtTokens(cachedTok)} / ${fmtTokens(promptTok)} prompt tokens`, cls: 'emerald' },
-        { k: 'Headline Decode', v: `${Number(s.headline_decode_tps || s.avg_decode_tps || 0).toFixed(1)} tok/s`, sub: `Prefill ${Number(s.headline_prefill_tps || 0).toFixed(0)} tok/s`, cls: 'cyan' },
+        cacheKpi,
+        decodeKpi,
         { k: 'Total Tool Calls', v: totalTools.toLocaleString(), sub: `${toolSuccessPct}% succeeded (${totalToolErrs.toLocaleString()} errors)`, cls: 'accent' },
         { k: 'Reasoning Share', v: `${Math.round(Number(s.reasoning_ratio || 0) * 100)}%`, sub: `Edit/Write ratio ${Number(s.edit_write_ratio || 0).toFixed(2)}×`, cls: '' },
       ];
@@ -3710,7 +3846,7 @@
         copyText = el('diffCodeBlock').dataset.rawText || el('diffCodeBlock').textContent;
       } else if (state.activeTab === 'telemetry') {
         const tps = computeRustTps(metrics);
-        copyText = `Turn #${turn?.turn || 0} Telemetry:\n- PURE DECODE: ${tps.decodeTps}\n- TURN EFFECTIVE TPS: ${metrics.tokens_per_sec ? metrics.tokens_per_sec.toFixed(1) + ' tok/s' : '--'}\n- Prefill Rate: ${tps.prefillTps}\n- TTFT: ${metrics.ttft_ms || 0} ms\n- Prompt: ${metrics.prompt_tokens || 0} (Cached: ${metrics.cached_tokens || 0})\n- Completion: ${metrics.completion_tokens || 0}`;
+        copyText = `Turn #${turn?.turn || 0} Telemetry:\n- Pure decode: ${tps.decodeTps}\n- Turn effective: ${fmtSpeed(metrics.tokens_per_sec)}\n- Prefill Rate: ${tps.prefillTps}\n- TTFT: ${metrics.ttft_ms || 0} ms\n- Prompt: ${metrics.prompt_tokens || 0} (Cached: ${metrics.cached_tokens || 0})\n- Completion: ${metrics.completion_tokens || 0}`;
       } else {
         copyText = el('rawEventJson').dataset.rawText || el('rawEventJson').textContent;
       }

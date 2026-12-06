@@ -462,25 +462,16 @@ pub async fn execute(cmd: &str, cwd: &Path, timeout: Duration) -> Result<ShellOu
     // are active even on a fresh current-thread runtime before any sleep tick.
     tokio::task::yield_now().await;
 
-    let deadline = tokio::time::Instant::now() + timeout;
-    let mut status = None;
-    loop {
-        match child.try_wait() {
-            Ok(Some(s)) => {
-                status = Some(s);
-                break;
-            }
-            Ok(None) => {
-                if tokio::time::Instant::now() >= deadline {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            Err(e) => {
-                return Err(ShellError::Spawn(e));
-            }
-        }
-    }
+    // Wait for the child with a single awaited deadline instead of polling
+    // `try_wait()` on a sleep tick: no busy-poll overhead, exact timeout, and
+    // the reactor stays free between spawn and exit. A `wait()` error here is
+    // a spawn/OS-level failure (the child was already spawned, so it is
+    // surfaced as a spawn error and the tree is torn down below via drop).
+    let status = match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(Ok(status)) => Some(status),
+        Ok(Err(e)) => return Err(ShellError::Spawn(e)),
+        Err(_elapsed) => None,
+    };
 
     let (exit_code, out, err) = match status {
         Some(status) => {
@@ -490,7 +481,7 @@ pub async fn execute(cmd: &str, cwd: &Path, timeout: Duration) -> Result<ShellOu
             // their own. The drain is then bounded by `NORMAL_EXIT_DRAIN_GRACE`;
             // a reader still stuck after the grace window is aborted and the
             // abort is reported concisely (issue #32).
-            terminate_process_tree(&mut child, pid, &mut _job, status.code().is_none()).await;
+            terminate_process_tree(&mut child, pid, &mut _job).await;
             let drain_fut = async {
                 let _ = tokio::join!(&mut out_task, &mut err_task);
             };
@@ -527,7 +518,7 @@ pub async fn execute(cmd: &str, cwd: &Path, timeout: Duration) -> Result<ShellOu
             // Timeout: kill the ENTIRE process tree (process group on POSIX,
             // Job Object on Windows) so detached / session-escaped children
             // cannot outlive the call (issue #32).
-            terminate_process_tree(&mut child, pid, &mut _job, true).await;
+            terminate_process_tree(&mut child, pid, &mut _job).await;
             let drain_fut = async {
                 let _ = tokio::join!(&mut out_task, &mut err_task);
             };
@@ -581,7 +572,6 @@ async fn terminate_process_tree(
     child: &mut tokio::process::Child,
     pid: u32,
     job: &mut Option<crate::platform::ProcessJob>,
-    _force: bool,
 ) {
     #[cfg(not(windows))]
     let _ = job;

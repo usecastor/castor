@@ -81,6 +81,37 @@ pub fn pid_alive(_pid: u32) -> bool {
     false
 }
 
+/// Clear `HANDLE_FLAG_INHERIT` on this process's std handles (Windows only).
+///
+/// `CreateProcessW` with `bInheritHandles = TRUE` (what `std::process` uses on
+/// Windows) passes every handle whose inherit flag is set into the child. The
+/// process's std handles are inheritable by default, so a detached child
+/// spawned while the caller's stdout/stderr were piped (e.g. `cargo test |
+/// tail`, an MCP client pipe) would inherit those pipe write-ends and keep
+/// them open after the spawner exits — the upstream reader then never sees
+/// EOF and blocks forever. Clearing the flag here does not affect a child's
+/// explicit `Stdio::null()` / log-file redirects, which the child receives
+/// through its own startup info.
+#[cfg(windows)]
+pub fn clear_std_handle_inherit() {
+    use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation};
+    use windows_sys::Win32::System::Console::{
+        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    };
+    for handle in [
+        unsafe { GetStdHandle(STD_INPUT_HANDLE) },
+        unsafe { GetStdHandle(STD_OUTPUT_HANDLE) },
+        unsafe { GetStdHandle(STD_ERROR_HANDLE) },
+    ] {
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            continue;
+        }
+        unsafe {
+            SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
+        }
+    }
+}
+
 /// Terminate a process and its whole process group.
 pub fn kill_process_tree(pid: u32) {
     if pid == 0 {
@@ -214,6 +245,65 @@ pub fn to_host_path(p: impl AsRef<std::path::Path>) -> std::path::PathBuf {
     }
     #[allow(unreachable_code)]
     path.to_path_buf()
+}
+
+/// RAII guard for a test-owned temporary directory.
+///
+/// Creates the directory on construction and removes it on drop, so a test
+/// (or a panicking test) never leaks temp residue. Windows removal goes
+/// through `std::fs::remove_dir_all`, which unlinks symlink/junction fixtures
+/// *without* following them — so a workspace containing symlink escapes
+/// (e.g. `castor_sandbox_*` policy fixtures) is cleaned up completely instead
+/// of leaving dangling reparse points behind.
+#[cfg(any(test, feature = "castor-test-support"))]
+pub struct TempDirGuard {
+    path: std::path::PathBuf,
+}
+
+#[cfg(any(test, feature = "castor-test-support"))]
+impl TempDirGuard {
+    /// Creates `<temp_dir()>/<prefix>_<pid>_<n>` (creating parent dirs as
+    /// needed) and returns the guard. The directory exists on return.
+    pub fn new(prefix: &str) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "{prefix}_{}_{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+
+    /// The guarded directory path.
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+#[cfg(any(test, feature = "castor-test-support"))]
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        // `remove_dir_all` removes symlinks/junctions as entries without
+        // traversing them. Windows can lag a few ms behind process exit
+        // releasing directory handles, and a `kill_on_drop` child spawned by a
+        // test only gets its kill signal after this guard drops (destructured
+        // bindings drop in reverse declaration order — the guard is last), so a
+        // single attempt can hit a transient sharing violation and leak the
+        // directory. Retry briefly on non-NotFound errors; this also covers a
+        // telemetry rollup task holding `castor_tel_*` files momentarily after
+        // the test body ends.
+        for _ in 0..10 {
+            match std::fs::remove_dir_all(&self.path) {
+                Ok(()) => return,
+                // Already gone: nothing to clean, stop retrying.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            }
+        }
+    }
 }
 
 /// Normalizes a Windows path to canonical `D:\...` backslash form.

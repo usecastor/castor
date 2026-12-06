@@ -161,6 +161,110 @@ fn benign_commands_pass() {
     assert!(validate("git status").is_ok());
 }
 
+// ---------------------------------------------------------------------------
+// Step 4B-2 scanner hardening: git clean, find -delete, format.com, redirects
+// ---------------------------------------------------------------------------
+
+#[test]
+fn git_clean_force_blocked() {
+    assert!(matches!(
+        validate("git clean -f"),
+        Err(ShellPolicyError::ProhibitedPattern(_))
+    ));
+}
+
+#[test]
+fn git_clean_dir_and_ignored_blocked() {
+    for cmd in ["git clean -d", "git clean -x", "git clean -fd", "git clean -fdx"] {
+        assert!(
+            matches!(validate(cmd), Err(ShellPolicyError::ProhibitedPattern(_))),
+            "{cmd} must be blocked"
+        );
+    }
+}
+
+#[test]
+fn git_clean_long_destructive_flags_blocked() {
+    for cmd in ["git clean --force", "git clean --force --dirs"] {
+        assert!(
+            matches!(validate(cmd), Err(ShellPolicyError::ProhibitedPattern(_))),
+            "{cmd} must be blocked"
+        );
+    }
+}
+
+#[test]
+fn git_clean_dry_run_allowed() {
+    assert!(validate("git clean -n").is_ok());
+    assert!(validate("git clean -nd").is_ok());
+}
+
+#[test]
+fn git_clean_plain_status_still_ok() {
+    assert!(validate("git clean --help").is_ok());
+}
+
+#[test]
+fn find_delete_blocked() {
+    for cmd in [
+        "find . -name \"*.tmp\" -delete",
+        "find /workspace -type f -delete",
+        "find . -delete",
+    ] {
+        assert!(
+            matches!(validate(cmd), Err(ShellPolicyError::ProhibitedPattern(_))),
+            "{cmd} must be blocked"
+        );
+    }
+}
+
+#[test]
+fn find_without_delete_allowed() {
+    assert!(validate("find . -name \"*.tmp\"").is_ok());
+    assert!(validate("find . -type f -print").is_ok());
+}
+
+#[test]
+fn format_com_and_exe_drive_blocked() {
+    for cmd in ["format.com C:", "format.exe d:", "FORMAT C:\\", "C:\\Windows\\system32\\format.com E:"] {
+        assert!(
+            matches!(validate(cmd), Err(ShellPolicyError::ProhibitedPattern(_))),
+            "{cmd} must be blocked"
+        );
+    }
+}
+
+#[test]
+fn redirect_to_system_path_blocked() {
+    for cmd in [
+        "echo pwned > /etc/hosts",
+        "echo pwned >> /etc/passwd",
+        "cat x > /usr/lib/evil",
+        "type nul > C:\\Windows\\system32\\evil.dll",
+    ] {
+        assert!(
+            matches!(validate(cmd), Err(ShellPolicyError::ProtectedRoot(_, _))),
+            "{cmd} must be blocked"
+        );
+    }
+}
+
+#[test]
+fn redirect_with_unexpanded_target_blocked() {
+    assert!(matches!(
+        validate("echo pwned > $HOME/.bashrc"),
+        Err(ShellPolicyError::UnexpandedReference(_))
+    ));
+}
+
+#[test]
+fn redirect_into_workspace_allowed() {
+    assert!(validate("echo hello > out.txt").is_ok());
+    assert!(validate("echo hello >> .scratch/log.txt").is_ok());
+    // fd duplication is not a file redirection
+    assert!(validate("cargo build 2>&1").is_ok());
+}
+
 #[test]
 fn homoglyph_fullwidth_w_blocked() {
     assert!(matches!(
@@ -750,17 +854,14 @@ mod head_tail_tests {
 mod run_tests {
     use super::*;
 
-    fn tmp_dir(tag: &str) -> PathBuf {
-        let d =
-            std::env::temp_dir().join(format!("castor_shell_test_{tag}_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
+    fn tmp_dir(tag: &str) -> (PathBuf, crate::platform::TempDirGuard) {
+        let guard = crate::platform::TempDirGuard::new(&format!("castor_shell_test_{tag}"));
+        (guard.path().to_path_buf(), guard)
     }
 
     #[test]
     fn benign_echo_runs_and_captures() {
-        let dir = tmp_dir("echo");
+        let (dir, _guard) = tmp_dir("echo");
         let out = run("echo hello", &dir, Duration::from_secs(10)).unwrap();
         assert_eq!(out.exit_code, 0);
         assert_eq!(out.stdout.trim(), "hello");
@@ -772,7 +873,7 @@ mod run_tests {
 
     #[test]
     fn refusal_rm_rf_root_never_spawns() {
-        let dir = tmp_dir("refusal");
+        let (dir, _guard) = tmp_dir("refusal");
         let marker = dir.join("marker.txt");
         std::fs::write(&marker, "alive").unwrap();
         let res = run("rm -rf /", &dir, Duration::from_secs(10));
@@ -786,7 +887,7 @@ mod run_tests {
 
     #[test]
     fn refusal_canary_never_spawns_marker() {
-        let dir = tmp_dir("canary");
+        let (dir, _guard) = tmp_dir("canary");
         let marker = dir.join("marker.txt");
         let cmd = format!("echo {CANARY_DISASTER_FUSE_TOKEN} > {}", marker.display());
         let res = run(&cmd, &dir, Duration::from_secs(10));
@@ -800,7 +901,7 @@ mod run_tests {
 
     #[test]
     fn timeout_kills_process_group() {
-        let dir = tmp_dir("timeout");
+        let (dir, _guard) = tmp_dir("timeout");
         let out = run("sleep 30", &dir, Duration::from_millis(300)).unwrap();
         assert_eq!(out.exit_code, 124);
         assert!(out.stderr.contains("timed out"));
@@ -810,7 +911,7 @@ mod run_tests {
 
     #[test]
     fn timeout_returns_promptly_and_preserves_output_with_grandchild_pipe_holders() {
-        let dir = tmp_dir("timeout_pipe_drain");
+        let (dir, _guard) = tmp_dir("timeout_pipe_drain");
         let cmd = "echo PRE_TIMEOUT_STDOUT; echo PRE_TIMEOUT_STDERR >&2; sleep 30 | cat";
         let out = run(cmd, &dir, Duration::from_millis(300)).unwrap();
         assert_eq!(out.exit_code, 124);
@@ -839,7 +940,7 @@ mod run_tests {
 
     #[test]
     fn output_cap_truncates() {
-        let dir = tmp_dir("cap");
+        let (dir, _guard) = tmp_dir("cap");
         let out = run(
             "head -c 300000 /dev/zero | tr '\\0' 'a'",
             &dir,
@@ -855,7 +956,7 @@ mod run_tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn landlock_confinement_blocks_unauthorized_paths() {
-        let dir = tmp_dir("landlock");
+        let (dir, _guard) = tmp_dir("landlock");
         let out_ok = run("echo hello > ok.txt", &dir, Duration::from_secs(10)).unwrap();
         assert_eq!(out_ok.exit_code, 0);
         assert!(dir.join("ok.txt").exists());
@@ -877,7 +978,7 @@ mod run_tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn landlock_allows_dev_null_writes_and_toolchains() {
-        let dir = tmp_dir("landlock_devnull");
+        let (dir, _guard) = tmp_dir("landlock_devnull");
         let out_devnull = run("echo test > /dev/null 2>&1", &dir, Duration::from_secs(10)).unwrap();
         assert_eq!(
             out_devnull.exit_code, 0,
@@ -1007,12 +1108,9 @@ mod utf8_regression {
 mod issue32_tests {
     use super::*;
 
-    fn tmp_dir(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir()
-            .join(format!("castor_shell_issue32_{tag}_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
+    fn tmp_dir(tag: &str) -> (PathBuf, crate::platform::TempDirGuard) {
+        let guard = crate::platform::TempDirGuard::new(&format!("castor_shell_issue32_{tag}"));
+        (guard.path().to_path_buf(), guard)
     }
 
     /// Bash-safe (forward-slash) spelling of a marker path so Git Bash and
@@ -1025,7 +1123,7 @@ mod issue32_tests {
 
     #[tokio::test]
     async fn normal_exit_with_pipe_holder_grandchild_returns_promptly_and_kills_orphan() {
-        let dir = tmp_dir("pipe_holder");
+        let (dir, _guard) = tmp_dir("pipe_holder");
         let marker = marker_path(&dir, "orphan_a");
         // The backgrounded grandchild inherits the piped stdout/stderr and
         // would touch the marker 8s later; the direct child exits 0 at once.
@@ -1057,7 +1155,7 @@ mod issue32_tests {
 
     #[tokio::test]
     async fn timeout_terminates_entire_tree_and_leaves_no_orphans() {
-        let dir = tmp_dir("timeout_tree");
+        let (dir, _guard) = tmp_dir("timeout_tree");
         let marker = marker_path(&dir, "orphan_b");
         // Backgrounded grandchild (8s fuse marker) plus a foreground sleeper
         // that forces the timeout. The whole tree — including the backgrounded
@@ -1089,7 +1187,7 @@ mod issue32_tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn setsid_child_does_not_delay_timeout_return() {
-        let dir = tmp_dir("setsid");
+        let (dir, _guard) = tmp_dir("setsid");
         let res = tokio::time::timeout(
             Duration::from_secs(8),
             super::process::execute(
