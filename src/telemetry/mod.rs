@@ -137,6 +137,12 @@ pub struct V2CohortStats {
     /// Uncached (fresh) prefill throughput in tokens/second.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefill_tps: Option<f64>,
+    /// Effective prefill throughput in tokens/second: ALL prompt tokens
+    /// served on certified turns (cache reads included) divided by engine
+    /// prompt seconds. This is an ingestion measure, not hardware prefill
+    /// speed — it climbs with cache hit rate.
+    #[serde(default)]
+    pub effective_prefill_tps: f64,
     /// Median time-to-first-token in milliseconds over certified turns that
     /// reported one.
     #[serde(default, skip_serializing_if = "Option::is_none")]

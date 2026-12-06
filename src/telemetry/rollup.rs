@@ -779,6 +779,17 @@ pub fn derive_stats(state_dir: &Path, opts: &StatsOptions) -> Stats {
             };
             (median * 10.0).round() / 10.0
         });
+        // Effective prefill: ALL prompt tokens (cache reads included) over
+        // engine prompt seconds — an ingestion measure that rises with the
+        // cache hit rate, never conflated with the fresh-token prefill_tps.
+        let effective_prefill_tps = if session_rollup.v2_engine_prompt_ms > 0.0 {
+            (session_rollup.v2_prompt_tokens as f64 / (session_rollup.v2_engine_prompt_ms / 1000.0)
+                * 10.0)
+                .round()
+                / 10.0
+        } else {
+            0.0
+        };
         stats.v2_cohort = Some(V2CohortStats {
             sessions: session_rollup.v2_sessions,
             turns: session_rollup.v2_turns,
@@ -790,6 +801,7 @@ pub fn derive_stats(state_dir: &Path, opts: &StatsOptions) -> Stats {
             decode_p95_tps,
             decode_peak_tps,
             prefill_tps,
+            effective_prefill_tps,
             median_ttft_ms,
         });
     }
@@ -2754,6 +2766,7 @@ mod tests {
     /// - decode: 4230 tokens / 32 s = 132.2 tok/s (token-weighted; the tiny
     ///   30-token request still contributes its tokens and time)
     /// - prefill: 2300 fresh tokens / 23 s = 100 tok/s
+    /// - effective prefill: 5050 prompt tokens / 23 s = 219.6 tok/s
     /// - cache hit: 4750 / 5050 = 94.1%
     /// - p95/peak over {25, 50, 200, 400} (the 30-token request is excluded):
     ///   p95 index = ceil(4 * 0.95) = 4th sample = 450; peak = 450
@@ -2788,6 +2801,8 @@ mod tests {
         assert_eq!(cohort.cache_hit_pct, Some(94.1));
         assert_eq!(cohort.decode_tps, Some(132.2));
         assert_eq!(cohort.prefill_tps, Some(100.0));
+        // Effective prefill: all 5050 prompt tokens / 23 engine prompt seconds.
+        assert_eq!(cohort.effective_prefill_tps, 219.6);
         assert_eq!(cohort.decode_p95_tps, Some(450.0));
         assert_eq!(cohort.decode_peak_tps, Some(450.0));
         assert_eq!(cohort.median_ttft_ms, Some(300.0));
@@ -2822,6 +2837,8 @@ mod tests {
         assert_eq!(cohort.turns, 1);
         assert_eq!(cohort.decode_tps, Some(200.0));
         assert_eq!(cohort.prefill_tps, Some(100.0));
+        // 100 prompt tokens / 0.5 engine prompt seconds = 200 tok/s.
+        assert_eq!(cohort.effective_prefill_tps, 200.0);
         assert_eq!(cohort.cache_hit_pct, Some(50.0));
         assert_eq!(cohort.median_ttft_ms, Some(500.0));
         let _ = fs::remove_dir_all(&state);

@@ -3647,12 +3647,14 @@
       el('fleetHeroSub').textContent = `${(s.total_sessions || 0).toLocaleString()} sessions and ${(s.total_turns || 0).toLocaleString()} turns run locally, consuming ${Number(s.estimated_energy_kwh || 0).toFixed(1)} kWh ($${elecCost.toFixed(2)} electricity).`;
 
       const fmtTps = (n) => (n == null || !isFinite(n) || n <= 0 ? '--' : `${fmtTokens(n)} tok/s`);
+      // Compact rate for large ingestion figures: "152k tok/s" — never raw digits.
+      const fmtCompactTps = (n) => (n == null || !isFinite(n) || n <= 0 ? '--' : `${fmtTokens(n)} tok/s`);
       const cacheKpi = v2
-        ? { k: 'Cache Hit Rate', v: `${Number(v2.cache_hit_pct || 0).toFixed(1)}%`, sub: `Qwen4 · Strata (${v2.sessions} sessions · ${fmtTokens(v2.cached_tokens)}/${fmtTokens(v2.prompt_tokens)})`, cls: 'emerald' }
+        ? { k: 'Cache Hit Rate', v: `${Number(v2.cache_hit_pct || 0).toFixed(1)}%`, sub: `Qwen4 · Strata · ${v2.sessions} sessions`, cls: 'emerald' }
         : { k: 'Cache Hit Rate', v: `${cachePct}%`, sub: `${fmtTokens(cachedTok)} / ${fmtTokens(promptTok)} prompt tokens`, cls: 'emerald' };
       const decodeKpi = v2
-        ? { k: 'Engine Decode', v: fmtTps(v2.decode_tps), sub: `Prefill ${fmtTps(v2.prefill_tps)} · ${Math.round(v2.decode_peak_tps || 0)} peak`, cls: 'cyan' }
-        : { k: 'Engine Decode', v: fmtTps(Number(s.headline_decode_tps || s.avg_decode_tps || 0)), sub: `Prefill ${fmtTps(Number(s.headline_prefill_tps || 0))}`, cls: 'cyan' };
+        ? { k: 'Decode', v: `${Math.round(v2.decode_tps || 0)} tok/s`, sub: `Effective prefill ${fmtCompactTps(v2.effective_prefill_tps)}`, cls: 'cyan' }
+        : { k: 'Decode', v: fmtTps(Number(s.headline_decode_tps || s.avg_decode_tps || 0)), sub: `Prefill ${fmtTps(Number(s.headline_prefill_tps || 0))}`, cls: 'cyan' };
 
       const kpis = [
         cacheKpi,
