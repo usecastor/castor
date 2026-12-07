@@ -9,8 +9,8 @@
 </p>
 
 <p align="center">
-  <strong>Private LLM infrastructure without the cloud tax.</strong><br>
-  Keep your frontier model for planning. Run file reads, greps, edits, and tests on your own GPU inside a zero-trust Rust sandbox.
+  <strong>Private AI without the cloud tax.</strong><br>
+  We replace \$10k–\$50k/month cloud AI bills and legacy GPU stacks with tuned 2026 open models and Castor's zero-trust Rust MCP runtime — across coding agents, internal DB/RAG analysts, SRE and log triage, and confidential document workflows. Keep your frontier model for planning; run the raw tool loop on your own GPU inside a zero-trust sandbox.
 </p>
 
 <p align="center">
@@ -106,9 +106,9 @@ See [docs/architecture.md](docs/architecture.md) for the full microkernel specif
 
 ---
 
-## Canonical serving stack (RTX 3090 24 GB, native Windows)
+## Single-GPU floor: the canonical RTX 3090 24 GB reference stack (native Windows)
 
-The reference deployment runs **Qwen4-35B-A3B (`ATX-24GB-4.6bpw`)** on native Windows via **llamAmpere** (a patched `llama.cpp` Ampere fork) with an `engram-q8_0` PLE sidecar, built-in MTP speculative decoding (acceptance ~0.66–0.71), QSA CLOCK host KV paging (`--kv-gpu-tokens 65536`), `sjkvarn4` KV quant, and a `500,224` daily context window (`N=1`). Castor itself stays backend-agnostic — llamAmpere, llama.cpp, Strata, vLLM, SGLang, or any OpenAI-compatible endpoint work identically.
+These numbers are the **single-GPU floor**, not a 3090-only tool: the same runtime, prompts, and caches scale up to L40S, A100, H100, and multi-GPU VPC clusters (see the [Deployment Atlas](https://usecastor.dev/deployments/)). The 3090 floor proves the craft — a verified deployment runs **Qwen4-35B-A3B (`ATX-24GB-4.6bpw`)** on native Windows via **llamAmpere** (a patched `llama.cpp` Ampere fork) with an `engram-q8_0` PLE sidecar, built-in MTP speculative decoding (acceptance ~0.66–0.71), QSA CLOCK host KV paging (`--kv-gpu-tokens 65536`), `sjkvarn4` KV quant, and a `500,224` daily context window (`N=1`). Castor itself stays backend-agnostic — llamAmpere, llama.cpp, Strata, vLLM, SGLang, or any OpenAI-compatible endpoint work identically.
 
 Verified benchmarks (1:1 harness, identical client clock):
 
@@ -277,4 +277,8 @@ cargo clippy --all-targets --all-features -- -D warnings
 
 ## Deployment services & license
 
-Castor's open-source engine is licensed under **[AGPL-3.0](LICENSE)**; if your team needs inference sizing/tuning, a managed hybrid rollout, an air-gapped sovereign pilot, or commercial dual-licensing without copyleft obligations, see [usecastor.dev/pricing](https://usecastor.dev/pricing/) or contact [`abdullah@usecastor.dev`](mailto:abdullah@usecastor.dev).
+Castor's open-source engine is licensed under **[AGPL-3.0](LICENSE)**; if your team needs inference sizing/tuning, a managed hybrid rollout, an air-gapped sovereign pilot, or commercial dual-licensing without copyleft obligations:
+
+- **Book a free 30-minute deployment review:** [cal.com/muhammad-abdullah-ali-castor/review](https://cal.com/muhammad-abdullah-ali-castor/review)
+- **Engagements & pricing:** [usecastor.dev/pricing](https://usecastor.dev/pricing/)
+- **Direct contact:** [`abdullah@usecastor.dev`](mailto:abdullah@usecastor.dev)
