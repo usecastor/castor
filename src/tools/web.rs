@@ -92,6 +92,10 @@ pub enum WebError {
     SearxngUnreachable { url: String, reason: String },
     #[error("BraveSearchError: {0}")]
     Brave(String),
+    #[error(
+        "BothProvidersUnavailableError: the SearXNG provider failed ({primary}) and the Brave fallback also failed ({fallback}). Fix the SearXNG instance (check `searxng_url`, e.g. `docker start castor-searxng`) or top up / replace the Brave key (`brave_api_key`; HTTP 402 means the subscription is out of credit)."
+    )]
+    BothProvidersUnavailable { primary: String, fallback: String },
     #[error("HttpError: {method} '{url}' failed with status {status} {reason}")]
     Http {
         method: String,
@@ -346,13 +350,28 @@ impl WebClient {
                     });
                 }
                 Ok(results) => {
+                    // SearXNG answered but returned nothing. Try Brave as a
+                    // fallback; a Brave failure (e.g. 402 out-of-credit) must
+                    // not mask the fact that SearXNG itself was reachable and
+                    // empty, so both outcomes are surfaced when both fail.
                     if let Some(key) = brave_api_key.filter(|k| !k.is_empty()) {
-                        let brave_results = self.search_brave(q, key, limit).await?;
-                        return Ok(SearchOutcome {
-                            query: q.to_string(),
-                            provider: "brave".into(),
-                            results: brave_results,
-                        });
+                        match self.search_brave(q, key, limit).await {
+                            Ok(brave_results) => {
+                                return Ok(SearchOutcome {
+                                    query: q.to_string(),
+                                    provider: "brave".into(),
+                                    results: brave_results,
+                                });
+                            }
+                            Err(be) => {
+                                return Err(WebError::BothProvidersUnavailable {
+                                    primary: format!(
+                                        "SearXNG at {base} responded successfully but returned 0 results"
+                                    ),
+                                    fallback: be.to_string(),
+                                });
+                            }
+                        }
                     }
                     return Ok(SearchOutcome {
                         query: q.to_string(),
@@ -361,13 +380,25 @@ impl WebClient {
                     });
                 }
                 Err(e) => {
+                    // SearXNG failed. Try Brave as a fallback; if Brave also
+                    // fails (e.g. 402 out-of-credit), surface BOTH failures so
+                    // the real SearXNG reason is never masked by the fallback's.
                     if let Some(key) = brave_api_key.filter(|k| !k.is_empty()) {
-                        let brave_results = self.search_brave(q, key, limit).await?;
-                        return Ok(SearchOutcome {
-                            query: q.to_string(),
-                            provider: "brave".into(),
-                            results: brave_results,
-                        });
+                        match self.search_brave(q, key, limit).await {
+                            Ok(brave_results) => {
+                                return Ok(SearchOutcome {
+                                    query: q.to_string(),
+                                    provider: "brave".into(),
+                                    results: brave_results,
+                                });
+                            }
+                            Err(be) => {
+                                return Err(WebError::BothProvidersUnavailable {
+                                    primary: format!("SearXNG at {base}: {e}"),
+                                    fallback: be.to_string(),
+                                });
+                            }
+                        }
                     }
                     return Err(e);
                 }
@@ -502,7 +533,15 @@ impl WebClient {
 
         let status = resp.status();
         if !status.is_success() {
-            return Err(WebError::Brave(format!("HTTP {status}")));
+            // Surface actionable remediation for the statuses operators actually
+            // hit: 402 (subscription out of credit) and 429 (rate limited).
+            let hint = match status.as_u16() {
+                402 => " (Brave subscription is out of credit; top up at https://api-dashboard.search.brave.com or set `searxng_url` to a running SearXNG instance)".to_string(),
+                429 => " (Brave rate limit reached; retry later or configure a `searxng_url` SearXNG instance)".to_string(),
+                _ if status.is_server_error() => " (Brave backend error; retry or configure a `searxng_url` SearXNG instance)".to_string(),
+                _ => String::new(),
+            };
+            return Err(WebError::Brave(format!("HTTP {status}{hint}")));
         }
 
         let json: serde_json::Value = resp
@@ -1188,6 +1227,16 @@ pub(crate) mod tests {
         )
     }
 
+    /// Brave mock that returns a fixed error status (payment-required /
+    /// rate-limit simulation) for provider-fallback tests.
+    async fn brave_status_handler(
+        axum::extract::Path(code): axum::extract::Path<u16>,
+    ) -> axum::response::Response {
+        let status =
+            StatusCode::from_u16(code).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
+        (status, "quota exceeded").into_response()
+    }
+
     async fn fetch_html_handler() -> axum::response::Response {
         html_body("<html><body><h1>Hello</h1><p>World</p></body></html>")
     }
@@ -1234,6 +1283,7 @@ pub(crate) mod tests {
         Router::new()
             .route("/searxng/search", get(searxng_handler))
             .route("/brave", get(brave_handler))
+            .route("/brave/{code}", get(brave_status_handler))
             .route("/fetch/html", get(fetch_html_handler))
             .route("/fetch/404", get(fetch_404_handler))
             .route("/fetch/binary", get(fetch_binary_handler))
@@ -1525,6 +1575,115 @@ pub(crate) mod tests {
         assert_eq!(out.provider, "brave");
         assert_eq!(out.results.len(), 1);
         assert_eq!(out.results[0].title, "Brave Result");
+    }
+
+    #[tokio::test]
+    async fn searxng_empty_plus_brave_402_reports_both_not_a_raw_payment_error() {
+        // SearXNG is reachable but returns 0 results and Brave answers 402:
+        // the error must name BOTH facts (SearXNG reachable-but-empty first),
+        // never surface only the raw Brave payment error.
+        let base = start(router()).await;
+        let c = WebClient::with_base_urls(
+            Some(format!("{base}/searxng")),
+            Some(format!("{base}/brave/402")),
+        );
+        let err = c
+            .web_search("empty", Some("bkey"), None, None)
+            .await
+            .unwrap_err();
+        match &err {
+            WebError::BothProvidersUnavailable { primary, fallback } => {
+                assert!(primary.contains("returned 0 results"), "{primary}");
+                assert!(fallback.contains("402"), "{fallback}");
+            }
+            other => panic!("expected BothProvidersUnavailable, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn brave_402_and_searxng_down_surfaces_both_failures() {
+        // SearXNG down AND Brave 402: the typed error must name BOTH reasons
+        // (the real SearXNG failure must not be masked by the fallback's).
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let base = start(router()).await;
+        let c = WebClient::with_base_urls(
+            Some(format!("http://127.0.0.1:{port}")),
+            Some(format!("{base}/brave/402")),
+        );
+        let err = c
+            .web_search("rust", Some("bkey"), None, None)
+            .await
+            .unwrap_err();
+        match &err {
+            WebError::BothProvidersUnavailable { primary, fallback } => {
+                assert!(primary.contains(&format!("127.0.0.1:{port}")), "{primary}");
+                assert!(primary.contains("SearxngUnreachable"), "{primary}");
+                assert!(fallback.contains("402"), "{fallback}");
+                assert!(fallback.contains("out of credit"), "{fallback}");
+            }
+            other => panic!("expected BothProvidersUnavailable, got {other:?}"),
+        }
+        let msg = err.to_string();
+        assert!(msg.contains("BothProvidersUnavailableError"), "{msg}");
+        assert!(msg.contains("brave_api_key"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn brave_429_falls_back_to_searxng_when_configured() {
+        let base = start(router()).await;
+        let c = WebClient::with_base_urls(
+            Some(format!("{base}/searxng")),
+            Some(format!("{base}/brave/429")),
+        );
+        // SearXNG healthy for this query: Brave 429 is never consulted.
+        let out = c
+            .web_search("rust", Some("bkey"), None, None)
+            .await
+            .unwrap();
+        assert_eq!(out.provider, "searxng");
+    }
+
+    #[tokio::test]
+    async fn brave_429_and_searxng_down_surfaces_both_failures() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let base = start(router()).await;
+        let c = WebClient::with_base_urls(
+            Some(format!("http://127.0.0.1:{port}")),
+            Some(format!("{base}/brave/429")),
+        );
+        let err = c
+            .web_search("rust", Some("bkey"), None, None)
+            .await
+            .unwrap_err();
+        match &err {
+            WebError::BothProvidersUnavailable { fallback, .. } => {
+                assert!(fallback.contains("429"), "{fallback}");
+                assert!(fallback.contains("rate limit"), "{fallback}");
+            }
+            other => panic!("expected BothProvidersUnavailable, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn brave_only_402_surfaces_actionable_payment_error() {
+        // No SearXNG configured: a Brave 402 must carry the out-of-credit hint.
+        let base = start(router()).await;
+        let c = WebClient::with_base_urls(None, Some(format!("{base}/brave/402")));
+        let err = c
+            .web_search("rust", Some("bkey"), None, None)
+            .await
+            .unwrap_err();
+        match &err {
+            WebError::Brave(msg) => {
+                assert!(msg.contains("402"), "{msg}");
+                assert!(msg.contains("out of credit"), "{msg}");
+            }
+            other => panic!("expected Brave error, got {other:?}"),
+        }
     }
 
     #[tokio::test]

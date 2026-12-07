@@ -482,9 +482,9 @@ pub async fn execute(cmd: &str, cwd: &Path, timeout: Duration) -> Result<ShellOu
             // a reader still stuck after the grace window is aborted and the
             // abort is reported concisely (issue #32).
             #[cfg(windows)]
-            terminate_process_tree(&mut child, pid, &mut _job).await;
+            terminate_process_tree(&mut child, &mut _job, pid).await;
             #[cfg(not(windows))]
-            terminate_process_tree(&mut child, pid).await;
+            terminate_process_tree(pid).await;
             let drain_fut = async {
                 let _ = tokio::join!(&mut out_task, &mut err_task);
             };
@@ -522,9 +522,9 @@ pub async fn execute(cmd: &str, cwd: &Path, timeout: Duration) -> Result<ShellOu
             // Job Object on Windows) so detached / session-escaped children
             // cannot outlive the call (issue #32).
             #[cfg(windows)]
-            terminate_process_tree(&mut child, pid, &mut _job).await;
+            terminate_process_tree(&mut child, &mut _job, pid).await;
             #[cfg(not(windows))]
-            terminate_process_tree(&mut child, pid).await;
+            terminate_process_tree(pid).await;
             let drain_fut = async {
                 let _ = tokio::join!(&mut out_task, &mut err_task);
             };
@@ -575,9 +575,9 @@ pub async fn execute(cmd: &str, cwd: &Path, timeout: Duration) -> Result<ShellOu
 /// remaining group members are orphaned pipe-holders that would otherwise keep
 /// the capture pipes (and any inherited ports) open indefinitely.
 async fn terminate_process_tree(
-    child: &mut tokio::process::Child,
-    pid: u32,
+    #[cfg(windows)] child: &mut tokio::process::Child,
     #[cfg(windows)] job: &mut Option<crate::platform::ProcessJob>,
+    pid: u32,
 ) {
     #[cfg(unix)]
     if pid > 0 {

@@ -24,8 +24,6 @@ use std::time::Duration;
 use serde_json::Value;
 use thiserror::Error;
 use tokio::process::Command;
-#[cfg(unix)]
-use std::os::unix::process::CommandExt as _;
 use tokio::sync::Mutex;
 
 use super::backend::{EngineProfile, api_url};
@@ -414,7 +412,10 @@ impl EngineLifecycle {
             crate::platform::clear_std_handle_inherit();
         }
         #[cfg(unix)]
-        c.process_group(0);
+        {
+            use std::os::unix::process::CommandExt;
+            c.process_group(0);
+        }
         let child = c.spawn()?;
         let pid = child
             .id()
