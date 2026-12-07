@@ -1,6 +1,6 @@
 # Getting Started
 
-Install Castor, connect a local serving engine, and dispatch your first task.
+Install Castor, connect a serving engine, and dispatch your first task.
 
 ---
 
@@ -42,41 +42,57 @@ Prefer manual wiring? Drop this into your client's MCP config (`claude_desktop_c
 
 ---
 
-## 2. Connect Your Local Engine
+## 2. Connect Your Engine
 
-Castor auto-discovers any OpenAI-compatible endpoint at `http://127.0.0.1:18020/v1` by probing
-`/v1/models` to detect the model name, context window (`max_model_len`), and engine backend
-(vLLM, llama.cpp, LM Studio, SGLang, Ollama) automatically. No config file or environment variables needed.
+Castor is backend-agnostic: it speaks one OpenAI-compatible wire contract and has zero
+hardcoded backend switches. Launch any OpenAI-compatible server — Strata, Seppia,
+llama.cpp, vLLM, SGLang, Ollama, LM Studio, or a remote API — and point Castor at it.
 
-For custom endpoints or non-default ports, set `CASTOR_BASE_URL`:
+Out of the box, Castor probes `http://127.0.0.1:18020/v1` automatically:
+`GET /v1/models` binds the model id and `max_model_len`, and `/health` confirms
+readiness. When `model` is unset (or `"auto"`), Castor binds to the engine's single
+served model; when `max_context` is unset, it adopts the engine-reported
+`max_model_len`.
 
-```bash
-# LM Studio (port 1234)
-export CASTOR_BASE_URL="http://127.0.0.1:1234/v1"
+Configuration is one flat file — `~/.castor/config.json` (or
+`C:\Users\<user>\.castor\config.json` on Windows):
 
-# vLLM (custom port)
-export CASTOR_BASE_URL="http://127.0.0.1:8000/v1"
-
-# SGLang / Ollama / any other OpenAI-compatible /v1
-export CASTOR_BASE_URL="http://127.0.0.1:<port>/v1"
+```json
+{
+  "base_url": "http://127.0.0.1:18020/v1",
+  "api_key": "local-token",
+  "max_concurrent_tasks": 1,
+  "boot_timeout_secs": 180,
+  "launch_command": "your-engine-start-command",
+  "stop_command": "your-engine-stop-command",
+  "extra_body": { "chat_template_kwargs": {} }
+}
 ```
 
-See [llama-cpp.md](llama-cpp.md) for managed `llama-server` startup/shutdown and
-Windows/Linux examples, and [engine-profiles.md](engine-profiles.md) for named profiles.
-Configuration persists to `~/.castor/config.json`; environment variables always win.
+Notes on the contract:
 
-### Supported serving engines
+- The schema is `#[serde(deny_unknown_fields)]` — unknown keys fail fast, with no
+  aliases and no migration.
+- `extra_body` merges extra top-level keys into every chat-completion request body
+  without clobbering `model` / `messages` / `stream`, so exotic engine knobs work
+  declaratively.
+- `launch_command` / `stop_command` are optional managed lifecycle. On Windows the
+  spawned engine inherits handles safely, and its process tree is tracked in
+  `<state>/engine.pid` so `castor server stop` terminates exactly the tree Castor
+  launched.
+- `CASTOR_*` environment variables always win over the file. There are no profiles,
+  no `CASTOR_PROFILE`, and no `engine_type` — the full env inventory is in
+  [`AGENTS.md`](../AGENTS.md) §3.
 
-| Engine | Default Port | Notes |
-|---|---|---|
-| **vLLM** | 18020 | Auto-detected via `/v1/models` (`owned_by: "vllm"`); `guided_choice` DGI probe |
-| **llama.cpp** (`llama-server`) | 18020 | Auto-detected via `/v1/models`; `--jinja` tool calling; managed start/stop via `castor server` |
-| **LM Studio** | 1234 | Configure via `CASTOR_BASE_URL` |
-| **SGLang** | 30000 | Configure via `CASTOR_BASE_URL` |
-| **Ollama** | 11434 | Configure via `CASTOR_BASE_URL` |
-| **Any OpenAI-compatible endpoint** | any | Configure via `CASTOR_BASE_URL` |
+`max_concurrent_tasks` defaults to **1** (single local GPU); raise it only for
+multi-slot endpoints.
 
-Auto-detection queries `/v1/models` (model name, `max_model_len`) and server fingerprints (`/health`, `/version`, `owned_by`) to apply optimal engine profiles without manual configuration.
+Verify the connection:
+
+```bash
+castor server status   # prints: healthy: model <id> listed — or the verbatim failure reason
+castor config          # print the effective config with per-field provenance
+```
 
 ---
 
@@ -93,6 +109,6 @@ in-tree at **$0 cloud token cost**. Only concise, verified deliverables return t
 
 ## Next
 
-- [Architecture](architecture.md): how the microkernel, DGI, semaphore, and proxy work.
+- [Architecture](architecture.md): how the microkernel, wire contract, DGI, TaskGate, and salvage work.
 - [Security](security.md): the zero-trust workspace containment pipeline.
 - [CLI & Development](cli.md): command reference, building, and the test gate.

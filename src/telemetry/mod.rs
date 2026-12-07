@@ -101,6 +101,62 @@ fn now_iso() -> String {
     iso_from_ms(crate::platform::now_epoch_ms())
 }
 
+/// The certified v2 serving-engine cohort: dispatch turns whose event
+/// timestamp is at or after [`V2_ENGINE_CUTOFF`] (2026-12-05T00:00:00Z), when
+/// the current certified Qwen4-Strata engine went live. Headline performance
+/// metrics (decode / prefill throughput, KV cache hit rate) are quoted from
+/// this cohort only, so a legacy engine's timings can never dilute them; the
+/// lifetime cumulative fields on [`Stats`] remain the volume/economics ledger.
+/// Present only when at least one qualifying session exists.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct V2CohortStats {
+    /// Sessions contributing at least one certified v2 dispatch turn.
+    pub sessions: u64,
+    /// Certified v2 dispatch turns.
+    pub turns: u64,
+    /// All tokens observed on certified turns (prompt + completion).
+    pub tokens: u64,
+    /// Prompt tokens across certified turns.
+    pub prompt_tokens: u64,
+    /// Cache-hit prompt tokens across certified turns.
+    pub cached_tokens: u64,
+    /// KV cache hit rate in percent (cached / prompt; `None` when no prompt
+    /// tokens were reported).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_hit_pct: Option<f64>,
+    /// Token-weighted pure decode speed in tokens/second.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode_tps: Option<f64>,
+    /// 95th-percentile per-request decode speed (tokens/second) over
+    /// requests with at least [`V2_DECODE_P95_MIN_TOKENS`] decode tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode_p95_tps: Option<f64>,
+    /// Fastest observed per-request decode speed (tokens/second).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode_peak_tps: Option<f64>,
+    /// Uncached (fresh) prefill throughput in tokens/second.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefill_tps: Option<f64>,
+    /// Effective prefill throughput in tokens/second: ALL prompt tokens
+    /// served on certified turns (cache reads included) divided by engine
+    /// prompt seconds. This is an ingestion measure, not hardware prefill
+    /// speed — it climbs with cache hit rate.
+    #[serde(default)]
+    pub effective_prefill_tps: f64,
+    /// Median time-to-first-token in milliseconds over certified turns that
+    /// reported one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub median_ttft_ms: Option<f64>,
+}
+
+/// Start of the certified v2 serving-engine cohort (Qwen4-Strata): dispatch
+/// turns stamped at or after this instant contribute to [`V2CohortStats`].
+pub const V2_ENGINE_CUTOFF: &str = "2026-12-05T00:00:00.000Z";
+
+/// Minimum decode-token count for a per-request decode sample to count toward
+/// the cohort p95/peak rates (a tiny request cannot measure a steady rate).
+pub const V2_DECODE_P95_MIN_TOKENS: u64 = 64;
+
 /// Hall-of-Fame extremes across the scanned events: the single most
 /// notable values observed in the window. `None` means no event in the
 /// scanned set reported a finite value for that metric (never zero-filled,
@@ -224,14 +280,19 @@ pub struct Stats {
     /// Engine-measured fresh-prefill speed from the calibration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub headline_prefill_tps: Option<f64>,
-    /// Engine-reported fresh-prefill throughput in tokens/second
-    /// (`prompt_n / prompt_ms`; cache reads are excluded by the engine).
+    /// Engine-reported uncached prefill throughput in tokens/second
+    /// (`engine_prompt_tokens / engine_prompt_ms`; both terms exclude cache
+    /// reads, so this is fresh-prefill speed only — never contamination by
+    /// cache-hit tokens).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine_prefill_tps: Option<f64>,
     /// Mean engine-reported prefill time in milliseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avg_prefill_ms: Option<f64>,
-    /// Prompt tokens per second including cache reads (effective ingestion).
+    /// Effective ingestion rate in tokens/second: ALL prompt tokens (cache
+    /// reads included) divided by engine prefill time. A prefix-cache
+    /// ingestion measure, not a hardware prefill speed — `engine_prefill_tps`
+    /// is the fresh-token prefill metric.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effective_ingestion_tps: Option<f64>,
     /// Engine-reported prefill time summed over turns (ms).
@@ -274,6 +335,11 @@ pub struct Stats {
     /// (`castor stats --extremes`); `None` otherwise (omitted from JSON).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extremes: Option<ExtremesSummary>,
+    /// Certified v2 serving-engine cohort headline metrics (decode / prefill
+    /// throughput, KV cache hit rate). `Some` only when at least one session
+    /// reported certified v2 dispatch turns; `None` otherwise (omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v2_cohort: Option<V2CohortStats>,
     /// Accumulator for the duration average (not serialized).
     #[serde(skip)]
     duration_sum: u64,
@@ -348,6 +414,7 @@ impl Default for Stats {
             historical_sessions: 0,
             daily: None,
             extremes: None,
+            v2_cohort: None,
             duration_sum: 0,
             duration_count: 0,
             first_ms: None,
@@ -418,18 +485,9 @@ mod tests {
     /// Shared test fixtures for the submodule test modules: a fresh temp
     /// state directory (unique per process + invocation) and a writer that
     /// creates parent directories on demand.
-    pub(super) fn tmp_state() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "castor_tel_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    pub(super) fn tmp_state() -> (PathBuf, crate::platform::TempDirGuard) {
+        let guard = crate::platform::TempDirGuard::new("castor_tel");
+        (guard.path().to_path_buf(), guard)
     }
 
     pub(super) fn write(p: &Path, body: &str) {

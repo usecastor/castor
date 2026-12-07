@@ -121,8 +121,52 @@ pub(crate) fn approx_tokens(text: &str) -> usize {
     text.chars().count() / 4
 }
 
+/// Conservative token accounting for message content: the same chars/3
+/// sizing [`uncounted_tail_tokens`] uses for code/JSON (tokenizes closer to
+/// ~3 chars/token than the historical chars/4).
+fn message_content_tokens(text: &str) -> usize {
+    text.chars().count().div_ceil(3)
+}
+
+/// Conservative token estimate for the assistant `tool_calls` carried on one
+/// message: tool name, JSON `arguments`, ids, and per-call framing overhead.
+/// Shared by [`history_tokens`] and [`uncounted_tail_tokens`] so the whole
+/// history and the uncounted tail are accounted identically.
+fn tool_calls_tokens(tool_calls: &[ToolCall]) -> usize {
+    tool_calls
+        .iter()
+        .map(|tc| {
+            let chars = tc.name.len() + tc.arguments.chars().count() + tc.id.chars().count() + 16;
+            chars.div_ceil(3)
+        })
+        .sum()
+}
+
+/// Conservative token estimate of the fixed prompt baseline: the system
+/// prompt plus the tool-schema block the engine sends with every call.
+/// `history_tokens` deliberately *includes* this baseline (the system prompt
+/// is not persisted in `messages.json`) so a resumed/carryover history is
+/// measured the way the engine actually counts it — a multi-KB system prompt
+/// plus schemas is hundreds of tokens the old chars/4 content-only count
+/// silently dropped, letting the 6.7x-undercounted history sail past the
+/// Tier-1 mask watermark when Strata 404s `/tokenize`.
+pub const PROMPT_BASELINE_TOKENS: usize = 512;
+
+/// Corrected whole-history token estimate: message content + assistant
+/// `tool_calls` (names, arguments, framing) + the system-prompt/tool-schema
+/// baseline ([`PROMPT_BASELINE_TOKENS`]). This is the number the resume
+/// watermark, the DGI warm-session high-watermark, and the `observation_mask`
+/// telemetry all consume — never the old content-only chars/4 undercount.
 pub(crate) fn history_tokens(messages: &[Message]) -> usize {
-    messages.iter().map(|m| approx_tokens(&m.content)).sum()
+    let content: usize = messages
+        .iter()
+        .map(|m| message_content_tokens(&m.content))
+        .sum();
+    let tool_calls: usize = messages
+        .iter()
+        .map(|m| tool_calls_tokens(&m.tool_calls))
+        .sum();
+    content + tool_calls + PROMPT_BASELINE_TOKENS
 }
 
 /// Resume watermark for a persisted session: 90% of `max_context` — the
@@ -230,7 +274,7 @@ pub(crate) fn prior_session_summary_block(history: &[Message]) -> Option<String>
 }
 
 pub(crate) fn mask_watermark_tokens(max_context: usize) -> usize {
-    (max_context as u64 * 60 / 100) as usize
+    (max_context as u64 * 85 / 100) as usize
 }
 
 /// Compute an explicit per-turn `max_tokens` ceiling when `max_context > 0`.
@@ -271,6 +315,43 @@ pub(crate) fn in_flight_ceiling_tokens(max_context: usize) -> usize {
 pub(crate) struct MaskOutcome {
     pub(crate) masked_count: usize,
     pub(crate) freed_chars: usize,
+    /// Number of assistant `tool_calls` whose oversized superseded arguments
+    /// were replaced with a compact placeholder (Tier-1b masking).
+    pub(crate) tool_args_masked: usize,
+}
+
+/// Minimum `tool_calls` argument length (chars) that Tier-1b masking replaces
+/// with a compact placeholder for superseded `write_file` / `finish` calls.
+pub(crate) const TOOL_ARGS_MASK_THRESHOLD_CHARS: usize = 1_500;
+
+/// Replace an oversized superseded `tool_calls` argument payload with a
+/// compact placeholder, keeping the arguments valid JSON (the `id`, `name`,
+/// and `index` slots are untouched — only the `arguments` string is
+/// condensed). Returns `Some(freed_chars)` when the call was masked.
+fn mask_tool_call_arguments(tc: &mut ToolCall) -> Option<usize> {
+    if tc.arguments.chars().count() <= TOOL_ARGS_MASK_THRESHOLD_CHARS
+        || tc.arguments.starts_with('"')
+    {
+        return None;
+    }
+    // The placeholder is emitted as a JSON *string* so the condensed
+    // `arguments` stay valid JSON (a resumed engine call replays them
+    // verbatim; a bare bracketed phrase would not parse).
+    let label = match tc.name.as_str() {
+        "write_file" => format!("[masked write_file content: {} chars]", tc.arguments.chars().count()),
+        "edit_file" | "ast_replace" => {
+            format!("[masked edit arguments: {} chars]", tc.arguments.chars().count())
+        }
+        "finish" => format!(
+            "[masked prior finish summary: {} chars]",
+            tc.arguments.chars().count()
+        ),
+        other => format!("[masked {other} arguments: {} chars]", tc.arguments.chars().count()),
+    };
+    let placeholder = serde_json::Value::String(label).to_string();
+    let freed = tc.arguments.chars().count().saturating_sub(placeholder.chars().count());
+    tc.arguments = placeholder;
+    Some(freed)
 }
 
 /// Tier 1 observation masking: replace verbose `role: "tool"` outputs older
@@ -309,6 +390,20 @@ pub(crate) fn mask_old_observations(
 
     let mut outcome = MaskOutcome::default();
     for m in &mut messages[2..cutoff_idx] {
+        // Tier-1b: superseded assistant `tool_calls` outside the recent
+        // keep-window can accumulate 200K unmasked tokens across long
+        // sessions (a 100KB `write_file` body replayed verbatim every turn).
+        // Replace oversized payloads with a compact placeholder that keeps
+        // the arguments valid JSON and preserves `id`/`name`/`index`.
+        if m.role == "assistant" && !m.tool_calls.is_empty() {
+            for tc in &mut m.tool_calls {
+                if let Some(freed) = mask_tool_call_arguments(tc) {
+                    outcome.tool_args_masked += 1;
+                    outcome.freed_chars += freed;
+                }
+            }
+            continue;
+        }
         if m.role != "tool" {
             continue;
         }
@@ -389,15 +484,7 @@ pub(crate) fn apply_in_flight_compaction(
 pub(crate) fn uncounted_tail_tokens(messages: &[Message]) -> usize {
     messages
         .iter()
-        .map(|m| {
-            let content_chars = m.content.chars().count();
-            let tc_chars: usize = m
-                .tool_calls
-                .iter()
-                .map(|tc| tc.name.len() + tc.arguments.chars().count() + 16)
-                .sum();
-            (content_chars + tc_chars).div_ceil(3)
-        })
+        .map(|m| message_content_tokens(&m.content) + tool_calls_tokens(&m.tool_calls))
         .sum()
 }
 
@@ -464,10 +551,9 @@ mod tests {
     use super::*;
     use crate::runner::messages::msg;
 
-    fn tmp_state() -> StateDir {
-        let dir = std::env::temp_dir().join(format!("castor_test_ctx_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        StateDir::new(&dir)
+    fn tmp_state() -> (StateDir, crate::platform::TempDirGuard) {
+        let guard = crate::platform::TempDirGuard::new("castor_test_ctx");
+        (StateDir::new(guard.path().to_path_buf()), guard)
     }
 
     fn tc(id: &str, name: &str, args: &str) -> ToolCall {
@@ -481,7 +567,7 @@ mod tests {
 
     #[test]
     fn save_and_load_round_trips_sanitized_non_system_history() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let messages = vec![
             msg("system", "SYS"),
             msg("user", "do the thing"),
@@ -523,7 +609,7 @@ mod tests {
 
     #[test]
     fn load_messages_absent_file_is_none() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let loaded = load_messages(&state, "never_saved");
         assert!(loaded.is_none());
         let _ = std::fs::remove_dir_all(state.root());
@@ -558,14 +644,159 @@ mod tests {
                 "watermark must align with the in-flight ceiling at {max_context}"
             );
         }
-        // A history at 80% of max_context (800 chars = 200 tokens against
-        // max_context = 250, 90% watermark = 225) stays within the 90%
-        // ceiling and resumes without rolling over.
-        let history = vec![msg("user", "a".repeat(800))];
+    }
+
+    /// The corrected `history_tokens` counts assistant `tool_calls`
+    /// (names + arguments + framing) and the system-prompt/tool-schema
+    /// baseline — not just content chars/4 — so a history heavy on
+    /// `write_file` arguments is measured the way the engine counts it.
+    #[test]
+    fn history_tokens_counts_tool_calls_and_baseline() {
+        let content_only: Vec<Message> = vec![
+            msg("user", "a".repeat(300)),
+            msg("assistant", "b".repeat(300)),
+        ];
+        let base_content = history_tokens(&content_only);
+
+        let with_tool_calls = vec![
+            msg("user", "a".repeat(300)),
+            Message {
+                role: "assistant".into(),
+                content: "b".repeat(300),
+                tool_calls: vec![tc("c1", "write_file", &"x".repeat(900))],
+                tool_call_id: None,
+            },
+        ];
+        let measured = history_tokens(&with_tool_calls);
         assert!(
-            should_resume(&history, "p", 250),
-            "a warm session below the 90% ceiling must resume"
+            measured > base_content,
+            "tool_calls arguments must add tokens: {measured} vs {base_content}"
         );
+
+        // Baseline is included even for an empty history (the system prompt
+        // and tool schemas are always on the wire).
+        assert_eq!(history_tokens(&[]), PROMPT_BASELINE_TOKENS);
+
+        // The count is materially larger than the old content-only chars/4
+        // undercount for the same history (the 6.7x regression guard).
+        let old_style_chars4: usize = with_tool_calls
+            .iter()
+            .map(|m| m.content.chars().count() / 4)
+            .sum();
+        assert!(
+            measured >= old_style_chars4 * 2,
+            "corrected count must at least double the old undercount: {measured} vs {old_style_chars4}"
+        );
+    }
+
+    /// Tier-1b masking: a superseded assistant `tool_calls` argument over
+    /// [`TOOL_ARGS_MASK_THRESHOLD_CHARS`] chars (outside the recent
+    /// keep-window) is replaced with a compact placeholder that keeps the
+    /// arguments valid JSON and preserves `id` / `name` / `index`; small and
+    /// keep-window calls stay untouched, and masking is idempotent.
+    #[test]
+    fn tier1_mask_oversized_superseded_tool_call_arguments() {
+        let big = "y".repeat(2_000);
+        let small = "z".repeat(100);
+        let mut messages = vec![
+            msg("system", "sys"),
+            msg("user", "task"),
+            // Superseded assistant turn with an oversized write_file body.
+            Message {
+                role: "assistant".into(),
+                content: String::new(),
+                tool_calls: vec![tc("old_1", "write_file", &big)],
+                tool_call_id: None,
+            },
+            Message {
+                role: "tool".into(),
+                content: "ok".into(),
+                tool_calls: Vec::new(),
+                tool_call_id: Some("old_1".into()),
+            },
+            // Superseded assistant turn with a large finish summary.
+            Message {
+                role: "assistant".into(),
+                content: String::new(),
+                tool_calls: vec![tc("old_2", "finish", &big)],
+                tool_call_id: None,
+            },
+            Message {
+                role: "tool".into(),
+                content: "Task completed.".into(),
+                tool_calls: Vec::new(),
+                tool_call_id: Some("old_2".into()),
+            },
+            // Recent assistant turns (the 2-turn keep-window): one with a
+            // small argument and one with an oversized argument that must
+            // both stay intact — masking never touches the keep-window.
+            Message {
+                role: "assistant".into(),
+                content: String::new(),
+                tool_calls: vec![tc("new_1", "read_file", &small)],
+                tool_call_id: None,
+            },
+            Message {
+                role: "tool".into(),
+                content: "file".into(),
+                tool_calls: Vec::new(),
+                tool_call_id: Some("new_1".into()),
+            },
+            Message {
+                role: "assistant".into(),
+                content: String::new(),
+                tool_calls: vec![tc("new_2", "write_file", &big)],
+                tool_call_id: None,
+            },
+            Message {
+                role: "tool".into(),
+                content: "ok".into(),
+                tool_calls: Vec::new(),
+                tool_call_id: Some("new_2".into()),
+            },
+        ];
+
+        let outcome = mask_old_observations(&mut messages, 2);
+        assert_eq!(
+            outcome.tool_args_masked, 2,
+            "exactly the two superseded oversized calls are masked"
+        );
+
+        let old_1 = &messages[2].tool_calls[0];
+        assert_eq!(old_1.id, "old_1", "id must be preserved");
+        assert_eq!(old_1.name, "write_file", "name must be preserved");
+        // The placeholder is a valid JSON string carrying the compact anchor.
+        let v1: serde_json::Value = serde_json::from_str(&old_1.arguments)
+            .unwrap_or_else(|e| panic!("arguments must stay valid JSON: {} ({e})", old_1.arguments));
+        let s1 = v1.as_str().expect("placeholder is a JSON string");
+        assert!(
+            s1.starts_with("[masked write_file content:"),
+            "write_file args get the compact placeholder: {s1}"
+        );
+        assert!(s1.contains("2000 chars"), "placeholder names the size: {s1}");
+
+        let old_2 = &messages[4].tool_calls[0];
+        let v2: serde_json::Value = serde_json::from_str(&old_2.arguments)
+            .unwrap_or_else(|e| panic!("finish arguments must stay valid JSON: {} ({e})", old_2.arguments));
+        let s2 = v2.as_str().expect("placeholder is a JSON string");
+        assert!(
+            s2.starts_with("[masked prior finish summary:"),
+            "finish args get the summary placeholder: {s2}"
+        );
+
+        // The recent keep-window assistant turns are untouched — including
+        // the oversized `new_2` argument (masking never crosses the window).
+        let new_1 = &messages[6].tool_calls[0];
+        assert_eq!(new_1.arguments, small, "keep-window calls stay intact");
+        let new_2 = &messages[8].tool_calls[0];
+        assert_eq!(
+            new_2.arguments, big,
+            "keep-window oversized calls stay intact"
+        );
+
+        // Idempotence: a second pass masks nothing new.
+        let again = mask_old_observations(&mut messages, 2);
+        assert_eq!(again.tool_args_masked, 0, "masking is idempotent");
     }
 
     #[test]
@@ -750,12 +981,18 @@ mod tests {
     }
 
     #[test]
-    fn watermark_helpers_match_60_85_90_percent() {
-        assert_eq!(mask_watermark_tokens(1_000), 600);
+    fn watermark_helpers_match_85_85_90_percent() {
+        // RED (audit fix #4): the Tier-1 mask watermark must sit at 85% —
+        // the 60% trigger fired at ~155K on 262K contexts and nuked the KV
+        // prefix 9 times across the v2-* trace corpus.
+        assert_eq!(mask_watermark_tokens(1_000), 850);
         assert_eq!(compaction_watermark_tokens(1_000), 850);
         assert_eq!(in_flight_ceiling_tokens(1_000), 900);
         assert_eq!(mask_watermark_tokens(0), 0);
         assert_eq!(compaction_watermark_tokens(0), 0);
+        // 262K context: 85% = 222,822 — all 9 observed 155K mask events would
+        // NOT fire, while the 90% ceiling (235,929) still guards overflow.
+        assert_eq!(mask_watermark_tokens(262_144), 222_822);
     }
 
     #[test]

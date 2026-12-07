@@ -1,7 +1,7 @@
 {
   "name": "mcp-castor",
-  "version": "1.6.0",
-  "description": "Universal Cloud-to-Local Agent Bridge & MCP Microkernel in Rust. Offload token-heavy code execution, testing, and file operations to any local LLM (Ollama, vLLM, LM Studio) at $0 cost.",
+  "version": "2.0.0",
+  "description": "Local-first agent microkernel and MCP bridge in Rust. Offload token-heavy code execution, testing, and file operations to any OpenAI-compatible local engine (llama.cpp, llamAmpere, Strata, vLLM, SGLang; Qwen4-35B-A3B on a single RTX 3090).",
   "type": "module",
   "bin": {
     "castor": "bin/castor.js",
@@ -28,11 +28,14 @@
     "agent-harness",
     "rust",
     "pair-programming",
-    "ollama",
+    "llama-cpp",
+    "llamampere",
+    "strata",
     "vllm",
-    "lm-studio",
+    "sglang",
     "local-llm",
     "qwen",
+    "qwen4",
     "claude-code",
     "antigravity"
   ],

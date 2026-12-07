@@ -6,7 +6,7 @@
 //!
 //! Capability gates: the default build exposes a lean 8-tool *workspace*
 //! surface (file I/O, search, shell, web). `ast` adds structural AST surgery
-//! (`ast_search` / `ast_replace`) and `paper` adds OpenAlex `paper_lookup`.
+//! (`ast_search` / `ast_replace`).
 //! On top of those, every build advertises the `finish` **control-flow**
 //! termination tool ([`FINISH_TOOL_NAME`]): it is not a workspace tool — the
 //! session runner intercepts it in Phase 4 to resolve the terminal outcome —
@@ -18,8 +18,6 @@ pub mod extensions;
 pub mod fs;
 #[cfg(feature = "ast")]
 pub mod graph;
-#[cfg(feature = "paper")]
-pub mod paper;
 pub mod sandbox;
 pub mod shell;
 pub mod web;
@@ -32,11 +30,22 @@ use serde_json::{Value, json};
 
 use self::extensions::ExtensionBridge;
 use self::fs::FsExecutor;
-#[cfg(feature = "paper")]
-use self::paper::PaperClient;
 use self::web::WebClient;
 use crate::engine::ToolSchema;
 use crate::runner::{ToolError, ToolExecutor, ToolOutcome};
+
+/// Safe wall-clock bounds for a single `bash` tool call (1 s ..= 5 min).
+/// A `timeout_ms` above the cap would let one hung command pin an execution
+/// slot for half an hour; values below the floor are raised so a trivial
+/// command is never killed before it can spawn.
+pub const BASH_TIMEOUT_MS_MIN: u64 = 1_000;
+pub const BASH_TIMEOUT_MS_MAX: u64 = 300_000;
+
+/// Clamp a `bash` `timeout_ms` into [`BASH_TIMEOUT_MS_MIN`,
+/// [`BASH_TIMEOUT_MS_MAX`]].
+pub fn clamp_bash_timeout_ms(ms: u64) -> u64 {
+    ms.clamp(BASH_TIMEOUT_MS_MIN, BASH_TIMEOUT_MS_MAX)
+}
 
 /// The explicit termination tool name.
 ///
@@ -59,8 +68,6 @@ pub struct CompositeExecutor {
     cwd: Option<PathBuf>,
     fs: FsExecutor,
     web: WebClient,
-    #[cfg(feature = "paper")]
-    paper: PaperClient,
     brave_api_key: Option<String>,
     extensions: Option<ExtensionBridge>,
 }
@@ -71,20 +78,14 @@ impl CompositeExecutor {
         workspace_root: impl Into<PathBuf>,
         extensions: Option<ExtensionBridge>,
     ) -> Result<Self, fs::FsError> {
-        Self::with_config(workspace_root, None, None, None, None, extensions)
+        Self::with_config(workspace_root, None, None, extensions)
     }
 
     /// Create a new executor with explicit search configuration.
-    ///
-    /// The OpenAlex credentials (`openalex_email` / `openalex_api_key`) only
-    /// take effect when the `paper` feature is enabled; they are ignored
-    /// otherwise so the signature stays stable across feature sets.
     pub fn with_config(
         workspace_root: impl Into<PathBuf>,
         searxng_url: Option<String>,
         brave_api_key: Option<String>,
-        openalex_email: Option<String>,
-        openalex_api_key: Option<String>,
         extensions: Option<ExtensionBridge>,
     ) -> Result<Self, fs::FsError> {
         let root = crate::platform::to_host_path(workspace_root.into());
@@ -94,15 +95,11 @@ impl CompositeExecutor {
         let searx_base =
             searxng_url.or_else(|| crate::tools::web::DEFAULT_SEARXNG.map(str::to_string));
         let web = WebClient::with_base_urls(searx_base, None);
-        #[allow(unused_variables)]
-        let (paper_email, paper_key) = (openalex_email, openalex_api_key);
         Ok(Self {
             fs,
             workspace_root: root.clone(),
             cwd: None,
             web,
-            #[cfg(feature = "paper")]
-            paper: PaperClient::with_credentials(paper_email, paper_key),
             brave_api_key,
             extensions,
         })
@@ -115,10 +112,10 @@ impl CompositeExecutor {
     /// back to the workspace root — so an omitted `cwd` preserves the prior
     /// behavior exactly.
     ///
-    /// The value is canonicalized so a symlinked cwd (e.g. WSL's
-    /// `/home/apath -> /mnt/c/Users/apath`) and a differently-cased WSL
-    /// `/mnt/[a-z]` mount both compare consistently against the sandbox's
-    /// allowed roots and report a stable, printable path to the model.
+    /// The value is canonicalized so a symlinked cwd (e.g. a user-relocated
+    /// `/home/user -> /data/home`) and a differently-cased volume spelling
+    /// both compare consistently against the sandbox's allowed roots and
+    /// report a stable, printable path to the model.
     pub fn with_cwd(mut self, cwd: PathBuf) -> Self {
         let canonical = dunce::canonicalize(&cwd).unwrap_or_else(|_| cwd.clone());
         self.fs = self.fs.clone().with_base(Some(canonical.clone()));
@@ -129,13 +126,6 @@ impl CompositeExecutor {
     /// Set an explicit WebClient (useful for testing with mock base URLs).
     pub fn with_web_client(mut self, web: WebClient) -> Self {
         self.web = web;
-        self
-    }
-
-    /// Set an explicit PaperClient (useful for testing with mock base URLs).
-    #[cfg(feature = "paper")]
-    pub fn with_paper_client(mut self, paper: PaperClient) -> Self {
-        self.paper = paper;
         self
     }
 
@@ -163,8 +153,7 @@ impl CompositeExecutor {
 /// The default build exposes the lean 8-tool *workspace* surface
 /// (`read_file`, `write_file`, `edit_file`, `list_dir`, `search_code`,
 /// `bash`, `web_search`, `web_fetch`) followed by the `finish` control-flow
-/// termination tool. `ast` appends the structural AST surgery tools; `paper`
-/// appends OpenAlex `paper_lookup`.
+/// termination tool. `ast` appends the structural AST surgery tools.
 pub fn builtin_tool_schemas() -> Vec<ToolSchema> {
     // The `edit_file` and `write_file` descriptions depend on the `ast` feature gate:
     // with `ast`, writes pass an in-memory AST syntax gate before commit; without it,
@@ -179,13 +168,13 @@ pub fn builtin_tool_schemas() -> Vec<ToolSchema> {
     #[cfg(not(feature = "ast"))]
     const WRITE_FILE_DESC: &str = "Create or overwrite a file on disk (creates parent directories automatically). Prefer edit_file for surgical changes to existing files.";
 
-    // `mut` is needed only for the feature-gated `push` blocks below (`ast`,
-    // `paper`); allow the warning on builds where both are off.
+    // `mut` is needed only for the feature-gated `push` block below (`ast`);
+    // allow the warning on builds where it is off.
     #[allow(unused_mut)]
     let mut schemas = vec![
         ToolSchema {
             name: "read_file".to_string(),
-            description: "Read a file from disk (whole file or 1-based line range; omitting end_line reads up to the default ceiling of 300 lines). Natively extracts text from PDFs and loads images (.png, .jpg, .webp, .gif, .bmp) for visual inspection. Prefer targeted line ranges, ast_search, or search_code over broad whole-file reads or repeated small reads on the same file.".to_string(),
+            description: "Read a file from disk (whole file or 1-based line range; omitting end_line reads up to the default ceiling of 300 lines). Output is byte-budgeted: a long window is cleanly truncated (~10 KiB of numbered lines plus an outline of the unread tail) so it never spills to disk. Natively extracts text from PDFs and loads images (.png, .jpg, .webp, .gif, .bmp) for visual inspection. Prefer targeted line ranges, ast_search, or search_code over broad whole-file reads or repeated small reads on the same file.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -249,12 +238,15 @@ pub fn builtin_tool_schemas() -> Vec<ToolSchema> {
         },
         ToolSchema {
             name: "bash".to_string(),
-            description: "Execute a shell command with process-group isolation and safety validation. Use for builds, test suites, linters, git operations (status/diff/log/commit), Python execution, and external CLIs (e.g. cargo, gh); Do NOT use bash for reading files, text search, or directory listing where native tools exist. Do NOT use it to re-run a file or path operation that a dedicated tool refused: tool denials are binding sandbox decisions, so report the constraint to the Lead Architect / user instead of working around it.".to_string(),
+            // Canonical description from the contract registry
+            // (`crate::contracts::local`): single source of truth for the
+            // shell boundary clause.
+            description: crate::contracts::local::BASH_TOOL_DESCRIPTION.to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "command": { "type": "string", "description": "Shell command line to execute" },
-                    "timeout_ms": { "type": "integer", "description": "Execution timeout in milliseconds (default: 30000)" }
+                    "timeout_ms": { "type": "integer", "description": "Execution timeout in milliseconds (default: 30000; clamped into 1000..=300000)" }
                 },
                 "required": ["command"]
             }),
@@ -329,22 +321,6 @@ pub fn builtin_tool_schemas() -> Vec<ToolSchema> {
         });
     }
 
-    #[cfg(feature = "paper")]
-    {
-        schemas.push(ToolSchema {
-            name: "paper_lookup".to_string(),
-            description: "Search peer-reviewed academic literature via OpenAlex (250M+ works) by query, DOI, OpenAlex ID, or arXiv ID. Returns verified titles, authors, affiliations, citations, abstracts, and Open Access PDF links.".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "query": { "type": "string", "description": "Paper title, keyword, DOI (e.g. '10.1109/...'), or OpenAlex work ID" },
-                    "num_results": { "type": "integer", "description": "Number of results to return (default: 3, max: 10)" }
-                },
-                "required": ["query"]
-            }),
-        });
-    }
-
     schemas
 }
 
@@ -369,11 +345,13 @@ impl ToolExecutor for CompositeExecutor {
                     .or(args.get("cmd"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
+                // Clamp into safe bounds so a single hung command can never
+                // pin an execution slot for 30 minutes.
                 let timeout_ms = args
                     .get("timeout_ms")
                     .and_then(|v| v.as_u64())
                     .unwrap_or(30_000);
-                let timeout = Duration::from_millis(timeout_ms);
+                let timeout = Duration::from_millis(clamp_bash_timeout_ms(timeout_ms));
 
                 // The active task cwd (canonicalized by `with_cwd`) is the
                 // child's working directory when set; an unset cwd falls back
@@ -411,70 +389,113 @@ impl ToolExecutor for CompositeExecutor {
                 }
             }
 
-            // AST tools (feature-gated)
+            // AST tools (feature-gated). Tree-sitter parsing is CPU-bound
+            // synchronous work, so it runs on the blocking pool
+            // (`tokio::task::spawn_blocking`) to keep the reactor free.
             #[cfg(feature = "ast")]
             "ast_search" => {
-                let pattern = args.get("pattern").and_then(|v| v.as_str()).unwrap_or("");
-                let lang = args.get("lang").and_then(|v| v.as_str()).unwrap_or("");
-                let path = args.get("path").and_then(|v| v.as_str());
-                match ast::ast_search(&self.workspace_root, pattern, lang, path) {
-                    Ok(matches) => {
+                let pattern = args.get("pattern").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let lang = args.get("lang").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let path = args.get("path").and_then(|v| v.as_str()).map(str::to_string);
+                let root = self.workspace_root.clone();
+                let search = tokio::task::spawn_blocking(move || {
+                    ast::ast_search(&root, &pattern, &lang, path.as_deref())
+                })
+                .await;
+                match search {
+                    Ok(Ok(matches)) => {
                         if matches.is_empty() {
                             Ok(ToolOutcome {
                                 text: "No matches found.".to_string(),
                             })
                         } else {
                             const MAX_AST_MATCH_CHARS: usize = 500;
-                            let lines: Vec<String> = matches
-                                .into_iter()
-                                .map(|m| {
-                                    let text = m.text.trim();
-                                    let snippet = if text.chars().count() > MAX_AST_MATCH_CHARS {
-                                        let mut s: String =
-                                            text.chars().take(MAX_AST_MATCH_CHARS).collect();
-                                        s.push_str(" ... [truncated]");
-                                        s
-                                    } else {
-                                        text.to_string()
-                                    };
-                                    format!("{}:{}: {}", m.file, m.line, snippet)
-                                })
-                                .collect();
+                            let mut lines: Vec<String> = Vec::new();
+                            let mut truncation_notice: Option<String> = None;
+                            for m in matches {
+                                // Sentinel entry appended by `ast_search` when
+                                // the MAX_MATCHES cap was hit: render it as an
+                                // explicit truncation notice instead of a match.
+                                if m.file == ast::TRUNCATED_NOTICE_FILE {
+                                    truncation_notice = Some(format!(
+                                        "[truncated: {} more match(es) not shown; narrow the pattern or path]",
+                                        m.line
+                                    ));
+                                    continue;
+                                }
+                                let text = m.text.trim();
+                                let snippet = if text.chars().count() > MAX_AST_MATCH_CHARS {
+                                    let mut s: String =
+                                        text.chars().take(MAX_AST_MATCH_CHARS).collect();
+                                    s.push_str(" ... [truncated]");
+                                    s
+                                } else {
+                                    text.to_string()
+                                };
+                                lines.push(format!("{}:{}: {}", m.file, m.line, snippet));
+                            }
+                            if let Some(notice) = truncation_notice {
+                                lines.push(notice);
+                            }
                             Ok(ToolOutcome {
                                 text: lines.join("\n"),
                             })
                         }
                     }
-                    Err(e) => Err(ToolError::Execute {
+                    Ok(Err(e)) => Err(ToolError::Execute {
                         name: name.to_string(),
                         message: e.to_string(),
+                    }),
+                    // `spawn_blocking` panicked (or the runtime shut down
+                    // mid-search); surface it as an execute error rather
+                    // than swallowing it.
+                    Err(join_err) => Err(ToolError::Execute {
+                        name: name.to_string(),
+                        message: format!("ast_search task failed: {join_err}"),
                     }),
                 }
             }
 
             #[cfg(feature = "ast")]
             "ast_replace" => {
-                let pattern = args.get("pattern").and_then(|v| v.as_str()).unwrap_or("");
+                let pattern = args.get("pattern").and_then(|v| v.as_str()).unwrap_or("").to_string();
                 let replacement = args
                     .get("replacement")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                let lang = args.get("lang").and_then(|v| v.as_str()).unwrap_or("");
-                let path = args.get("path").and_then(|v| v.as_str());
-
-                match ast::ast_replace(&self.workspace_root, pattern, replacement, lang, path) {
-                    Ok(summary) => Ok(ToolOutcome {
-                        text: format!(
+                    .unwrap_or("")
+                    .to_string();
+                let lang = args.get("lang").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let path = args.get("path").and_then(|v| v.as_str()).map(str::to_string);
+                let root = self.workspace_root.clone();
+                let replace = tokio::task::spawn_blocking(move || {
+                    ast::ast_replace(&root, &pattern, &replacement, &lang, path.as_deref())
+                })
+                .await;
+                match replace {
+                    Ok(Ok(summary)) => {
+                        let mut text = format!(
                             "Replaced {} occurrence(s) across {} file(s) (applied: {}, rolled back: {}).",
                             summary.replacements,
                             summary.files_applied,
                             summary.applied.len(),
                             summary.rolled_back.len()
-                        ),
-                    }),
-                    Err(e) => Err(ToolError::Execute {
+                        );
+                        // Surface per-file IO/parse errors instead of hiding them.
+                        for err in &summary.errors {
+                            text.push_str(&format!("\n[error] {err}"));
+                        }
+                        Ok(ToolOutcome { text })
+                    }
+                    Ok(Err(e)) => Err(ToolError::Execute {
                         name: name.to_string(),
                         message: e.to_string(),
+                    }),
+                    // `spawn_blocking` panicked (or the runtime shut down
+                    // mid-replace); surface it as an execute error rather
+                    // than swallowing it.
+                    Err(join_err) => Err(ToolError::Execute {
+                        name: name.to_string(),
+                        message: format!("ast_replace task failed: {join_err}"),
                     }),
                 }
             }
@@ -535,36 +556,6 @@ impl ToolExecutor for CompositeExecutor {
                 }
             }
 
-            #[cfg(feature = "paper")]
-            "paper_lookup" => {
-                let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
-                let limit = args
-                    .get("num_results")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(3) as usize;
-                match self.paper.lookup(query, limit).await {
-                    Ok(papers) => {
-                        if papers.is_empty() {
-                            Ok(ToolOutcome {
-                                text: "No academic papers found matching query.".to_string(),
-                            })
-                        } else {
-                            let formatted = papers
-                                .iter()
-                                .enumerate()
-                                .map(|(i, p)| format!("{}. {}", i + 1, p.format_display()))
-                                .collect::<Vec<_>>()
-                                .join("\n\n---\n\n");
-                            Ok(ToolOutcome { text: formatted })
-                        }
-                    }
-                    Err(e) => Err(ToolError::Execute {
-                        name: name.to_string(),
-                        message: e.to_string(),
-                    }),
-                }
-            }
-
             // Explicit termination: a control-flow tool, never a workspace
             // action. Normal sessions intercept `finish` in
             // `crate::runner::session` Phase 4, so this arm is a safe fallback
@@ -600,18 +591,9 @@ impl ToolExecutor for CompositeExecutor {
 mod tests {
     use super::*;
 
-    fn temp_workspace() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "castor_tools_test_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    fn temp_workspace() -> (PathBuf, crate::platform::TempDirGuard) {
+        let guard = crate::platform::TempDirGuard::new("castor_tools_test");
+        (guard.path().to_path_buf(), guard)
     }
 
     /// The `bash` tool schema must carry the boundary clause: the shell is for
@@ -647,7 +629,7 @@ mod tests {
     /// the subdirectory that actually holds the file.
     #[tokio::test]
     async fn with_cwd_rebases_relative_reads() {
-        let ws = temp_workspace();
+        let (ws, _guard) = temp_workspace();
         let sub = ws.join("sub");
         std::fs::create_dir_all(&sub).unwrap();
         std::fs::write(sub.join("marker.txt"), "hello-cwd\n").unwrap();
@@ -682,11 +664,11 @@ mod tests {
 
     #[tokio::test]
     async fn composite_executor_executes_fs_and_bash() {
-        let ws = temp_workspace();
+        let (ws, _guard) = temp_workspace();
         let executor = CompositeExecutor::new(&ws, None).expect("failed to create executor");
 
         // Check schemas list (feature-aware: 9 base (8 workspace + `finish`
-        // control-flow tool), +2 under `ast`, +1 under `paper`).
+        // control-flow tool), +2 under `ast`).
         let schemas = executor.tool_schemas();
         let expected =
             9 + {
@@ -695,15 +677,6 @@ mod tests {
                     2
                 }
                 #[cfg(not(feature = "ast"))]
-                {
-                    0
-                }
-            } + {
-                #[cfg(feature = "paper")]
-                {
-                    1
-                }
-                #[cfg(not(feature = "paper"))]
                 {
                     0
                 }
@@ -716,8 +689,6 @@ mod tests {
         assert!(names.contains(&FINISH_TOOL_NAME));
         #[cfg(feature = "ast")]
         assert!(names.contains(&"ast_search"));
-        #[cfg(feature = "paper")]
-        assert!(names.contains(&"paper_lookup"));
 
         // Write a file
         let write_res = executor
@@ -801,7 +772,7 @@ mod tests {
     #[cfg(feature = "ast")]
     #[tokio::test]
     async fn ast_search_truncates_per_match_at_500_chars() {
-        let ws = temp_workspace();
+        let (ws, _guard) = temp_workspace();
         let long_body = "x".repeat(700);
         std::fs::write(
             ws.join("long.rs"),

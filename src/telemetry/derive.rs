@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use serde_json::Value;
 
-use super::StatsOptions;
+use super::{V2_ENGINE_CUTOFF, V2_DECODE_P95_MIN_TOKENS, StatsOptions};
 use super::rollup::{CachedSession, SessionRollup, add_session_to_rollup};
 
 /// Per-UTC-day event aggregates for one session (the per-session half of a
@@ -81,6 +81,32 @@ pub(super) struct SessionAgg {
     pub(super) max_prompt_tokens: u64,
     #[serde(default)]
     pub(super) max_reasoning_tokens: u64,
+    /// Certified v2 cohort turns: dispatch turns stamped at or after
+    /// [`super::V2_ENGINE_CUTOFF`]. Zero for pre-cutoff ledgers.
+    #[serde(default)]
+    pub(super) v2_turns: u64,
+    #[serde(default)]
+    pub(super) v2_prompt_tokens: u64,
+    #[serde(default)]
+    pub(super) v2_cached_tokens: u64,
+    #[serde(default)]
+    pub(super) v2_completion_tokens: u64,
+    /// Engine-fresh (uncached) prompt tokens on certified v2 turns.
+    #[serde(default)]
+    pub(super) v2_engine_prompt_tokens: u64,
+    #[serde(default)]
+    pub(super) v2_engine_prompt_ms: f64,
+    #[serde(default)]
+    pub(super) v2_engine_decode_tokens: u64,
+    #[serde(default)]
+    pub(super) v2_engine_decode_ms: f64,
+    /// Per-request decode rates (tokens/s) on certified v2 turns with at
+    /// least [`super::V2_DECODE_P95_MIN_TOKENS`] decode tokens.
+    #[serde(default)]
+    pub(super) v2_decode_rates: Vec<f64>,
+    /// Engine-reported TTFT (ms) on certified v2 turns.
+    #[serde(default)]
+    pub(super) v2_ttfts: Vec<f64>,
 }
 
 #[derive(Deserialize)]
@@ -109,6 +135,7 @@ struct FastEvent<'a> {
     engine_prompt_ms: Option<f64>,
     engine_decode_tokens: Option<u64>,
     engine_decode_ms: Option<f64>,
+    ttft_ms: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -139,6 +166,7 @@ struct FastMetrics {
     engine_prompt_ms: Option<f64>,
     engine_decode_tokens: Option<u64>,
     engine_decode_ms: Option<f64>,
+    ttft_ms: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -146,20 +174,23 @@ struct FastPromptDetails {
     cached_tokens: Option<u64>,
 }
 
+type EngineTimings = (Option<u64>, Option<f64>, Option<u64>, Option<f64>, Option<f64>);
+
 impl<'a> FastEvent<'a> {
     /// Engine-reported timing block:
-    /// `(prompt_tokens, prompt_ms, decode_tokens, decode_ms)`.
+    /// `(prompt_tokens, prompt_ms, decode_tokens, decode_ms, ttft_ms)`.
     ///
     /// Only values the serving engine published are returned; a turn without
     /// them contributes nothing, so client wall clock never becomes a hardware
     /// metric.
-    fn engine(&self) -> (Option<u64>, Option<f64>, Option<u64>, Option<f64>) {
+    fn engine(&self) -> EngineTimings {
         if let Some(m) = &self.metrics {
             (
                 m.engine_prompt_tokens,
                 m.engine_prompt_ms,
                 m.engine_decode_tokens,
                 m.engine_decode_ms,
+                m.ttft_ms,
             )
         } else {
             (
@@ -167,6 +198,7 @@ impl<'a> FastEvent<'a> {
                 self.engine_prompt_ms,
                 self.engine_decode_tokens,
                 self.engine_decode_ms,
+                self.ttft_ms,
             )
         }
     }
@@ -230,6 +262,16 @@ pub(super) struct FastTask<'a> {
     pub(super) created_at: Option<u64>,
 }
 
+/// [`super::V2_ENGINE_CUTOFF`] parsed once into epoch milliseconds for the
+/// per-turn cohort test. The constant is a literal RFC-3339 stamp, so the
+/// parse cannot fail; a defensive fallback keeps the cohort empty rather
+/// than promoting pre-cutoff turns.
+fn v2_cutoff_ms() -> i128 {
+    chrono::DateTime::parse_from_rfc3339(V2_ENGINE_CUTOFF)
+        .map(|dt| dt.timestamp_millis() as i128)
+        .unwrap_or(i128::MAX)
+}
+
 /// Format an epoch-millisecond instant as a UTC civil date string
 /// (`YYYY-MM-DD`). All calendar math is delegated to `chrono` (`DateTime` is
 /// UTC by construction).
@@ -272,6 +314,7 @@ pub(super) fn parse_session_events(raw: &str, since: Option<i128>) -> Option<Ses
     let mut agg = SessionAgg::default();
     let mut any = false;
     let mut last_dispatch_ms: Option<i128> = None;
+    let cutoff_ms = v2_cutoff_ms();
 
     for line in raw.lines() {
         let line = line.trim();
@@ -341,7 +384,7 @@ pub(super) fn parse_session_events(raw: &str, since: Option<i128>) -> Option<Ses
                 if let Some(now) = ms {
                     last_dispatch_ms = Some(now);
                 }
-                let (ep, ep_ms, ed, ed_ms) = ev.engine();
+                let (ep, ep_ms, ed, ed_ms, ttft_ms) = ev.engine();
                 // Tokens and time must arrive together: a duration without a
                 // token count would poison the token-weighted rate.
                 if let (Some(n), Some(ms)) = (ep, ep_ms.filter(|x| x.is_finite() && *x > 0.0)) {
@@ -352,6 +395,30 @@ pub(super) fn parse_session_events(raw: &str, since: Option<i128>) -> Option<Ses
                 if let (Some(n), Some(ms)) = (ed, ed_ms.filter(|x| x.is_finite() && *x > 0.0)) {
                     agg.engine_decode_tokens += n;
                     agg.engine_decode_ms += ms;
+                }
+
+                // Certified v2 cohort capture: only dispatch turns stamped at
+                // or after the cutoff count (an untimestamped turn cannot be
+                // proven inside the cohort window).
+                if ms.is_some_and(|t| t >= cutoff_ms) {
+                    agg.v2_turns += 1;
+                    agg.v2_prompt_tokens += p;
+                    agg.v2_cached_tokens += cached.unwrap_or(0);
+                    agg.v2_completion_tokens += comp;
+                    if let (Some(n), Some(t)) = (ep, ep_ms.filter(|x| x.is_finite() && *x > 0.0)) {
+                        agg.v2_engine_prompt_tokens += n;
+                        agg.v2_engine_prompt_ms += t;
+                    }
+                    if let (Some(n), Some(t)) = (ed, ed_ms.filter(|x| x.is_finite() && *x > 0.0)) {
+                        agg.v2_engine_decode_tokens += n;
+                        agg.v2_engine_decode_ms += t;
+                        if n >= V2_DECODE_P95_MIN_TOKENS {
+                            agg.v2_decode_rates.push(n as f64 / (t / 1000.0));
+                        }
+                    }
+                    if let Some(t) = ttft_ms.filter(|x| x.is_finite() && *x > 0.0) {
+                        agg.v2_ttfts.push(t);
+                    }
                 }
 
                 if let Some(day) = day {
@@ -645,6 +712,42 @@ mod tests {
         assert_eq!(parse_timestamp_ms(&json!("not a date")), None);
         assert_eq!(parse_timestamp_ms(&json!(null)), None);
         assert_eq!(parse_timestamp_ms(&json!(true)), None);
+    }
+
+    /// Certified v2 cohort capture: only dispatch turns stamped at or after
+    /// `V2_ENGINE_CUTOFF` (2026-12-05T00:00:00Z) contribute to the `v2_*`
+    /// accumulators. An untimestamped dispatch can never enter the cohort.
+    #[test]
+    fn v2_cohort_captures_only_post_cutoff_dispatches() {
+        let ledger = concat!(
+            // Pre-cutoff: excluded from the cohort (but still lifetime).
+            "{\"type\":\"dispatch\",\"turn\":1,\"timestamp\":\"2026-12-04T23:59:59.000Z\",\"metrics\":{\"prompt_tokens\":1000,\"cached_tokens\":900,\"completion_tokens\":100,\"engine_prompt_tokens\":100,\"engine_prompt_ms\":10.0,\"engine_decode_tokens\":500,\"engine_decode_ms\":1000.0}}\n",
+            // Post-cutoff, with engine timings and TTFT.
+            "{\"type\":\"dispatch\",\"turn\":2,\"timestamp\":\"2026-12-05T00:00:00.000Z\",\"metrics\":{\"prompt_tokens\":2000,\"cached_tokens\":1800,\"completion_tokens\":200,\"engine_prompt_tokens\":200,\"engine_prompt_ms\":100.0,\"engine_decode_tokens\":1000,\"engine_decode_ms\":5000.0,\"ttft_ms\":100.0}}\n",
+            // Post-cutoff but a tiny decode request: counted, yet excluded
+            // from the per-request decode-rate samples (< 64 tokens).
+            "{\"type\":\"dispatch\",\"turn\":3,\"timestamp\":\"2026-12-06T12:00:00.000Z\",\"metrics\":{\"prompt_tokens\":100,\"cached_tokens\":0,\"completion_tokens\":30,\"engine_prompt_tokens\":100,\"engine_prompt_ms\":10.0,\"engine_decode_tokens\":30,\"engine_decode_ms\":300.0,\"ttft_ms\":300.0}}\n",
+            // Post-cutoff but untimestamped engine block on an untimestamped
+            // turn: cannot enter the cohort window.
+            "{\"type\":\"dispatch\",\"turn\":4,\"metrics\":{\"prompt_tokens\":777,\"engine_decode_tokens\":999,\"engine_decode_ms\":100.0}}\n",
+        );
+        let agg = parse_session_events(ledger, None).expect("ledger parses");
+        // Lifetime accumulators keep every turn.
+        assert_eq!(agg.turns, 4);
+        assert_eq!(agg.engine_decode_tokens, 500 + 1000 + 30 + 999);
+        // Cohort: only turns 2 and 3.
+        assert_eq!(agg.v2_turns, 2);
+        assert_eq!(agg.v2_prompt_tokens, 2100);
+        assert_eq!(agg.v2_cached_tokens, 1800);
+        assert_eq!(agg.v2_completion_tokens, 230);
+        assert_eq!(agg.v2_engine_prompt_tokens, 300);
+        assert_eq!(agg.v2_engine_prompt_ms, 110.0);
+        assert_eq!(agg.v2_engine_decode_tokens, 1030);
+        assert_eq!(agg.v2_engine_decode_ms, 5300.0);
+        // Only the 1000-token request qualifies for the rate sample (>= 64).
+        assert_eq!(agg.v2_decode_rates.len(), 1);
+        assert!((agg.v2_decode_rates[0] - 200.0).abs() < 1e-9);
+        assert_eq!(agg.v2_ttfts, vec![100.0, 300.0]);
     }
 
     /// `utc_day` renders an epoch-millis instant as its UTC civil date,

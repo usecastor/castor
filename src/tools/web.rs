@@ -1,20 +1,30 @@
 //! Web search and document fetching.
 //!
-//! `web_search` runs a strict provider chain:
-//!   1. SearXNG JSON API (only when `searxng_url` is configured). If it is
-//!      configured but unreachable / returns an HTTP error, we surface a
-//!      *typed, actionable* error naming what to set or run — we do NOT
-//!      silently fall through to another provider.
+//! `web_search` runs the SearXNG → Brave provider chain:
+//!   1. SearXNG JSON API (only when `searxng_url` is configured).
 //!   2. Brave Search API (only when `brave_api_key` is configured).
 //!
-//! If neither is configured, a typed, actionable `SearxngNotConfiguredError`
-//! is returned.
+//! When SearXNG is configured but empty or unreachable *and* a Brave key is
+//! configured, the query transparently falls back to Brave. When SearXNG is
+//! configured but fails and no Brave key exists, a *typed, actionable* error
+//! naming what to set or run is surfaced — the failure is never silently
+//! swallowed. If neither provider is configured, a typed, actionable
+//! `SearxngNotConfiguredError` is returned.
 //!
 //! `fetch_docs` performs a GET, gates on the `Content-Type` header (plus a
 //! binary sniff for unknown types), converts HTML to Markdown via `html2md`,
 //! passes JSON / plain text through, fails fast on binary content, caps the
 //! output at 12KB (with a truncation notice and — when the document has
 //! headings — a bounded section outline), and returns verbatim HTTP errors.
+//!
+//! SSRF posture: `fetch_docs` resolves the target host and refuses requests
+//! aimed at loopback, link-local, or private/metadata address ranges
+//! ([`BlockedHost`]). `web_search` is deliberately exempt: its SearXNG
+//! endpoint is operator-configured and commonly a local instance
+//! (`http://127.0.0.1:8888`), so the guard never applies there. Local mock
+//! servers in integration tests (built with the `castor-test-support`
+//! feature) use [`WebClient::allow_loopback_for_tests`]; in-crate unit tests
+//! use the `cfg(test)` variant of the same method.
 //!
 //! All HTTP goes through a single `reqwest` client (rustls) with short
 //! timeouts. The provider base URLs are injectable so the test suite can
@@ -58,8 +68,12 @@ const MAX_FETCH_BYTES: usize = 10 * 1024 * 1024;
 /// pathological values). The caller's value is clamped into `[1, MAX_SEARCH_RESULTS]`.
 const MAX_SEARCH_RESULTS: usize = 50;
 
-/// User-Agent sent on every request.
-const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 Castor/0.1.0";
+/// User-Agent sent on every request (version stays in sync with the crate).
+const USER_AGENT: &str = concat!(
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
+     (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 Castor/",
+    env!("CARGO_PKG_VERSION")
+);
 
 /// Typed, actionable web errors.
 #[derive(Debug, Error)]
@@ -78,6 +92,10 @@ pub enum WebError {
     SearxngUnreachable { url: String, reason: String },
     #[error("BraveSearchError: {0}")]
     Brave(String),
+    #[error(
+        "BothProvidersUnavailableError: the SearXNG provider failed ({primary}) and the Brave fallback also failed ({fallback}). Fix the SearXNG instance (check `searxng_url`, e.g. `docker start castor-searxng`) or top up / replace the Brave key (`brave_api_key`; HTTP 402 means the subscription is out of credit)."
+    )]
+    BothProvidersUnavailable { primary: String, fallback: String },
     #[error("HttpError: {method} '{url}' failed with status {status} {reason}")]
     Http {
         method: String,
@@ -99,6 +117,14 @@ pub enum WebError {
     SizeExceeded { url: String, max_bytes: usize },
     #[error("PdfError: {reason}")]
     PdfParse { reason: String },
+    #[error(
+        "BlockedHostError: '{host}' resolves to a blocked address ({ip}). Requests to \
+         loopback, link-local, and private/metadata ranges are refused (SSRF protection). The \
+         request was not sent. Fetch a public, resolvable URL instead; if this target is a \
+         legitimate local service, add it to the operator config rather than working around \
+         the guard."
+    )]
+    BlockedHost { host: String, ip: String },
 }
 
 /// A single normalized search result.
@@ -134,6 +160,10 @@ pub struct WebClient {
     client: reqwest::Client,
     searxng_base: Option<String>,
     brave_base: String,
+    /// Test-support escape hatch for the `fetch_docs` SSRF guard (see
+    /// [`Self::allow_loopback_for_tests`]). Never set in production code.
+    #[cfg(any(test, feature = "castor-test-support"))]
+    allow_loopback: bool,
 }
 
 impl WebClient {
@@ -148,6 +178,8 @@ impl WebClient {
             client,
             searxng_base: DEFAULT_SEARXNG.map(str::to_string),
             brave_base: DEFAULT_BRAVE.to_string(),
+            #[cfg(any(test, feature = "castor-test-support"))]
+            allow_loopback: false,
         }
     }
 
@@ -161,6 +193,73 @@ impl WebClient {
         }
         c
     }
+
+    /// Test-support: permit [`Self::fetch_docs`] to target loopback/private
+    /// addresses so tests can run against local axum mock servers. Gated on
+    /// `cfg(test)` or the explicit `castor-test-support` feature, so it
+    /// cannot be reached from ordinary production builds; `web_search` never
+    /// consults it (its operator-configured SearXNG endpoint is deliberately
+    /// allowed on loopback, e.g. `127.0.0.1:8888`).
+    #[cfg(any(test, feature = "castor-test-support"))]
+    pub fn allow_loopback_for_tests(mut self) -> Self {
+        self.allow_loopback = true;
+        self
+    }
+
+    /// Resolve the URL's host and refuse loopback, link-local, and
+    /// private/metadata addresses (SSRF protection). Literal IPs are checked
+    /// directly; hostnames are resolved via DNS and every returned address is
+    /// checked (a name that resolves into a blocked range is refused too).
+    ///
+    /// Compiled in both configs: production `fetch_docs` always runs it, and
+    /// test builds run it unless the client opted in via
+    /// [`Self::allow_loopback_for_tests`] (which lets the suite reach local
+    /// axum mocks). The range logic is unit-tested via [`is_blocked_ip`].
+    async fn check_ssrf(&self, parsed: &reqwest::Url, url: &str) -> Result<(), WebError> {
+        let host = parsed
+            .host_str()
+            .ok_or_else(|| WebError::InvalidUrl(url.to_string()))?
+            .to_string();
+
+        // Literal IP: check directly, no DNS.
+        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            if is_blocked_ip(ip) {
+                return Err(WebError::BlockedHost { host, ip: ip.to_string() });
+            }
+            return Ok(());
+        }
+
+        // `localhost` and its variants never reach DNS in reqwest, but a
+        // hostname equal to `localhost` must be refused like `127.0.0.1`.
+        if host.eq_ignore_ascii_case("localhost") || host.ends_with(".localhost") {
+            return Err(WebError::BlockedHost {
+                host,
+                ip: "loopback".to_string(),
+            });
+        }
+
+        // Hostname: resolve and check every address. Port 0 (http/https
+        // defaults) keeps resolution standard.
+        let port = parsed.port_or_known_default().unwrap_or(80);
+        let addrs = tokio::net::lookup_host((host.as_str(), port))
+            .await
+            .map_err(|e| WebError::Http {
+                method: "GET".into(),
+                url: url.to_string(),
+                status: 0,
+                reason: format!("DNS resolution failed: {e}"),
+            })?;
+        for addr in addrs {
+            let ip = addr.ip();
+            if is_blocked_ip(ip) {
+                return Err(WebError::BlockedHost {
+                    host: host.clone(),
+                    ip: ip.to_string(),
+                });
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Default for WebClient {
@@ -172,6 +271,51 @@ impl Default for WebClient {
 // ---------------------------------------------------------------------------
 // Search
 // ---------------------------------------------------------------------------
+
+/// Normalize a SearXNG result URL, which may be hostless or relative.
+///
+/// SearXNG engines that proxy through a redirect endpoint (notably Brave in
+/// redirect mode) can return `url` values like `http:///go/v1/…` (a scheme
+/// with an EMPTY authority that renders as a broken link) or bare relative
+/// paths (`/go/v1/…`). When either form appears, resolve it against the
+/// configured SearXNG base URL so the emitted link is always an absolute URL
+/// with a real host. Absolute URLs with a host pass through verbatim; input
+/// that cannot be normalized (including the empty string) is returned
+/// unchanged so callers' existing emptiness checks still apply.
+fn normalize_searxng_result_url(raw: &str, base: Option<&str>) -> String {
+    // Hostless scheme form: `scheme:///…` (empty authority).
+    let hostless = {
+        let b = raw.as_bytes();
+        b.starts_with(b"http:///") || b.starts_with(b"https:///")
+    };
+    // Relative form: leading `/` without a `//` authority.
+    let relative = raw.starts_with('/') && !raw.starts_with("//");
+
+    if !hostless && !relative {
+        return raw.to_string();
+    }
+    let Some(base) = base else {
+        return raw.to_string();
+    };
+    let base_url = match reqwest::Url::parse(base) {
+        Ok(u) => u,
+        Err(_) => return raw.to_string(),
+    };
+    // Resolve against the configured base. `Url::join` handles the relative
+    // `/go/v1/…` form directly; for the hostless form, recover the path that
+    // follows the empty authority and join that instead.
+    let path = if hostless {
+        raw.split_once("://")
+            .map(|(_, p)| p)
+            .unwrap_or(raw)
+    } else {
+        raw
+    };
+    base_url
+        .join(path)
+        .map(|u| u.to_string())
+        .unwrap_or_else(|_| raw.to_string())
+}
 
 impl WebClient {
     /// Run the strict provider chain: SearXNG → Brave.
@@ -206,13 +350,28 @@ impl WebClient {
                     });
                 }
                 Ok(results) => {
+                    // SearXNG answered but returned nothing. Try Brave as a
+                    // fallback; a Brave failure (e.g. 402 out-of-credit) must
+                    // not mask the fact that SearXNG itself was reachable and
+                    // empty, so both outcomes are surfaced when both fail.
                     if let Some(key) = brave_api_key.filter(|k| !k.is_empty()) {
-                        let brave_results = self.search_brave(q, key, limit).await?;
-                        return Ok(SearchOutcome {
-                            query: q.to_string(),
-                            provider: "brave".into(),
-                            results: brave_results,
-                        });
+                        match self.search_brave(q, key, limit).await {
+                            Ok(brave_results) => {
+                                return Ok(SearchOutcome {
+                                    query: q.to_string(),
+                                    provider: "brave".into(),
+                                    results: brave_results,
+                                });
+                            }
+                            Err(be) => {
+                                return Err(WebError::BothProvidersUnavailable {
+                                    primary: format!(
+                                        "SearXNG at {base} responded successfully but returned 0 results"
+                                    ),
+                                    fallback: be.to_string(),
+                                });
+                            }
+                        }
                     }
                     return Ok(SearchOutcome {
                         query: q.to_string(),
@@ -221,13 +380,25 @@ impl WebClient {
                     });
                 }
                 Err(e) => {
+                    // SearXNG failed. Try Brave as a fallback; if Brave also
+                    // fails (e.g. 402 out-of-credit), surface BOTH failures so
+                    // the real SearXNG reason is never masked by the fallback's.
                     if let Some(key) = brave_api_key.filter(|k| !k.is_empty()) {
-                        let brave_results = self.search_brave(q, key, limit).await?;
-                        return Ok(SearchOutcome {
-                            query: q.to_string(),
-                            provider: "brave".into(),
-                            results: brave_results,
-                        });
+                        match self.search_brave(q, key, limit).await {
+                            Ok(brave_results) => {
+                                return Ok(SearchOutcome {
+                                    query: q.to_string(),
+                                    provider: "brave".into(),
+                                    results: brave_results,
+                                });
+                            }
+                            Err(be) => {
+                                return Err(WebError::BothProvidersUnavailable {
+                                    primary: format!("SearXNG at {base}: {e}"),
+                                    fallback: be.to_string(),
+                                });
+                            }
+                        }
                     }
                     return Err(e);
                 }
@@ -301,14 +472,30 @@ impl WebClient {
 
         let mut out = Vec::new();
         if let Some(items) = json.get("results").and_then(|v| v.as_array()) {
+            // Origin of the configured SearXNG instance, used to resolve
+            // hostless / relative redirect URLs returned by redirecting
+            // engines (see `normalize_searxng_result_url`).
+            let base_origin = reqwest::Url::parse(base)
+                .ok()
+                .map(|u| {
+                    format!(
+                        "{}://{}{}",
+                        u.scheme(),
+                        u.host_str().unwrap_or(""),
+                        u.port_or_known_default()
+                            .map(|p| format!(":{p}"))
+                            .unwrap_or_default()
+                    )
+                });
             for it in items {
                 let title = it.get("title").and_then(|v| v.as_str()).unwrap_or("");
-                let url = it.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                let raw = it.get("url").and_then(|v| v.as_str()).unwrap_or("");
                 let snippet = it.get("content").and_then(|v| v.as_str()).unwrap_or("");
+                let url = normalize_searxng_result_url(raw, base_origin.as_deref());
                 if !url.is_empty() {
                     out.push(SearchResult {
                         title: title.to_string(),
-                        url: url.to_string(),
+                        url,
                         snippet: snippet.to_string(),
                     });
                 }
@@ -346,7 +533,15 @@ impl WebClient {
 
         let status = resp.status();
         if !status.is_success() {
-            return Err(WebError::Brave(format!("HTTP {status}")));
+            // Surface actionable remediation for the statuses operators actually
+            // hit: 402 (subscription out of credit) and 429 (rate limited).
+            let hint = match status.as_u16() {
+                402 => " (Brave subscription is out of credit; top up at https://api-dashboard.search.brave.com or set `searxng_url` to a running SearXNG instance)".to_string(),
+                429 => " (Brave rate limit reached; retry later or configure a `searxng_url` SearXNG instance)".to_string(),
+                _ if status.is_server_error() => " (Brave backend error; retry or configure a `searxng_url` SearXNG instance)".to_string(),
+                _ => String::new(),
+            };
+            return Err(WebError::Brave(format!("HTTP {status}{hint}")));
         }
 
         let json: serde_json::Value = resp
@@ -383,6 +578,10 @@ impl WebClient {
 
 impl WebClient {
     /// Fetch a URL and convert it to Markdown (or pass JSON / text / PDF through).
+    ///
+    /// SSRF guard: the target host is resolved before any request is sent and
+    /// addresses in loopback, link-local, or private/metadata ranges are
+    /// refused with [`WebError::BlockedHost`] (see [`is_blocked_ip`]).
     pub async fn fetch_docs(
         &self,
         url: &str,
@@ -393,6 +592,20 @@ impl WebClient {
         if scheme != "http" && scheme != "https" {
             return Err(WebError::InvalidUrl(scheme.to_string()));
         }
+
+        // SSRF guard: refuse loopback / link-local / private-metadata targets
+        // before a single byte is sent. `web_search` intentionally does NOT
+        // run this check (its SearXNG endpoint is operator-configured and
+        // commonly local, e.g. `http://127.0.0.1:8888`). Tests reach local
+        // axum mocks only via the explicit `allow_loopback_for_tests()`
+        // opt-in (`cfg(test)`, or the `castor-test-support` feature for
+        // integration tests).
+        #[cfg(any(test, feature = "castor-test-support"))]
+        if !self.allow_loopback {
+            self.check_ssrf(&parsed, url).await?;
+        }
+        #[cfg(not(any(test, feature = "castor-test-support")))]
+        self.check_ssrf(&parsed, url).await?;
 
         let mut resp = self
             .client
@@ -480,6 +693,31 @@ impl WebClient {
             markdown,
             length: full_len,
         })
+    }
+}
+
+/// Is this address in a range `fetch_docs` must never contact?
+///
+/// Blocked: loopback (`127.0.0.0/8`, `::1`), link-local
+/// (`169.254.0.0/16` incl. the cloud metadata endpoint, `fe80::/10`), and
+/// private/metadata (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`,
+/// `fc00::/7` unique-local). `web_search`'s configured SearXNG URL is
+/// intentionally exempt from this guard.
+fn is_blocked_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_loopback() // 127.0.0.0/8
+                || v4.is_link_local() // 169.254.0.0/16 (incl. 169.254.169.254)
+                || v4.is_private() // 10/8, 172.16/12, 192.168/16
+                || v4.is_unspecified()
+                || v4.octets()[0] == 0 // "this network" 0.0.0.0/8
+        }
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback() // ::1
+                || v6.is_unspecified() // ::
+                || v6.is_unique_local() // fc00::/7
+                || v6.is_unicast_link_local() // fe80::/10
+        }
     }
 }
 
@@ -989,6 +1227,16 @@ pub(crate) mod tests {
         )
     }
 
+    /// Brave mock that returns a fixed error status (payment-required /
+    /// rate-limit simulation) for provider-fallback tests.
+    async fn brave_status_handler(
+        axum::extract::Path(code): axum::extract::Path<u16>,
+    ) -> axum::response::Response {
+        let status =
+            StatusCode::from_u16(code).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
+        (status, "quota exceeded").into_response()
+    }
+
     async fn fetch_html_handler() -> axum::response::Response {
         html_body("<html><body><h1>Hello</h1><p>World</p></body></html>")
     }
@@ -1035,6 +1283,7 @@ pub(crate) mod tests {
         Router::new()
             .route("/searxng/search", get(searxng_handler))
             .route("/brave", get(brave_handler))
+            .route("/brave/{code}", get(brave_status_handler))
             .route("/fetch/html", get(fetch_html_handler))
             .route("/fetch/404", get(fetch_404_handler))
             .route("/fetch/binary", get(fetch_binary_handler))
@@ -1054,6 +1303,92 @@ pub(crate) mod tests {
         assert_eq!(out.results[0].title, "SearXNG Result");
         assert_eq!(out.results[0].url, "https://searx.example/a");
         assert_eq!(out.results[0].snippet, "sx snippet");
+    }
+
+    // --- hostless / relative SearXNG redirect URLs -------------------------
+
+    #[test]
+    fn searxng_hostless_redirect_url_resolves_against_base() {
+        // Brave-redirect stub: empty authority (`http:///go/v1/…`) renders as
+        // a broken link. It must resolve against the configured base origin.
+        let out = normalize_searxng_result_url(
+            "http:///go/v1/redirect/?url=https%3A%2F%2Fexample.com%2Fa",
+            Some("http://127.0.0.1:8888"),
+        );
+        assert_eq!(
+            out,
+            "http://127.0.0.1:8888/go/v1/redirect/?url=https%3A%2F%2Fexample.com%2Fa"
+        );
+        let out_https =
+            normalize_searxng_result_url("https:///go/v1/x", Some("https://searx.example/"));
+        assert_eq!(out_https, "https://searx.example/go/v1/x");
+    }
+
+    #[test]
+    fn searxng_relative_redirect_url_resolves_against_base() {
+        // Relative `/go/v1/…` paths resolve against the base origin, even when
+        // the base carries a path prefix (the `/searxng` mount used in tests).
+        let out =
+            normalize_searxng_result_url("/go/v1/redirect/?url=x", Some("http://127.0.0.1:8888/searxng"));
+        assert_eq!(out, "http://127.0.0.1:8888/go/v1/redirect/?url=x");
+    }
+
+    #[test]
+    fn searxng_absolute_urls_pass_through_verbatim() {
+        for url in [
+            "https://searx.example/a",
+            "http://example.com/go/v1/x",
+            "https://example.com/path?q=1#frag",
+        ] {
+            assert_eq!(normalize_searxng_result_url(url, Some("http://127.0.0.1:8888")), url);
+        }
+        // Empty input stays empty so the caller's emptiness check still drops it.
+        assert_eq!(
+            normalize_searxng_result_url("", Some("http://127.0.0.1:8888")),
+            ""
+        );
+        // `//host/…` (scheme-relative) is already an absolute-URL shape and is
+        // left untouched.
+        let proto_relative = normalize_searxng_result_url("//go/v1/x", Some("http://127.0.0.1:8888"));
+        assert_eq!(proto_relative, "//go/v1/x");
+    }
+
+    #[tokio::test]
+    async fn searxng_hostless_result_urls_are_normalized_end_to_end() {
+        // A SearXNG instance whose engines return hostless/relative redirect
+        // stubs must never surface a broken `http:///go/v1/…` link.
+        let app = Router::new().route(
+            "/searxng/search",
+            get(|| async {
+                json_body(
+                    r#"{"results":[
+                        {"title":"Hostless","url":"http:///go/v1/redirect","content":"a"},
+                        {"title":"Relative","url":"/go/v1/redirect","content":"b"},
+                        {"title":"Absolute","url":"https://ok.example/c","content":"c"}
+                    ]}"#,
+                )
+            }),
+        );
+        let base = start(app).await;
+        let c = WebClient::with_base_urls(Some(format!("{base}/searxng")), None);
+        let out = c.web_search("q", None, None, None).await.unwrap();
+        let urls: Vec<&str> = out.results.iter().map(|r| r.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            vec![
+                format!("{base}/go/v1/redirect").as_str(),
+                format!("{base}/go/v1/redirect").as_str(),
+                "https://ok.example/c",
+            ]
+        );
+        for r in &out.results {
+            let parsed = reqwest::Url::parse(&r.url).expect("must parse");
+            assert!(
+                parsed.host_str().is_some(),
+                "no hostless URL may be emitted, got: {}",
+                r.url
+            );
+        }
     }
 
     /// SearXNG's JSON API has no per-request `count` parameter, so the client
@@ -1243,6 +1578,115 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn searxng_empty_plus_brave_402_reports_both_not_a_raw_payment_error() {
+        // SearXNG is reachable but returns 0 results and Brave answers 402:
+        // the error must name BOTH facts (SearXNG reachable-but-empty first),
+        // never surface only the raw Brave payment error.
+        let base = start(router()).await;
+        let c = WebClient::with_base_urls(
+            Some(format!("{base}/searxng")),
+            Some(format!("{base}/brave/402")),
+        );
+        let err = c
+            .web_search("empty", Some("bkey"), None, None)
+            .await
+            .unwrap_err();
+        match &err {
+            WebError::BothProvidersUnavailable { primary, fallback } => {
+                assert!(primary.contains("returned 0 results"), "{primary}");
+                assert!(fallback.contains("402"), "{fallback}");
+            }
+            other => panic!("expected BothProvidersUnavailable, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn brave_402_and_searxng_down_surfaces_both_failures() {
+        // SearXNG down AND Brave 402: the typed error must name BOTH reasons
+        // (the real SearXNG failure must not be masked by the fallback's).
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let base = start(router()).await;
+        let c = WebClient::with_base_urls(
+            Some(format!("http://127.0.0.1:{port}")),
+            Some(format!("{base}/brave/402")),
+        );
+        let err = c
+            .web_search("rust", Some("bkey"), None, None)
+            .await
+            .unwrap_err();
+        match &err {
+            WebError::BothProvidersUnavailable { primary, fallback } => {
+                assert!(primary.contains(&format!("127.0.0.1:{port}")), "{primary}");
+                assert!(primary.contains("SearxngUnreachable"), "{primary}");
+                assert!(fallback.contains("402"), "{fallback}");
+                assert!(fallback.contains("out of credit"), "{fallback}");
+            }
+            other => panic!("expected BothProvidersUnavailable, got {other:?}"),
+        }
+        let msg = err.to_string();
+        assert!(msg.contains("BothProvidersUnavailableError"), "{msg}");
+        assert!(msg.contains("brave_api_key"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn brave_429_falls_back_to_searxng_when_configured() {
+        let base = start(router()).await;
+        let c = WebClient::with_base_urls(
+            Some(format!("{base}/searxng")),
+            Some(format!("{base}/brave/429")),
+        );
+        // SearXNG healthy for this query: Brave 429 is never consulted.
+        let out = c
+            .web_search("rust", Some("bkey"), None, None)
+            .await
+            .unwrap();
+        assert_eq!(out.provider, "searxng");
+    }
+
+    #[tokio::test]
+    async fn brave_429_and_searxng_down_surfaces_both_failures() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let base = start(router()).await;
+        let c = WebClient::with_base_urls(
+            Some(format!("http://127.0.0.1:{port}")),
+            Some(format!("{base}/brave/429")),
+        );
+        let err = c
+            .web_search("rust", Some("bkey"), None, None)
+            .await
+            .unwrap_err();
+        match &err {
+            WebError::BothProvidersUnavailable { fallback, .. } => {
+                assert!(fallback.contains("429"), "{fallback}");
+                assert!(fallback.contains("rate limit"), "{fallback}");
+            }
+            other => panic!("expected BothProvidersUnavailable, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn brave_only_402_surfaces_actionable_payment_error() {
+        // No SearXNG configured: a Brave 402 must carry the out-of-credit hint.
+        let base = start(router()).await;
+        let c = WebClient::with_base_urls(None, Some(format!("{base}/brave/402")));
+        let err = c
+            .web_search("rust", Some("bkey"), None, None)
+            .await
+            .unwrap_err();
+        match &err {
+            WebError::Brave(msg) => {
+                assert!(msg.contains("402"), "{msg}");
+                assert!(msg.contains("out of credit"), "{msg}");
+            }
+            other => panic!("expected Brave error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
     async fn unconfigured_searxng_yields_typed_actionable_error() {
         let c = WebClient::with_base_urls(None, None);
         let err = c.web_search("serde", None, None, None).await.unwrap_err();
@@ -1259,7 +1703,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn html_to_markdown_via_html2md() {
         let base = start(router()).await;
-        let c = WebClient::new();
+        let c = WebClient::new().allow_loopback_for_tests();
         let r = c
             .fetch_docs(&format!("{base}/fetch/html"), None)
             .await
@@ -1279,7 +1723,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn fetch_404_verbatim() {
         let base = start(router()).await;
-        let c = WebClient::new();
+        let c = WebClient::new().allow_loopback_for_tests();
         let err = c
             .fetch_docs(&format!("{base}/fetch/404"), None)
             .await
@@ -1305,7 +1749,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn binary_fail_fast() {
         let base = start(router()).await;
-        let c = WebClient::new();
+        let c = WebClient::new().allow_loopback_for_tests();
         let err = c
             .fetch_docs(&format!("{base}/fetch/binary"), None)
             .await
@@ -1326,7 +1770,9 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn json_passthrough() {
         let base = start(router()).await;
-        let c = WebClient::new();
+        // Production `fetch_docs` refuses loopback targets (SSRF guard); tests
+        // opt in via the test-only escape hatch to reach local axum mocks.
+        let c = WebClient::new().allow_loopback_for_tests();
         let r = c
             .fetch_docs(&format!("{base}/fetch/json"), None)
             .await
@@ -1340,7 +1786,9 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn output_cap_truncates() {
         let base = start(router()).await;
-        let c = WebClient::new();
+        // Production `fetch_docs` refuses loopback targets (SSRF guard); tests
+        // opt in via the test-only escape hatch to reach local axum mocks.
+        let c = WebClient::new().allow_loopback_for_tests();
         let r = c
             .fetch_docs(&format!("{base}/fetch/big"), None)
             .await
@@ -1360,7 +1808,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn fetch_pdf_basic() {
         let base = start(router()).await;
-        let c = WebClient::new();
+        let c = WebClient::new().allow_loopback_for_tests();
         let r = c
             .fetch_docs(&format!("{base}/fetch/pdf"), None)
             .await
@@ -1373,13 +1821,117 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn fetch_pdf_with_page_range() {
         let base = start(router()).await;
-        let c = WebClient::new();
+        let c = WebClient::new().allow_loopback_for_tests();
         let r = c
             .fetch_docs(&format!("{base}/fetch/pdf"), Some("1"))
             .await
             .unwrap();
         assert_eq!(r.status, 200);
         assert_eq!(r.content_type, "application/pdf");
+    }
+
+    // -----------------------------------------------------------------------
+    // SSRF guard tests (`fetch_docs` blocks; `web_search` stays exempt)
+    // -----------------------------------------------------------------------
+
+    /// Every blocked range the guard must refuse: loopback, link-local
+    /// (incl. the cloud metadata endpoint), and private/metadata IPs.
+    #[test]
+    fn is_blocked_ip_covers_all_required_ranges() {
+        let blocked = [
+            "127.0.0.1",
+            "127.8.8.8",
+            "169.254.169.254",
+            "169.254.1.1",
+            "10.0.0.5",
+            "172.16.0.1",
+            "172.31.255.255",
+            "192.168.1.1",
+            "::1",
+            "fe80::1",
+            "fc00::1",
+            "fd12:3456::1",
+        ];
+        for ip in blocked {
+            assert!(
+                is_blocked_ip(ip.parse().unwrap()),
+                "{ip} must be blocked"
+            );
+        }
+        let allowed = [
+            "8.8.8.8",
+            "1.1.1.1",
+            "93.184.216.34",
+            "172.15.255.255",
+            "172.32.0.1",
+            "2001:4860:4860::8888",
+        ];
+        for ip in allowed {
+            assert!(!is_blocked_ip(ip.parse().unwrap()), "{ip} must be allowed");
+        }
+    }
+
+    /// `fetch_docs` refuses loopback / private targets before any request is
+    /// sent (no server involved — the guard fires first).
+    #[tokio::test]
+    async fn fetch_docs_blocks_private_and_metadata_targets() {
+        let c = WebClient::new(); // no test escape hatch: guard is live
+        for url in [
+            "http://127.0.0.1:8888/secret",
+            "http://localhost/admin",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.5/internal",
+            "http://192.168.0.1/",
+            "http://[::1]/x",
+        ] {
+            let err = c.fetch_docs(url, None).await.unwrap_err();
+            // A literal loopback IP / hostname is refused as BlockedHost. A
+            // hostname that merely fails DNS resolution is refused with the
+            // Http error (CI runners without IPv6 can't resolve `[::1]` as a
+            // name) — either way the request is refused and never sent.
+            assert!(
+                matches!(err, WebError::BlockedHost { .. })
+                    || matches!(err, WebError::Http { .. }),
+                "{url} must be refused before any request is sent, got {err:?}"
+            );
+        }
+    }
+
+    /// The SSRF guard applies ONLY to `fetch_docs`: `web_search` keeps working
+    /// against a loopback SearXNG instance (the configured default is
+    /// `http://127.0.0.1:8888`), so a local mock on 127.0.0.1 must succeed.
+    #[tokio::test]
+    async fn web_search_still_reaches_loopback_searxng() {
+        let base = start(router()).await;
+        assert!(base.starts_with("http://127.0.0.1:"), "mock must be loopback");
+        let c = WebClient::with_base_urls(Some(format!("{base}/searxng")), None);
+        let out = c.web_search("loopback", None, None, None).await.unwrap();
+        assert_eq!(out.provider, "searxng");
+        assert!(!out.results.is_empty());
+    }
+
+    /// The escape hatch is test-only: a client WITHOUT it still refuses
+    /// loopback (covered by `fetch_docs_blocks_private_and_metadata_targets`),
+    /// while a client WITH it reaches the local mock.
+    #[tokio::test]
+    async fn fetch_docs_loopback_escape_hatch_is_opt_in() {
+        let base = start(router()).await;
+        // Without the hatch: refused.
+        let strict = WebClient::new();
+        assert!(matches!(
+            strict.fetch_docs(&format!("{base}/fetch/json"), None).await,
+            Err(WebError::BlockedHost { .. })
+        ));
+        // With the hatch: served from the local mock.
+        let loose = WebClient::new().allow_loopback_for_tests();
+        assert_eq!(
+            loose
+                .fetch_docs(&format!("{base}/fetch/json"), None)
+                .await
+                .unwrap()
+                .status,
+            200
+        );
     }
 
     // -----------------------------------------------------------------------

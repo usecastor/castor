@@ -17,8 +17,6 @@
 //! spawn if down → release), best-effort, never blocking the MCP server.
 
 use std::net::SocketAddr;
-#[cfg(unix)]
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -26,7 +24,7 @@ use axum::Router;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -104,6 +102,7 @@ impl StatusServer {
         Router::new()
             .route("/task/{id}/wait", get(wait_handler))
             .route("/task/{id}/status", get(status_handler))
+            .route("/tasks/cancel_all", post(cancel_all_handler))
             .with_state(self.clone())
             .merge(super::trace::trace_router(
                 self.inner.registry.state_dir().clone(),
@@ -396,6 +395,43 @@ async fn status_handler(
         )
             .into_response(),
     }
+}
+
+/// POST /tasks/cancel_all
+///
+/// Cancels every active (queued or executing) task, sharing the exact
+/// cancellation semantics of the MCP `castor_task(action="cancel_all")`
+/// handler: kill each task's recorded worker process tree, cancel the record
+/// idempotently (a worker that already reached a different terminal state
+/// first keeps that state), and reap stale slot leases before and after.
+/// Returns `{"cancelled": count, "task_ids": [...]}`.
+async fn cancel_all_handler(State(server): State<StatusServer>) -> Response {
+    let inner = &server.inner;
+    let gate = crate::task::semaphore::TaskGate::new(&inner.state, 1);
+    let _ = gate.reap_slots();
+    let tasks = inner.registry.list().await;
+    let mut cancelled: Vec<String> = Vec::new();
+    for t in tasks {
+        if !t.status.is_terminal() {
+            if let Some(pid) = t.pid {
+                crate::platform::kill_process_tree(pid);
+            }
+            // Idempotent cancel: never errors on a task whose worker reached
+            // a different terminal state first.
+            let _ = inner
+                .registry
+                .cancel(&t.id, Some("Cancelled by request.".into()))
+                .await;
+            cancelled.push(t.id);
+        }
+    }
+    // Reap any stale slots left behind by killed workers.
+    let _ = gate.reap_slots();
+    (
+        StatusCode::OK,
+        json!({"cancelled": cancelled.len(), "task_ids": cancelled}).to_string(),
+    )
+        .into_response()
 }
 
 // ---------------------------------------------------------------------------
@@ -751,6 +787,13 @@ fn spawn_detached(state: &StateDir, port: u16) -> Option<std::process::Child> {
         // Do not combine with DETACHED_PROCESS (0x00000008), which is mutually
         // exclusive with CREATE_NO_WINDOW on CreateProcessW.
         cmd.creation_flags(0x0800_0200);
+        // Sever std-handle inheritance BEFORE spawning: `std::process` uses
+        // `CreateProcessW(bInheritHandles = TRUE)`, and this process's std
+        // handles are inheritable by default. Without this, a self-spawned
+        // status daemon under a piped-stdout caller (e.g. `cargo test`)
+        // holds the pipe write-end open after the parent exits, so upstream
+        // readers never see EOF and block forever.
+        crate::platform::clear_std_handle_inherit();
     }
     match cmd.spawn() {
         Ok(child) => {
@@ -764,97 +807,13 @@ fn spawn_detached(state: &StateDir, port: u16) -> Option<std::process::Child> {
     }
 }
 
-/// Helper to extract the Windows host gateway IP inside WSL from `/etc/resolv.conf`.
-pub fn get_wsl_host_ip() -> Option<String> {
-    let content = std::fs::read_to_string("/etc/resolv.conf").ok()?;
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("nameserver") {
-            let parts: Vec<&str> = trimmed.split_whitespace().collect();
-            if parts.len() >= 2 {
-                return Some(parts[1].to_string());
-            }
-        }
-    }
-    None
-}
-
-/// Locate the effective state directory for a task across environment boundaries.
-///
-/// Under WSL, tasks dispatched by a Windows-host Castor instance reside in
-/// `/mnt/c/Users/<user>/.castor`. If the local WSL state dir (`~/.castor`)
-/// does not contain the task record or active status port, this probes the
-/// Windows user profile state dir so `castor wait` works seamlessly cross-boundary.
-///
-/// The Windows probe is two-pass so that a foreign profile's `status.port`
-/// file can never hijack our state dir:
-///
-/// - **Pass 1** looks strictly for the task's disk mirror — first under our
-///   own `$USER` profile, then across every `/mnt/c/Users/*` profile.
-/// - **Pass 2** falls back to a `ports/status.port` check ONLY under our own
-///   `$USER` profile (the live Windows server of our account, even when this
-///   specific task's file has not been mirrored yet).
-pub fn resolve_cross_env_state_dir(state: &StateDir, task_id: &str) -> StateDir {
-    // 1. If the task file exists in the current state dir, use it.
-    // The on-disk mirror is `{task_id}.json` (see `TaskRegistry::task_path`),
-    // where the id itself already carries the `task_` prefix.
-    let local_task_file = state.tasks().join(format!("{task_id}.json"));
-    if local_task_file.exists() {
-        return state.clone();
-    }
-
-    // 2. If running inside WSL, probe Windows user profile directories.
-    #[cfg(unix)]
-    if crate::platform::is_wsl() {
-        let user = std::env::var("USER").ok();
-        // Pass 1: a task file is definitive proof of ownership. Check our own
-        // profile first, then scan every Windows user profile.
-        let mut candidates: Vec<PathBuf> = Vec::new();
-        if let Some(user) = &user {
-            candidates.push(PathBuf::from(format!("/mnt/c/Users/{user}/.castor")));
-        }
-        if let Ok(entries) = std::fs::read_dir("/mnt/c/Users") {
-            for entry in entries.flatten() {
-                let candidate = entry.path().join(".castor");
-                if !candidates.iter().any(|c| c == &candidate) {
-                    candidates.push(candidate);
-                }
-            }
-        }
-        // `{task_id}.json` — same convention as `TaskRegistry::task_path`.
-        let task_file_name = format!("{task_id}.json");
-        if let Some(candidate) = candidates
-            .into_iter()
-            .find(|c| c.join("tasks").join(&task_file_name).exists())
-        {
-            return StateDir::new(candidate);
-        }
-        // Pass 2: only our own profile's active status port qualifies —
-        // never another user's `.castor` based on a `status.port` alone.
-        if let Some(user) = user
-            && PathBuf::from(format!("/mnt/c/Users/{user}/.castor"))
-                .join("ports")
-                .join("status.port")
-                .exists()
-        {
-            return StateDir::new(PathBuf::from(format!("/mnt/c/Users/{user}/.castor")));
-        }
-    }
-
-    state.clone()
-}
-
 /// Fetch candidate wait URLs in order until one succeeds.
 ///
 /// Returns `Some(body)` for the first candidate that answers 2xx. A 404 (or
 /// any other non-2xx) response, a transport error (connection refused,
 /// timeout, DNS), or a failed body read on a candidate does **not** end the
-/// loop — the *next* candidate is tried. This lets a status server that
-/// owns the state dir but not the task (e.g. loopback `:18021` in WSL while
-/// the Windows host owns the task) or an unreachable candidate be skipped
-/// in favor of a healthy instance on another candidate (the host gateway
-/// IP). If every candidate fails, returns `None` and the caller falls back
-/// to disk polling.
+/// loop — the *next* candidate is tried. If every candidate fails, returns
+/// `None` and the caller falls back to disk polling.
 async fn try_wait_candidate_urls(client: &reqwest::Client, urls: &[String]) -> Option<String> {
     for url in urls {
         // A transport error (refused/timeout/DNS) must continue to the next
@@ -879,21 +838,19 @@ async fn try_wait_candidate_urls(client: &reqwest::Client, urls: &[String]) -> O
 
 /// CLI handler for `castor wait <task_id> [--timeout-s N] [--port P] [--state-dir D]`.
 ///
-/// Seamlessly waits for a task to reach a terminal state whether invoked from native Windows or inside WSL:
-/// 1. Inspects the state dir (with cross-environment fallback between WSL and Windows if needed).
-/// 2. If the task is already terminal on disk, immediately outputs the JSON response.
-/// 3. Attempts HTTP long-poll to the StatusServer (trying 127.0.0.1, then host IP if in WSL).
-/// 4. If HTTP is unreachable or refused (due to NAT, firewall, or down server), seamlessly
+/// Waits for a task to reach a terminal state:
+/// 1. If the task is already terminal on disk, immediately outputs the JSON response.
+/// 2. Attempts HTTP long-poll to the StatusServer on 127.0.0.1.
+/// 3. If HTTP is unreachable or refused (due to NAT, firewall, or down server), seamlessly
 ///    falls back to direct disk-mirror polling until terminal or timeout.
-/// 5. Returns the exact JSON response.
+/// 4. Returns the exact JSON response.
 pub async fn run_wait_cli(
     state: &StateDir,
     task_id: &str,
     timeout_s: u64,
     override_port: Option<u16>,
 ) -> Result<String, String> {
-    let effective_state = resolve_cross_env_state_dir(state, task_id);
-    let reg = TaskRegistry::new(&effective_state);
+    let reg = TaskRegistry::new(state);
 
     // Fast-path: check if task is already terminal on disk.
     match reg.read_disk(task_id) {
@@ -907,26 +864,8 @@ pub async fn run_wait_cli(
         _ => {}
     }
 
-    let port = override_port.unwrap_or_else(|| active_status_port(&effective_state, 18021));
+    let port = override_port.unwrap_or_else(|| active_status_port(state, 18021));
 
-    // Candidate wait URLs: loopback first, then (under WSL) the host
-    // gateway IP from `/etc/resolv.conf`.
-    #[cfg(unix)]
-    let candidate_urls = {
-        let mut urls = vec![format!(
-            "http://127.0.0.1:{port}/task/{task_id}/wait?timeout_s={timeout_s}"
-        )];
-        if crate::platform::is_wsl()
-            && let Some(host_ip) = get_wsl_host_ip()
-        {
-            urls.push(format!(
-                "http://{host_ip}:{port}/task/{task_id}/wait?timeout_s={timeout_s}"
-            ));
-        }
-        urls
-    };
-
-    #[cfg(not(unix))]
     let candidate_urls = vec![format!(
         "http://127.0.0.1:{port}/task/{task_id}/wait?timeout_s={timeout_s}"
     )];
@@ -983,12 +922,12 @@ mod tests {
 
     static TMP: AtomicUsize = AtomicUsize::new(0);
 
-    fn tmp_state() -> StateDir {
+    fn tmp_state() -> (StateDir, crate::platform::TempDirGuard) {
         let n = TMP.fetch_add(1, Ord::SeqCst);
-        let p = std::env::temp_dir().join(format!("castor-wait-{}-{}", std::process::id(), n));
-        let s = StateDir::new(p);
+        let guard = crate::platform::TempDirGuard::new(&format!("castor-wait-{n}"));
+        let s = StateDir::new(guard.path().to_path_buf());
         s.ensure().unwrap();
-        s
+        (s, guard)
     }
 
     /// A dead pid (spawn a child, wait for it to exit).
@@ -1015,9 +954,80 @@ mod tests {
         (status, body)
     }
 
+    async fn http_post(addr: &SocketAddr, path: &str) -> (u16, String) {
+        let url = format!("http://{addr}{path}");
+        let client = reqwest::Client::new();
+        let res = client.post(&url).send().await.unwrap();
+        let status = res.status().as_u16();
+        let body = res.text().await.unwrap();
+        (status, body)
+    }
+
+    #[tokio::test]
+    async fn cancel_all_endpoint_cancels_every_active_task() {
+        let (state, _guard) = tmp_state();
+        let server = StatusServer::new(&state);
+        let reg = server.inner.registry.clone();
+        let addr = server.serve_ephemeral().await.unwrap();
+
+        // Seed two active tasks and one already-terminal task.
+        let id_q = reg.create("queued dispatch", "/tmp", "sq").await.unwrap();
+        let id_e = reg.create("executing dispatch", "/tmp", "se").await.unwrap();
+        let _ = reg
+            .transition(&id_e, TaskStatus::Executing, None)
+            .await
+            .unwrap();
+        let id_d = reg.create("done dispatch", "/tmp", "sd").await.unwrap();
+        let _ = reg
+            .transition(&id_d, TaskStatus::Completed, Some("ok".into()))
+            .await
+            .unwrap();
+
+        let (status, body) = http_post(&addr, "/tasks/cancel_all").await;
+        assert_eq!(status, 200);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["cancelled"], 2, "both active tasks must be cancelled: {body}");
+        let ids: Vec<String> = serde_json::from_value(v["task_ids"].clone()).unwrap();
+        assert!(ids.contains(&id_q) && ids.contains(&id_e), "ids: {ids:?}");
+        assert!(!ids.contains(&id_d), "terminal task must not be listed: {ids:?}");
+
+        // Both records are now cancelled on disk.
+        let q = reg.read_disk(&id_q);
+        let e = reg.read_disk(&id_e);
+        match q {
+            crate::task::registry::DiskRead::Ok(rec) => {
+                assert_eq!(rec.status, TaskStatus::Cancelled);
+            }
+            other => panic!("queued task should be readable on disk: {other:?}"),
+        }
+        match e {
+            crate::task::registry::DiskRead::Ok(rec) => {
+                assert_eq!(rec.status, TaskStatus::Cancelled);
+            }
+            other => panic!("executing task should be readable on disk: {other:?}"),
+        }
+
+        // A second call is idempotent: nothing left to cancel.
+        let (status2, body2) = http_post(&addr, "/tasks/cancel_all").await;
+        assert_eq!(status2, 200);
+        let v2: serde_json::Value = serde_json::from_str(&body2).unwrap();
+        assert_eq!(v2["cancelled"], 0);
+        assert_eq!(v2["task_ids"].as_array().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn cancel_all_requires_post() {
+        let (state, _guard) = tmp_state();
+        let server = StatusServer::new(&state);
+        let addr = server.serve_ephemeral().await.unwrap();
+        // GET on the cancel_all path must 405 (route is POST-only).
+        let (status, _) = http_get(&addr, "/tasks/cancel_all").await;
+        assert_eq!(status, 405);
+    }
+
     #[tokio::test]
     async fn wait_wakes_on_completed() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let server = StatusServer::new(&state);
         let reg = server.inner.registry.clone();
         let addr = server.serve_ephemeral().await.unwrap();
@@ -1059,7 +1069,7 @@ mod tests {
 
     #[tokio::test]
     async fn wait_wakes_on_failed_with_honest_status() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let server = StatusServer::new(&state);
         let reg = server.inner.registry.clone();
         let addr = server.serve_ephemeral().await.unwrap();
@@ -1094,7 +1104,7 @@ mod tests {
 
     #[tokio::test]
     async fn wait_timeout_path() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let server = StatusServer::new(&state);
         let reg = server.inner.registry.clone();
         let addr = server.serve_ephemeral().await.unwrap();
@@ -1111,7 +1121,7 @@ mod tests {
 
     #[tokio::test]
     async fn wait_404_unknown_id() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let server = StatusServer::new(&state);
         let addr = server.serve_ephemeral().await.unwrap();
 
@@ -1125,7 +1135,7 @@ mod tests {
 
     #[tokio::test]
     async fn status_malformed_file_returns_400() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let server = StatusServer::new(&state);
         let addr = server.serve_ephemeral().await.unwrap();
 
@@ -1144,7 +1154,7 @@ mod tests {
 
     #[tokio::test]
     async fn status_elapsed_queued_and_executing() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let server = StatusServer::new(&state);
         let reg = server.inner.registry.clone();
         let addr = server.serve_ephemeral().await.unwrap();
@@ -1193,7 +1203,7 @@ mod tests {
 
     #[tokio::test]
     async fn orphan_reaper_before_reads() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let server = StatusServer::new(&state);
         let reg = server.inner.registry.clone();
         let addr = server.serve_ephemeral().await.unwrap();
@@ -1223,7 +1233,7 @@ mod tests {
 
     #[tokio::test]
     async fn singleton_lock_held_exits_cleanly() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let server = StatusServer::new(&state);
         // First acquire succeeds.
         assert!(server.try_acquire_lock());
@@ -1241,7 +1251,7 @@ mod tests {
 
     #[tokio::test]
     async fn status_server_port_fallback_and_active_port_file() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let server = StatusServer::new(&state);
 
         // Bind an ephemeral listener to simulate a port conflict.
@@ -1286,7 +1296,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_run_wait_cli_instant_terminal_disk() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let reg = TaskRegistry::new(&state);
         let id = reg.create("quick", "/tmp", "s_quick").await.unwrap();
         reg.transition(&id, TaskStatus::Completed, Some("all done".into()))
@@ -1301,7 +1311,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_run_wait_cli_http_long_poll() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let server = StatusServer::new(&state);
         let reg = server.inner.registry.clone();
         let addr = server.serve_ephemeral().await.unwrap();
@@ -1334,7 +1344,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_run_wait_cli_disk_fallback_offline_server() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let reg = TaskRegistry::new(&state);
         let id = reg.create("offline_task", "/tmp", "s_off").await.unwrap();
         reg.transition(&id, TaskStatus::Executing, None)
@@ -1361,226 +1371,6 @@ mod tests {
         assert_eq!(v["reason"], "disk rescued");
     }
 
-    // ---------------------------------------------------------------------
-    // Cross-environment (WSL) resolution fixtures
-    //
-    // The production lookup probes the *real* Windows mount, so these tests
-    // build fixture profiles there under unique names
-    // (`castortest-<pid>-<n>`) that cannot collide with real user profiles,
-    // and a drop guard removes them. Tests skip when the mount is absent
-    // (non-WSL hosts, where the WSL branch is compiled out).
-    // ---------------------------------------------------------------------
-
-    #[cfg(unix)]
-    fn windows_users_root() -> PathBuf {
-        PathBuf::from("/mnt/c/Users")
-    }
-
-    /// True only when the Windows user-profile mount is present **and**
-    /// writable from this WSL instance, so the fixture tests can actually
-    /// create `/mnt/c/Users/<fixture>/.castor`. The mount is absent on
-    /// non-WSL hosts (WSL branch compiled out) and is read-only
-    /// (`dr-xr-xr-x`) under some WSL permission configurations — in both
-    /// cases the fixture tests must *skip*, not fail.
-    #[cfg(unix)]
-    fn wsl_probe_available() -> bool {
-        let root = windows_users_root();
-        if !root.is_dir() {
-            return false;
-        }
-        // Probe writability with a throwaway dir; clean it up on success.
-        let probe = fixture_name("probe");
-        let dir = root.join(&probe);
-        match std::fs::create_dir_all(&dir) {
-            Ok(()) => {
-                let _ = std::fs::remove_dir_all(&dir);
-                true
-            }
-            Err(_) => false,
-        }
-    }
-
-    /// Remove a fixture profile on drop so the real Windows mount is never
-    /// left dirty (also covers panics).
-    #[cfg(unix)]
-    struct WslFixtureGuard(PathBuf);
-    #[cfg(unix)]
-    impl Drop for WslFixtureGuard {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    /// Build `/mnt/c/Users/<name>/.castor` with an optional mirrored task
-    /// file and an optional `ports/status.port` file. The task file uses the
-    /// `{task_id}.json` convention (`TaskRegistry::task_path`).
-    #[cfg(unix)]
-    fn make_wsl_fixture(
-        name: &str,
-        task_id: Option<&str>,
-        status_port: Option<u16>,
-    ) -> WslFixtureGuard {
-        let profile = windows_users_root().join(name).join(".castor");
-        if let Some(p) = status_port {
-            std::fs::create_dir_all(profile.join("ports")).unwrap();
-            std::fs::write(profile.join("ports").join("status.port"), p.to_string()).unwrap();
-        }
-        if let Some(tid) = task_id {
-            std::fs::create_dir_all(profile.join("tasks")).unwrap();
-            std::fs::write(profile.join("tasks").join(format!("{tid}.json")), "{}").unwrap();
-        }
-        WslFixtureGuard(profile)
-    }
-
-    /// A unique fixture profile name for this test process.
-    #[cfg(unix)]
-    fn fixture_name(tag: &str) -> String {
-        let n = TMP.fetch_add(1, Ord::SeqCst);
-        format!("castortest-{}-{}-{tag}", std::process::id(), n)
-    }
-
-    /// Local state dir stand-in for the WSL `~/.castor` (no task file).
-    #[cfg(unix)]
-    fn wsl_local_state() -> StateDir {
-        let n = TMP.fetch_add(1, Ord::SeqCst);
-        let p =
-            std::env::temp_dir().join(format!("castor-wsl-resolve-{}-{}", std::process::id(), n));
-        let s = StateDir::new(p);
-        let _ = std::fs::create_dir_all(s.tasks());
-        s
-    }
-
-    /// Serialize `USER` env mutations across tests. In edition 2024
-    /// `std::env::set_var`/`remove_var` are `unsafe` (concurrent mutation
-    /// from other test threads is UB), so the helper below wraps its
-    /// mutation in this lock, mirroring `proxy::sanitize`'s `ENV_LOCK`.
-    #[cfg(unix)]
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    /// Run `resolve_cross_env_state_dir` with `USER` forced to `fake_user`,
-    /// restoring the previous value before returning.
-    #[cfg(unix)]
-    fn resolve_with_user(state: &StateDir, task_id: &str, fake_user: &str) -> StateDir {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        let old = std::env::var_os("USER");
-        unsafe {
-            std::env::set_var("USER", fake_user);
-        }
-        let out = resolve_cross_env_state_dir(state, task_id);
-        unsafe {
-            if let Some(old) = old {
-                std::env::set_var("USER", old);
-            } else {
-                std::env::remove_var("USER");
-            }
-        }
-        out
-    }
-
-    /// Pass 1: a task file in a foreign profile must be found by scanning
-    /// `/mnt/c/Users/*` — even when a *different* foreign profile holds a
-    /// `status.port` and our own profile is empty.
-    #[test]
-    #[cfg(unix)]
-    fn cross_env_pass1_foreign_task_file_beats_foreign_status_port() {
-        if !wsl_probe_available() {
-            eprintln!("skipped: /mnt/c/Users not present/writable (not WSL or read-only mount)");
-            return;
-        }
-        let local = wsl_local_state();
-        let _port_only = make_wsl_fixture(&fixture_name("port"), None, Some(18021));
-        let owner = make_wsl_fixture(&fixture_name("task"), Some("task_cross_env_a"), None);
-
-        let got = resolve_cross_env_state_dir(&local, "task_cross_env_a");
-        assert_eq!(
-            got.root(),
-            owner.0.as_path(),
-            "a task file in a foreign profile must select that profile"
-        );
-    }
-
-    /// Pass 1: our own `$USER` profile is checked before the directory scan,
-    /// so a task file in the own profile wins even when a foreign profile
-    /// also has the same task file.
-    #[test]
-    #[cfg(unix)]
-    fn cross_env_pass1_own_profile_preferred_before_scan() {
-        if !wsl_probe_available() {
-            eprintln!("skipped: /mnt/c/Users not present/writable (not WSL or read-only mount)");
-            return;
-        }
-        let local = wsl_local_state();
-        let fake_user = fixture_name("own");
-        let _other = make_wsl_fixture(
-            &fixture_name("other"),
-            Some("task_cross_env_b"),
-            Some(18021),
-        );
-        let own = make_wsl_fixture(&fake_user, Some("task_cross_env_b"), None);
-
-        let got = resolve_with_user(&local, "task_cross_env_b", &fake_user);
-        assert_eq!(
-            got.root(),
-            own.0.as_path(),
-            "the $USER profile must be checked before scanning other profiles"
-        );
-    }
-
-    /// Pass 2: a `status.port` in a foreign profile must never be adopted
-    /// (no task file exists anywhere). `USER` is forced to a fixture user
-    /// whose profile has no `.castor` at all, so the only `status.port` in
-    /// play is the foreign one — resolution must stay on the local dir.
-    #[test]
-    #[cfg(unix)]
-    fn cross_env_pass2_foreign_status_port_alone_not_hijacked() {
-        if !wsl_probe_available() {
-            eprintln!("skipped: /mnt/c/Users not present/writable (not WSL or read-only mount)");
-            return;
-        }
-        let local = wsl_local_state();
-        let fake_user = fixture_name("nope"); // this user has no .castor
-        let _other = make_wsl_fixture(&fixture_name("onlyport"), None, Some(18021));
-
-        let got = resolve_with_user(&local, "task_missing_everywhere", &fake_user);
-        assert_eq!(
-            got.root(),
-            local.root(),
-            "a foreign profile's status.port alone must not change the state dir"
-        );
-    }
-
-    /// Pass 2: a `status.port` in our own `$USER` profile (with no task
-    /// file anywhere) is a valid cross-boundary target.
-    #[test]
-    #[cfg(unix)]
-    fn cross_env_pass2_own_status_port_only_qualifies() {
-        if !wsl_probe_available() {
-            eprintln!("skipped: /mnt/c/Users not present/writable (not WSL or read-only mount)");
-            return;
-        }
-        let local = wsl_local_state();
-        let fake_user = fixture_name("portown");
-        let own = make_wsl_fixture(&fake_user, None, Some(18021));
-
-        let got = resolve_with_user(&local, "task_nowhere_yet", &fake_user);
-        assert_eq!(
-            got.root(),
-            own.0.as_path(),
-            "the $USER profile's live status server must be adopted"
-        );
-    }
-
-    /// A task file present in the *local* state dir short-circuits before
-    /// any WSL probe.
-    #[test]
-    #[cfg(unix)]
-    fn cross_env_local_task_file_wins_without_wsl_probe() {
-        let local = wsl_local_state();
-        let _ = std::fs::write(local.tasks().join("task_local_wins.json"), "{}");
-        let got = resolve_cross_env_state_dir(&local, "task_local_wins");
-        assert_eq!(got.root(), local.root());
-    }
-
     /// Spin up an axum router on an ephemeral `127.0.0.1:0` and return the
     /// base URL of its single `/wait` route.
     async fn bind_ephemeral_wait(app: Router) -> String {
@@ -1604,8 +1394,8 @@ mod tests {
             .into_response()
     }
 
-    /// 404-continue, tested directly against [`try_wait_candidate_urls`] (no
-    /// global state, no WSL prerequisite): candidate 1 answers 404,
+    /// 404-continue, tested directly against [`try_wait_candidate_urls`]
+    /// (no global state): candidate 1 answers 404,
     /// candidate 2 (a second ephemeral `127.0.0.1:0` server) answers 200.
     /// The helper must *continue* past the 404 and return candidate 2's
     /// body. If the loop had bailed out on the 404 (the old `break`), the
@@ -1668,7 +1458,7 @@ mod tests {
         raw_accept.abort();
 
         // Live StatusServer must pass readiness probe on /api/context.
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let addr = StatusServer::new(&state).serve_ephemeral().await.unwrap();
         assert!(
             probe_status_port(addr.port()).await,
@@ -1678,7 +1468,7 @@ mod tests {
 
     #[tokio::test]
     async fn ensure_status_server_cleans_stale_status_port_and_finds_default_port() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let live_addr = StatusServer::new(&state).serve_ephemeral().await.unwrap();
         let live_port = live_addr.port();
 
@@ -1698,8 +1488,8 @@ mod tests {
 
     #[tokio::test]
     async fn probe_status_port_for_state_distinguishes_state_dirs() {
-        let state_a = tmp_state();
-        let state_b = tmp_state();
+        let (state_a, _guard) = tmp_state();
+        let (state_b, _guard) = tmp_state();
         let addr = StatusServer::new(&state_a).serve_ephemeral().await.unwrap();
 
         assert!(!probe_status_port_for_state(&state_a, 0).await);

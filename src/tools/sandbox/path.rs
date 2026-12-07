@@ -43,19 +43,17 @@ pub fn resolve_workspace_root(root: &Path) -> Result<PathBuf, SandboxError> {
 /// The primary check is an exact, **byte-wise** prefix match. Rust's `Path`
 /// comparison is byte-wise on *every* OS — **including Windows** — so a
 /// differently-cased spelling of the *same* location does not match by bytes
-/// on a case-insensitive store (Windows NTFS, or WSL's `/mnt/[a-z]` drvfs
-/// drive mounts, where `D:\` ≡ `d:\` and `/mnt/c/Users/Apath` ≡
-/// `/mnt/c/Users/apath`). A component-boundary-aware case-insensitive prefix
-/// check is therefore the fallback that recognizes such a spelling as the same
-/// location.
+/// on a case-insensitive store (Windows NTFS, where `D:\` ≡ `d:\`, or any
+/// case-insensitive Linux volume). A component-boundary-aware case-insensitive
+/// prefix check is therefore the fallback that recognizes such a spelling as
+/// the same location.
 ///
 /// On Windows the fallback always applies (NTFS is case-insensitive by
 /// default). On Linux it is gated by a **canonical-identity** volume probe
-/// ([`volume_is_case_insensitive`] on the root's store) rather than a
-/// `/mnt/[a-z]` string heuristic: the fallback runs only when the actual
-/// filesystem reports the store case-insensitive, so a bare (case-sensitive)
-/// ext4/btrfs store is never made over-permissive, and a `/mnt/<x>` path that
-/// is merely a local directory is correctly rejected.
+/// ([`volume_is_case_insensitive`] on the root's store) rather than a string
+/// heuristic: the fallback runs only when the actual filesystem reports the
+/// store case-insensitive, so a bare (case-sensitive) ext4/btrfs store is
+/// never made over-permissive.
 ///
 /// This is deliberately *lexical only*: the containment policy uses it to tell
 /// a **symlink escape** (the *spelling* is in-tree but the *real* location is
@@ -156,9 +154,7 @@ fn case_insensitive_form(p: &Path) -> String {
 /// canonicalized through the OS symlink/junction layer. They resolve to the
 /// same real location **if and only if** the store is case-insensitive. On a
 /// case-sensitive store the re-cased spelling resolves to a distinct (or
-/// nonexistent) location, so the test is false there even if the path shares a
-/// drive-mount shape with one (e.g. a Linux `/mnt/d` that is a local directory,
-/// not a Windows drive).
+/// nonexistent) location, so the test is false there.
 ///
 /// Windows always reports `true` (NTFS / drvfs are case-insensitive in the
 /// default configuration). On Linux the probe is a no-op (and returns `false`)
@@ -343,11 +339,11 @@ pub fn canonical_or_self(p: &Path) -> PathBuf {
 /// When `p` exists, the whole chain is canonicalized. When `p` does not exist
 /// but some ancestor does, the nearest existing ancestor is canonicalized and
 /// the missing tail is re-appended. This is what makes a *symlinked allowed
-/// root* (e.g. WSL's `/home/apath/.castor -> /mnt/c/Users/apath/.castor`) and
-/// any file beneath it — including a spill file the runner just created or a
-/// new file the model is about to write — resolve to the same canonical
-/// location the allowed roots use, so containment checks compare like-for-like
-/// instead of mismatching a symlink spelling against a canonical root.
+/// root* (e.g. a symlinked `~/.castor` directory) and any file beneath it —
+/// including a spill file the runner just created or a new file the model is
+/// about to write — resolve to the same canonical location the allowed roots
+/// use, so containment checks compare like-for-like instead of mismatching a
+/// symlink spelling against a canonical root.
 pub(crate) fn canonical_resolve(p: &Path) -> PathBuf {
     if p.exists() {
         return canonical_or_self(p);

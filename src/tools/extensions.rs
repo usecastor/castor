@@ -64,8 +64,8 @@ struct FrozenTool {
 
 /// A single spawned MCP extension server and its frozen tool set.
 struct ExtServer {
-    /// Sanitized server name (used to namespace tool names).
-    #[allow(dead_code)]
+    /// Namespaced server prefix (`<name>` or `<name>_2` when a later command
+    /// collapses to the same derived token); tools are keyed `<name>__<tool>`.
     name: String,
     /// The child's PID (captured before the transport is consumed by `serve`).
     pid: Option<u32>,
@@ -79,21 +79,42 @@ struct ExtServer {
 ///
 /// The tool set is frozen at construction: after `spawn` returns, the set of
 /// tools (and their schemas) is immutable for the life of the bridge.
+///
+/// Deterministic shutdown: [`Drop`] invokes [`Self::shutdown_async`] on the
+/// current thread (spawning a short-lived runtime when none is active), so an
+/// extension child can never outlive its dispatch — not even on an error exit
+/// or a wall-clock timeout that aborts the session future.
 pub struct ExtensionBridge {
     servers: Vec<ExtServer>,
+}
+
+impl Drop for ExtensionBridge {
+    fn drop(&mut self) {
+        self.shutdown_async();
+    }
 }
 
 impl ExtensionBridge {
     /// Spawn every stdio command, handshake each, list its tools, and freeze
     /// the tool set.
     ///
-    /// A command that fails to spawn or handshake is skipped (logged to
-    /// stderr) so a single bad extension can never take down the dispatch.
-    /// Returns an error only if at least one command was requested and *none*
-    /// could be brought up.
+    /// Every failure (spawn, handshake, tool listing) is logged to stderr with
+    /// the exact command and the typed error detail, so a failed extension is
+    /// never silently discarded. A command that fails is skipped so a single
+    /// bad extension can never take down the dispatch. Returns an error only if
+    /// at least one command was requested and *none* could be brought up.
+    ///
+    /// When two commands collapse to the same server prefix (e.g. both end in
+    /// the CLI token `server`), the prefix is disambiguated (`server`,
+    /// `server_2`, `server_3`, ...) so their `<ext>__<tool>` namespaces never
+    /// collide.
     pub async fn spawn(commands: &[String]) -> Result<Self, ExtError> {
         let mut servers = Vec::new();
         let mut any_failed = false;
+        // Server prefixes already claimed this dispatch: a later command whose
+        // derived name collides gets `_2`, `_3`, ... appended.
+        let mut used_prefixes: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
 
         for cmd in commands {
             let tokens = tokenize(cmd);
@@ -103,9 +124,35 @@ impl ExtensionBridge {
                 continue;
             }
             match Self::spawn_one(&tokens).await {
-                Ok(server) => servers.push(server),
+                Ok(mut server) => {
+                    // Disambiguate colliding prefixes (`server` vs `server`)
+                    // by rewriting the server name AND its frozen tool keys
+                    // (`server__echo` -> `server_2__echo`) so two servers that
+                    // share a final CLI token never collide in one namespace.
+                    let base = derive_server_name(&tokens[0], &tokens[1..]);
+                    let unique = disambiguate(&base, &mut used_prefixes);
+                    if unique != server.name {
+                        let prefix = server.name.clone();
+                        let tools = std::mem::take(&mut server.tools)
+                            .into_iter()
+                            .map(|(key, t)| {
+                                let rest = key.strip_prefix(&prefix).unwrap_or(&key);
+                                (format!("{unique}{rest}"), t)
+                            })
+                            .collect();
+                        server.tools = tools;
+                        server.name = unique;
+                    }
+                    servers.push(server);
+                }
                 Err(e) => {
-                    eprintln!("[extensions] failed to start {cmd:?}: {e}");
+                    // Surface the diagnostic detail instead of dropping it:
+                    // the typed error names the exact failure mode (spawn vs
+                    // handshake vs listing).
+                    eprintln!(
+                        "[extensions] WARNING: explicitly requested extension \
+                         {cmd:?} failed to start ({e}); continuing without it."
+                    );
                     any_failed = true;
                 }
             }
@@ -113,7 +160,8 @@ impl ExtensionBridge {
 
         if !commands.is_empty() && servers.is_empty() && any_failed {
             return Err(ExtError::HandshakeFailed(
-                "no extensions could be started".to_string(),
+                "no extensions could be started (see [extensions] warnings on stderr \
+                 for the per-command failure detail)".to_string(),
             ));
         }
         Ok(Self { servers })
@@ -258,8 +306,49 @@ impl ExtensionBridge {
 
     /// Gracefully shut down every child: cancel the service (closes the
     /// transport), wait for exit, and kill the process group on hang.
-    pub async fn shutdown_all(self) {
-        for mut s in self.servers {
+    ///
+    /// Consumes the bridge. Prefer [`Self::shutdown_async`] (or plain drop)
+    /// for deterministic teardown on worker exit — including error and
+    /// wall-clock-timeout paths, where the caller cannot run an `await` step.
+    pub async fn shutdown_all(mut self) {
+        let servers = std::mem::take(&mut self.servers);
+        Self::shutdown_servers(servers).await;
+    }
+
+    /// Deterministic teardown used by [`Drop`]. Spins up a short-lived
+    /// current-thread runtime (independent of any ambient one) and blocks
+    /// until every child is closed or killed. Called on the dispatch-exit
+    /// path, so blocking here is intentional: no extension child outlives
+    /// its dispatch — even when the dispatch ended in an error or a session
+    /// timeout dropped the bridge mid-flight. If the runtime cannot even be
+    /// built, the children are killed directly (process group) as a last
+    /// resort so nothing is orphaned.
+    pub fn shutdown_async(&mut self) {
+        if self.servers.is_empty() {
+            return;
+        }
+        let servers = std::mem::take(&mut self.servers);
+        match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => rt.block_on(Self::shutdown_servers(servers)),
+            Err(e) => {
+                eprintln!(
+                    "[extensions] WARNING: shutdown runtime unavailable ({e}); \
+                     killing extension children directly"
+                );
+                for s in servers {
+                    kill_group(s.pid);
+                }
+            }
+        }
+    }
+
+    /// Close each service (bounded by [`SHUTDOWN_TIMEOUT`]); kill the process
+    /// group of any child whose transport refused to close.
+    async fn shutdown_servers(mut servers: Vec<ExtServer>) {
+        for mut s in servers.drain(..) {
             let pid = s.pid;
             let closed = matches!(
                 tokio::time::timeout(SHUTDOWN_TIMEOUT, s.service.close()).await,
@@ -314,6 +403,24 @@ fn derive_server_name(command: &str, args: &[String]) -> String {
     sanitize_name(name)
 }
 
+/// Assign a collision-free server prefix: the first command claiming a name
+/// keeps it verbatim; every later collision gets `_2`, `_3`, ... appended so
+/// two servers sharing a final CLI token (`server`, `server`) map to distinct
+/// `<prefix>__<tool>` namespaces.
+fn disambiguate(base: &str, used: &mut std::collections::HashSet<String>) -> String {
+    if used.insert(base.to_string()) {
+        return base.to_string();
+    }
+    let mut n = 2u32;
+    loop {
+        let candidate = format!("{base}_{n}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
 /// Sanitize an identifier to the safe charset `[a-z0-9_]`.
 fn sanitize_name(s: &str) -> String {
     let mut out = String::new();
@@ -343,6 +450,7 @@ mod tests {
     /// Serialize tests that cold-boot Python MCP subprocesses so concurrent
     /// test threads do not saturate CPU-constrained runners during startup.
     static SUBPROCESS_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 
     /// A minimal stdio JSON-RPC MCP server (newline-delimited) implementing
     /// just enough of the protocol for the bridge to handshake and exercise
@@ -457,8 +565,27 @@ for line in sys.stdin:
     handle(msg)
 "#;
 
-    /// Write the mock server to a temp file and return its path.
-    fn write_mock() -> std::path::PathBuf {
+    /// Mock-server temp dirs created by [`mock_command`], cleaned up by the
+    /// final `cleanup_mock_dirs` test (the child reads the file after
+    /// `mock_command` returns, so the guard cannot drop at creation time).
+    static MOCK_DIRS: std::sync::LazyLock<std::sync::Mutex<Vec<std::path::PathBuf>>> =
+        std::sync::LazyLock::new(|| std::sync::Mutex::new(Vec::new()));
+
+    /// Remove every mock temp dir recorded so far (call after the bridge is
+    /// shut down so no child still reads the mock file).
+    fn cleanup_mock_dirs() {
+        if let Ok(mut dirs) = MOCK_DIRS.lock() {
+            for dir in dirs.drain(..) {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    fn mock_command() -> String {
+        // The mock file must outlive the spawned child: write it into a
+        // process-unique dir that the test cleans up explicitly after the
+        // bridge shuts down (the guard cannot drop here — the child reads the
+        // file asynchronously after this function returns).
         let dir = std::env::temp_dir().join(format!(
             "castor_ext_{}_{}",
             std::process::id(),
@@ -471,11 +598,8 @@ for line in sys.stdin:
         let path = dir.join("mock_mcp.py");
         let mut f = std::fs::File::create(&path).unwrap();
         f.write_all(MOCK_MCP_PY.as_bytes()).unwrap();
-        path
-    }
-
-    fn mock_command() -> String {
-        let path = write_mock();
+        // Record the dir for cleanup by the caller's test.
+        MOCK_DIRS.lock().unwrap().push(dir);
         let py = if cfg!(windows) { "python" } else { "python3" };
         format!("{py} {}", path.display())
     }
@@ -518,7 +642,8 @@ for line in sys.stdin:
         assert_eq!(echo.parameters["type"], "object");
         assert!(echo.parameters["properties"]["text"].is_object());
         bridge.shutdown_all().await;
-    }
+        cleanup_mock_dirs();
+}
 
     #[tokio::test]
     async fn call_returns_result() {
@@ -534,7 +659,8 @@ for line in sys.stdin:
         let out = bridge.call(&full, r#"{"text":"hi"}"#).await.unwrap();
         assert_eq!(out, "echo:hi");
         bridge.shutdown_all().await;
-    }
+        cleanup_mock_dirs();
+}
 
     /// A server-reported `isError=true` with text that does NOT already carry
     /// the `Error:` prefix must be surfaced with that prefix prepended, so the
@@ -558,7 +684,8 @@ for line in sys.stdin:
         );
         assert_eq!(out, "Error: boom: the extension blew up");
         bridge.shutdown_all().await;
-    }
+        cleanup_mock_dirs();
+}
 
     /// A server-reported `isError=true` whose text ALREADY starts with
     /// `Error:` must NOT be double-prefixed.
@@ -580,7 +707,8 @@ for line in sys.stdin:
         );
         assert_eq!(out, "Error: already prefixed by the server");
         bridge.shutdown_all().await;
-    }
+        cleanup_mock_dirs();
+}
 
     #[tokio::test]
     async fn unknown_tool_is_typed_error() {
@@ -592,7 +720,8 @@ for line in sys.stdin:
             "expected UnknownTool, got {err:?}"
         );
         bridge.shutdown_all().await;
-    }
+        cleanup_mock_dirs();
+}
 
     #[tokio::test]
     async fn oversized_result_is_truncated_with_marker() {
@@ -624,7 +753,8 @@ for line in sys.stdin:
             out.len()
         );
         bridge.shutdown_all().await;
-    }
+        cleanup_mock_dirs();
+}
 
     #[tokio::test]
     async fn shutdown_all_exits_children_no_orphans() {
@@ -641,7 +771,8 @@ for line in sys.stdin:
         for p in &pids {
             assert!(!is_alive(*p), "child {p} should be dead after shutdown");
         }
-    }
+        cleanup_mock_dirs();
+}
 
     #[tokio::test]
     async fn spawn_failure_is_typed() {
@@ -649,6 +780,56 @@ for line in sys.stdin:
         // is the only command, spawn reports HandshakeFailed("no extensions...").
         let res = ExtensionBridge::spawn(&["definitely_not_a_real_cmd_xyz".to_string()]).await;
         assert!(res.is_err(), "expected an error for a bad command");
+    }
+
+    #[test]
+    fn disambiguate_appends_suffix_on_colliding_prefixes() {
+        let mut used = std::collections::HashSet::new();
+        assert_eq!(disambiguate("server", &mut used), "server");
+        // Two commands collapsing to the same final CLI token (`server`,
+        // `server`) must map to distinct namespaces.
+        assert_eq!(disambiguate("server", &mut used), "server_2");
+        assert_eq!(disambiguate("server", &mut used), "server_3");
+        // An unrelated name is untouched and keeps its own namespace.
+        assert_eq!(disambiguate("motion", &mut used), "motion");
+        assert_eq!(disambiguate("server", &mut used), "server_4");
+    }
+
+    #[test]
+    fn colliding_server_keys_are_rewritten_without_overlap() {
+        // Mirrors the key-rewrite `spawn` performs on a prefix collision:
+        // `server__echo` -> `server_2__echo`, with no key overlap between the
+        // two servers' frozen tool maps.
+        let mut used = std::collections::HashSet::new();
+        let mut maps: Vec<HashMap<String, ()>> = Vec::new();
+        // Both servers expose the SAME tool name (`echo`) — the real collision
+        // case: without disambiguation both would claim `server__echo`.
+        for _ in 0..2 {
+            // `derive_server_name` picks the last non-flag arg (the CLI token);
+            // both commands here collapse to the same final token `server`.
+            let base = derive_server_name("npx", &["-y".to_string(), "server".to_string()]);
+            let unique = disambiguate(&base, &mut used);
+            let mut tools = HashMap::new();
+            tools.insert(format!("{base}__echo"), ());
+            if unique != base {
+                let prefix = base.to_string();
+                tools = std::mem::take(&mut tools)
+                    .into_iter()
+                    .map(|(key, v)| {
+                        let rest = key.strip_prefix(&prefix).unwrap_or(&key);
+                        (format!("{unique}{rest}"), v)
+                    })
+                    .collect();
+            }
+            maps.push(tools);
+        }
+        let keys: std::collections::HashSet<String> = maps
+            .iter()
+            .flat_map(|m| m.keys().cloned())
+            .collect();
+        assert!(keys.contains("server__echo"));
+        assert!(keys.contains("server_2__echo"));
+        assert_eq!(keys.len(), 2, "namespaces must not collide: {keys:?}");
     }
 
     /// Integration test: spawns the real `scripts/motion/motion_mcp_server.py`
@@ -688,15 +869,9 @@ for line in sys.stdin:
         );
 
         // Where render_scene will write its output MP4 (and temp frame dir).
-        let work_dir = std::env::temp_dir().join(format!(
-            "castor_motion_e2e_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&work_dir).unwrap();
+        // Guarded so a panic mid-render still cleans up the whole dir.
+        let _work_guard = crate::platform::TempDirGuard::new("castor_motion_e2e");
+        let work_dir = _work_guard.path().to_path_buf();
         let mp4_path = work_dir.join("out.mp4").display().to_string();
 
         // (1) Render a small scene. We do not pass `html_path`, so the
@@ -773,7 +948,6 @@ for line in sys.stdin:
         );
 
         bridge.shutdown_all().await;
-        let _ = std::fs::remove_dir_all(&work_dir);
-        let _ = std::fs::remove_dir_all(&frame_dir);
+        // work_dir (and frame_dir inside it) is removed by the guard on drop.
     }
 }

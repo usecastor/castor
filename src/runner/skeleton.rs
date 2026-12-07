@@ -3,7 +3,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const SPILL_THRESHOLD_BYTES: usize = 8192;
+/// Default tool-output spill threshold (16 KiB). The `read_file` tool keeps
+/// its output at or below `tools::fs::MAX_TOTAL_READ_BYTES` (12 KiB), so a
+/// read can never be the trigger for a middle-deleting spill.
+pub const SPILL_THRESHOLD_BYTES: usize = 16_384;
 
 pub fn spill_tool_output(
     output: &str,
@@ -38,8 +41,6 @@ pub fn spill_tool_output(
     let base = scratch_root.unwrap_or(&fallback_scratch);
     let scratch_dir = base.join(".scratch");
     let _ = fs::create_dir_all(&scratch_dir);
-    let _ =
-        crate::pruner::prune_scratch_dir(&scratch_dir, crate::pruner::DEFAULT_SCRATCH_TTL_MS, None);
     let file_path = scratch_dir.join(format!("tool_out_{safe_id}.txt"));
 
     match fs::write(&file_path, output) {
@@ -125,15 +126,19 @@ pub fn build_workspace_skeleton(workspace: &Path) -> String {
     out
 }
 
+/// Hard character cap for the CPG/PPR prompt-retrieved context block.
+pub const CPG_CONTEXT_CHAR_CAP: usize = 10_000;
+
 /// Retrieve top relevant code symbols using the Code Property Graph & PageRank
-/// and format them into a bounded prompt context block (<=2,500 tokens).
+/// and format them into a bounded prompt context block (hard-capped at
+/// [`CPG_CONTEXT_CHAR_CAP`] characters).
 #[cfg(feature = "ast")]
 pub fn build_prompt_retrieved_context(workspace: &Path, prompt: &str) -> String {
     let graph = crate::tools::graph::CodePropertyGraph::build_from_workspace_for_prompt(
         workspace, 120, prompt,
     );
     let relevant = graph.retrieve_relevant_symbols(prompt, 8);
-    crate::tools::graph::render_graph_context(&relevant, 10_000)
+    crate::tools::graph::render_graph_context(&relevant, CPG_CONTEXT_CHAR_CAP)
 }
 
 #[cfg(not(feature = "ast"))]

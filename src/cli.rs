@@ -4,17 +4,7 @@ use clap::{Parser, Subcommand};
 
 use crate::config;
 use crate::engine;
-#[cfg(feature = "evals")]
-use crate::evals::runner::{Outcome, Variant};
-#[cfg(feature = "evo")]
-use crate::evo::lineage::Lineage;
-#[cfg(feature = "evo")]
-use crate::evo::watchdog::WatchdogVerdict;
-#[cfg(feature = "evo")]
-use crate::evo::{optimizer, watchdog};
 use crate::mcp;
-use crate::proxy;
-use crate::pruner;
 use crate::state;
 use crate::task;
 use crate::telemetry;
@@ -23,44 +13,17 @@ use crate::telemetry;
 #[command(
     name = "castor",
     version,
-    about = "Castor: Rust MCP toolchain, proxy, and evo engine"
+    about = "Castor: Rust MCP toolchain"
 )]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Option<Command>,
 }
 
-#[derive(Subcommand)]
-pub enum EvoAction {
-    /// Score the current artifact over the evals dir and commit it to the lineage
-    Run {
-        /// Override the evals dir (default: `<repo>/evals` if present)
-        #[arg(long)]
-        evals: Option<String>,
-    },
-    /// Show the lineage head / best parent / fitness and the watchdog verdict
-    Status,
-}
-
-#[derive(Subcommand)]
+#[derive(Debug, Subcommand)]
 pub enum Command {
     /// Run the MCP server (default subcommand)
     Mcp,
-    /// Run the stream proxy
-    Proxy {
-        /// Override the state dir root
-        #[arg(long)]
-        state_dir: Option<String>,
-        /// Override the listen port
-        #[arg(long)]
-        port: Option<u16>,
-        /// Override the upstream engine port (localhost shorthand)
-        #[arg(long)]
-        engine_port: Option<u16>,
-        /// Override the full upstream engine root URL (e.g. http://127.0.0.1:18020)
-        #[arg(long)]
-        upstream: Option<String>,
-    },
     /// Run the status / long-poll HTTP server (singleton)
     Status {
         /// Override the state dir root
@@ -97,6 +60,9 @@ pub enum Command {
     Server {
         /// Action: status, start, or stop
         action: String,
+        /// Stop even when a task is actively executing
+        #[arg(long)]
+        force: bool,
     },
     /// Manage configuration
     Config,
@@ -105,15 +71,28 @@ pub enum Command {
         /// Target client: claude, antigravity, or all
         #[arg(long, default_value = "all")]
         client: String,
-    },
-    /// Clean state
-    Clean {
-        /// Actually delete (default: dry run, print the plan only)
+        /// Also write/sync the canonical CLAUDE.md and GEMINI.md protocol
+        /// docs alongside the MCP registration
         #[arg(long)]
-        yes: bool,
+        rules: bool,
     },
-    /// Archive stale state debris (never deletes)
-    Archive,
+    /// Audit the canonical LLM contract registry (Cloud- and Local-facing)
+    Contracts {
+        /// Filter by audience: cloud, local, or all
+        #[arg(long, default_value = "all")]
+        audience: String,
+        /// Output format: summary, full, json, markdown, or html
+        #[arg(long, default_value = "summary")]
+        format: String,
+        /// Write the rendered output to a file instead of stdout
+        #[arg(long)]
+        out: Option<String>,
+        /// Drift-verification gate: exit non-zero when CLAUDE.md/GEMINI.md
+        /// diverge from the canonical protocol or any contract cites a
+        /// deleted v1 module path
+        #[arg(long)]
+        check: bool,
+    },
     /// View telemetry and operational statistics
     Stats {
         /// Print machine-readable JSON
@@ -139,11 +118,6 @@ pub enum Command {
         #[arg(long)]
         verify: bool,
     },
-    /// Evo engine
-    Evo {
-        #[command(subcommand)]
-        action: EvoAction,
-    },
     /// (test helper) hold a task slot for a few seconds
     #[command(name = "__sem_child", hide = true)]
     __SemChild {
@@ -164,221 +138,6 @@ pub enum Command {
         /// Path to the JSON JobSpec file
         spec_path: String,
     },
-    /// (internal) persistent owner of a managed llama.cpp server
-    #[command(name = "__engine_supervisor", hide = true)]
-    __EngineSupervisor {
-        #[arg(long)]
-        state_dir: String,
-        #[arg(long)]
-        endpoint: String,
-        #[arg(long)]
-        model: String,
-        #[arg(long)]
-        launch_command: String,
-        #[arg(long)]
-        boot_timeout_ms: u64,
-    },
-}
-
-/// Build a human-readable plan listing what *would* be deleted.
-fn format_plan(plan: &pruner::PrunePlan) -> String {
-    if plan.is_empty() {
-        return "nothing to clean\n".to_string();
-    }
-    let mut out = String::new();
-    for p in &plan.sessions {
-        out.push_str(&format!("session   {}\n", p.display()));
-    }
-    for p in &plan.tasks {
-        out.push_str(&format!("task      {}\n", p.display()));
-    }
-    for p in &plan.telemetry {
-        out.push_str(&format!("telemetry {}\n", p.display()));
-    }
-    for p in &plan.evo {
-        out.push_str(&format!("evo       {}\n", p.display()));
-    }
-    for p in &plan.scratch {
-        out.push_str(&format!("scratch   {}\n", p.display()));
-    }
-    for p in &plan.tombstones {
-        out.push_str(&format!("tombstone {}\n", p.display()));
-    }
-    out
-}
-
-/// Run the `clean` subcommand against `state_dir`.
-///
-/// Without `yes`: build a default policy, compute the plan, and return the
-/// plan text (nothing is deleted). With `yes`: apply the plan and return one
-/// line per deletion. Errors are returned as a typed message string.
-pub fn run_clean(state_dir: &std::path::Path, yes: bool) -> Result<String, String> {
-    let policy = pruner::PrunePolicy::default();
-    let mut plan = pruner::plan(state_dir, &policy);
-
-    if !yes {
-        return Ok(format_plan(&plan));
-    }
-
-    let deleted = pruner::apply(state_dir, &mut plan).map_err(|e| e.to_string())?;
-    let _ = pruner::record_last_prune(state_dir, pruner::PrunePolicy::default().max_age_ms);
-
-    let mut out = String::new();
-    for p in &plan.sessions {
-        out.push_str(&format!("deleted session   {}\n", p.display()));
-    }
-    for p in &plan.tasks {
-        out.push_str(&format!("deleted task      {}\n", p.display()));
-    }
-    for p in &plan.telemetry {
-        out.push_str(&format!("deleted telemetry {}\n", p.display()));
-    }
-    for p in &plan.evo {
-        out.push_str(&format!("deleted evo       {}\n", p.display()));
-    }
-    for p in &plan.scratch {
-        out.push_str(&format!("deleted scratch   {}\n", p.display()));
-    }
-    for p in &plan.tombstones {
-        out.push_str(&format!("deleted tombstone {}\n", p.display()));
-    }
-    let cwd_scratch = std::path::Path::new(".scratch");
-    if cwd_scratch.is_dir()
-        && let Ok(ws_deleted) =
-            pruner::prune_scratch_dir(cwd_scratch, pruner::DEFAULT_SCRATCH_TTL_MS, None)
-        && ws_deleted > 0
-    {
-        out.push_str(&format!(
-            "deleted {ws_deleted} workspace .scratch item(s)\n"
-        ));
-    }
-    out.push_str(&format!("deleted {deleted} item(s)\n"));
-    Ok(out)
-}
-
-/// The lineage file location under the state dir.
-#[cfg(feature = "evo")]
-fn evo_lineage_path(state: &state::StateDir) -> std::path::PathBuf {
-    state.evo().join("lineage.jsonl")
-}
-
-/// Resolve the evals dir: an explicit override, else the repo's `evals/`
-/// (checked relative to the current dir, then one level up for the crate
-/// layout). A missing dir is a typed, actionable error.
-#[cfg(feature = "evo")]
-fn resolve_evals_dir(override_dir: Option<&str>) -> Result<std::path::PathBuf, String> {
-    if let Some(dir) = override_dir {
-        let p = std::path::PathBuf::from(dir);
-        if p.is_dir() {
-            return Ok(p);
-        }
-        return Err(format!(
-            "evo: evals dir not found: {} (pass a valid --evals path)",
-            p.display()
-        ));
-    }
-    for candidate in ["evals", "../evals"] {
-        let p = std::path::PathBuf::from(candidate);
-        if p.is_dir() {
-            return Ok(p);
-        }
-    }
-    Err(
-        "evo: no evals dir found (looked for ./evals and ../evals); \
-         pass --evals <dir> pointing at a dir of task subdirectories"
-            .to_string(),
-    )
-}
-
-/// Run the `evo run` subcommand: score the current artifact over the evals
-/// dir, commit it into `<state>/evo/lineage.jsonl`, and return the report
-/// text to print.
-#[cfg(feature = "evo")]
-pub fn run_evo(evals_override: Option<&str>, state: &state::StateDir) -> Result<String, String> {
-    let evals_dir = resolve_evals_dir(evals_override)?;
-    let report =
-        optimizer::score_artifact(&evals_dir, Variant::Golden).map_err(|e| format!("evo: {e}"))?;
-
-    let path = evo_lineage_path(state);
-    let mut lineage = Lineage::load(&path).map_err(|e| format!("evo: {e}"))?;
-    let now_ms = now_epoch_ms();
-    let artifact_ref = format!("artifact://{}@{}", evals_dir.display(), now_ms);
-    let id = optimizer::commit_artifact(&mut lineage, artifact_ref, &report, now_ms)
-        .map_err(|e| format!("evo: {e}"))?;
-    lineage.save().map_err(|e| format!("evo: {e}"))?;
-
-    let mut out = String::new();
-    out.push_str(&format!("evo run: evals={}\n", evals_dir.display()));
-    for e in &report.entries {
-        let (label, fitness) = match &e.outcome {
-            Outcome::Pass => ("pass", "1.0".to_string()),
-            Outcome::Fail(_) => ("fail", "0.0".to_string()),
-            Outcome::Error(reason) => {
-                out.push_str(&format!("  {}  error  ({reason})\n", e.task_id));
-                continue;
-            }
-        };
-        out.push_str(&format!("  {}  {}  fitness={fitness}\n", e.task_id, label));
-    }
-    let mean = report
-        .mean_fitness()
-        .map(|f| format!("{f:.4}"))
-        .unwrap_or_else(|| "n/a (no scoreable tasks)".to_string());
-    out.push_str(&format!("mean fitness: {mean}\n"));
-    out.push_str(&format!("committed: {id} -> {}\n", path.display()));
-    Ok(out)
-}
-
-/// Run the `evo status` subcommand: load the lineage and return the report
-/// text (head / best parent / fitness + the watchdog verdict).
-#[cfg(feature = "evo")]
-pub fn evo_status(state: &state::StateDir) -> Result<String, String> {
-    let path = evo_lineage_path(state);
-    let lineage = Lineage::load(&path).map_err(|e| format!("evo: {e}"))?;
-
-    let mut out = String::new();
-    out.push_str(&format!("evo status: lineage={}\n", path.display()));
-    out.push_str(&format!("nodes: {}\n", lineage.nodes().len()));
-
-    if lineage.nodes().is_empty() {
-        out.push_str("verdict: empty (no commits yet)\n");
-        return Ok(out);
-    }
-
-    let head = lineage.head();
-    let best = lineage.best_parent();
-    out.push_str(&format!(
-        "head: {}\n",
-        head.map(|n| format!("{} (fitness={})", n.id, fmt_fitness(n.fitness)))
-            .unwrap_or_else(|| "n/a (no scored leaf)".to_string())
-    ));
-    out.push_str(&format!(
-        "best_parent: {}\n",
-        best.map(|n| format!("{} (fitness={})", n.id, fmt_fitness(n.fitness)))
-            .unwrap_or_else(|| "n/a (no scored node)".to_string())
-    ));
-
-    let verdict = watchdog::evaluate(&lineage, now_epoch_ms());
-    out.push_str(&format!("watchdog: {}\n", fmt_verdict(&verdict)));
-    Ok(out)
-}
-
-#[cfg(feature = "evo")]
-fn fmt_fitness(f: Option<f64>) -> String {
-    f.map(|x| format!("{x:.4}"))
-        .unwrap_or_else(|| "n/a".to_string())
-}
-
-#[cfg(feature = "evo")]
-fn fmt_verdict(v: &WatchdogVerdict) -> String {
-    match v {
-        WatchdogVerdict::Empty => "empty (no commits yet)".to_string(),
-        WatchdogVerdict::Healthy => "healthy".to_string(),
-        WatchdogVerdict::StalledOld => "stalled (newest commit older than 7 days)".to_string(),
-        WatchdogVerdict::StalledNoImprovement => {
-            "stalled (no fitness improvement in the last 5 commits)".to_string()
-        }
-    }
 }
 
 /// Current wall-clock time as epoch milliseconds.
@@ -389,45 +148,41 @@ fn now_epoch_ms() -> u64 {
 /// Run the `server` subcommand against the engine lifecycle.
 ///
 /// `status` runs the canary and returns one honest line: `healthy: model {id}
-/// listed` (where `{id}` is the detected model id) or `unhealthy: {reason}`
-/// (the verbatim reason). The model id is resolved dynamically — when
-/// `config.model` is `None` or `"auto"` the canary auto-binds to the engine's
-/// single served model, so the report names what is actually running (never a
-/// stale configured value, and never an `unwrap` panic). `start` boots the
-/// engine (an already-healthy engine is a success short-circuit, printed as
-/// such). `stop` stops it. Returns the line to print plus whether the action
-/// succeeded (drives the exit code). Errors are returned as a typed message
-/// string.
+/// listed` (where `{id}` is the detected model id), `healthy (model endpoint
+/// unavailable)` when the engine answers health but no model id can be
+/// confirmed, or `unhealthy: {reason}` (the verbatim reason). The model id is
+/// resolved dynamically — when `config.model` is `None` or `"auto"` the canary
+/// auto-binds to the engine's single served model, so the report names what is
+/// actually running (never a stale configured value, and never an `unwrap`
+/// panic). `start` boots the engine (an already-healthy engine is a success
+/// short-circuit, printed as such). `stop` stops it; without `force` it refuses
+/// while a task is queued or actively executing — stopping would kill the
+/// worker's engine mid-dispatch. Returns the line to print plus whether the
+/// action succeeded (drives the exit code). Errors are returned as a typed
+/// message string.
 pub async fn run_server(
     action: &str,
     config: &config::Config,
     state: &state::StateDir,
+    force: bool,
 ) -> Result<(String, bool), String> {
     let lc = engine::EngineLifecycle::new(config, state);
     match action {
         "status" => {
-            if engine::backend::Backend::from_config(config) == engine::backend::Backend::LlamaCpp {
-                return match lc.readiness().await {
-                    Ok(()) => {
-                        let detected = lc.canary_model().await.unwrap_or_else(|| {
-                            config.model.clone().unwrap_or_else(|| "auto".into())
-                        });
-                        Ok((format!("healthy: model {detected} listed"), true))
-                    }
-                    Err(e) => Ok((format!("unhealthy: {e}"), false)),
-                };
-            }
             // Adaptive model resolution: `None` / `"auto"` binds to the
             // engine's single served model; an explicit value is validated
             // against `/v1/models`. `canary_model` returns the *same* detected
             // id the canary validated (never a second, inconsistent probe).
             let healthy = lc.canary().await;
             let line = if healthy {
-                let detected = lc
-                    .canary_model()
-                    .await
-                    .unwrap_or_else(|| config.model.clone().unwrap_or_else(|| "auto".into()));
-                format!("healthy: model {detected} listed")
+                match lc.canary_model().await {
+                    Some(detected) => format!("healthy: model {detected} listed"),
+                    // The engine is healthy (a /health candidate answered)
+                    // but the models endpoint could not confirm a model id
+                    // (transport error, non-200, or an ambiguous/empty list).
+                    // Report that honestly — never fabricate a model name.
+                    None => "healthy (model endpoint unavailable)".to_string(),
+                }
             } else {
                 "unhealthy: canary failed (engine not healthy)".to_string()
             };
@@ -440,10 +195,35 @@ pub async fn run_server(
             }
             Err(e) => Err(format!("server: {e}")),
         },
-        "stop" => match lc.stop().await {
-            Ok(()) => Ok(("engine stopped".to_string(), true)),
-            Err(e) => Err(format!("server: {e}")),
-        },
+        "stop" => {
+            // Refuse to kill the engine under an active task unless the
+            // caller forces it: the worker's in-flight session would lose its
+            // engine mid-dispatch.
+            if !force {
+                let registry = task::registry::TaskRegistry::new(state);
+                let active: Vec<String> = registry
+                    .list()
+                    .await
+                    .into_iter()
+                    .filter(|t| {
+                        t.status == task::registry::TaskStatus::Executing
+                            || t.status == task::registry::TaskStatus::Queued
+                    })
+                    .map(|t| t.id)
+                    .collect();
+                if !active.is_empty() {
+                    return Err(format!(
+                        "server: refusing to stop while {} task(s) are active ({}); re-run with --force to stop anyway",
+                        active.len(),
+                        active.join(", ")
+                    ));
+                }
+            }
+            match lc.stop().await {
+                Ok(()) => Ok(("engine stopped".to_string(), true)),
+                Err(e) => Err(format!("server: {e}")),
+            }
+        }
         other => Err(format!(
             "server: unknown action '{other}' (expected status, start, or stop)"
         )),
@@ -558,6 +338,18 @@ pub fn run_install(
     client: &str,
     config_path_override: Option<&std::path::Path>,
 ) -> Result<String, String> {
+    run_install_with_rules(client, config_path_override, false)
+}
+
+/// `run_install` plus the `--rules` sync: writes the canonical
+/// `cloud::LEAD_ARCHITECT_PROTOCOL` bytes to `CLAUDE.md` and `GEMINI.md` in
+/// the current working directory (the repo root convention), atomically via
+/// temp+rename, and reports one line per file.
+fn run_install_with_rules(
+    client: &str,
+    config_path_override: Option<&std::path::Path>,
+    rules: bool,
+) -> Result<String, String> {
     let targets: Vec<&str> = match client {
         "claude" => vec!["claude"],
         "antigravity" => vec!["antigravity"],
@@ -578,7 +370,75 @@ pub fn run_install(
         out.push_str(&line);
         out.push('\n');
     }
+    if rules {
+        for name in ["CLAUDE.md", "GEMINI.md"] {
+            let path = std::path::PathBuf::from(name);
+            let protocol = crate::contracts::cloud::LEAD_ARCHITECT_PROTOCOL;
+            let current = std::fs::read_to_string(&path).ok();
+            if current.as_deref() == Some(protocol) {
+                out.push_str(&format!("install: {} already canonical\n", name));
+                continue;
+            }
+            let tmp = path.with_extension("md.tmp");
+            std::fs::write(&tmp, protocol)
+                .map_err(|e| format!("install: cannot write {}: {e}", tmp.display()))?;
+            std::fs::rename(&tmp, &path).map_err(|e| {
+                format!(
+                    "install: cannot rename {} -> {}: {e}",
+                    tmp.display(),
+                    path.display()
+                )
+            })?;
+            out.push_str(&format!("install: wrote canonical {name}\n"));
+        }
+    }
     Ok(out)
+}
+
+/// Run the `contracts` subcommand: render (or drift-check) the canonical
+/// contract registry. Pure rendering lives in
+/// [`crate::contracts::render`]; this is the IO / exit-code shell.
+fn run_contracts(
+    audience: &str,
+    format: &str,
+    out: Option<&str>,
+    check: bool,
+) -> Result<String, String> {
+    if check {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let report = crate::contracts::render::run_check(&root);
+        if report.ok() {
+            return Ok("contracts check: OK (docs canonical, no deleted v1 paths)".to_string());
+        }
+        let mut msg = String::from("contracts check: DRIFT DETECTED\n");
+        for f in &report.failures {
+            msg.push_str("  - ");
+            msg.push_str(f);
+            msg.push('\n');
+        }
+        return Err(msg);
+    }
+
+    let entries = crate::contracts::render::filter(&crate::contracts::all_contracts(), Some(audience));
+    let rendered = match format {
+        "summary" => crate::contracts::render::render_summary(&entries),
+        "full" | "markdown" => crate::contracts::render::render_markdown(&entries),
+        "json" => crate::contracts::render::render_json(&entries),
+        "html" => crate::contracts::render::render_html(&entries),
+        other => {
+            return Err(format!(
+                "contracts: unknown format '{other}' (expected summary, full, json, markdown, or html)"
+            ));
+        }
+    };
+    match out {
+        Some(path) => {
+            std::fs::write(path, rendered)
+                .map_err(|e| format!("contracts: cannot write {path}: {e}"))?;
+            Ok(format!("contracts: wrote {} contract(s) to {path}", entries.len()))
+        }
+        None => Ok(rendered),
+    }
 }
 
 /// Run the CLI application from command-line arguments.
@@ -594,8 +454,6 @@ pub async fn run_with(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let loaded = config::load().map_err(|e| format!("config: {e}"))?;
             let state = state::StateDir::from_config(&loaded.config);
             let _ = state.ensure();
-            // Non-blocking auto-pruning pass on boot if .last_prune is older than 24h.
-            pruner::maybe_auto_prune(state.root());
             // Boot reaper (lock-guarded, runs once): reconcile orphans left by a
             // reboot/crash and reclaim stale slots before anything else serves.
             task::wait::boot_reap(&state).await;
@@ -606,18 +464,8 @@ pub async fn run_with(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 // Best-effort, non-blocking bring-up of the status server
                 // (lock → probe → spawn if down → release). Never blocks serve.
                 task::wait::ensure_status_server(&state, loaded.config.ports.status).await;
-                // Best-effort, non-blocking bring-up of the stream proxy.
-                let upstream_root = proxy::resolve_upstream_root(&loaded.config, None);
-                proxy::ensure_proxy_server_for_upstream(
-                    &state,
-                    loaded.config.ports.proxy,
-                    &upstream_root,
-                )
-                .await;
                 let state = state.clone();
                 let status_port = loaded.config.ports.status;
-                let proxy_port = loaded.config.ports.proxy;
-                let upstream_root = upstream_root.clone();
                 Some(tokio::spawn(async move {
                     let mut ticker = tokio::time::interval(std::time::Duration::from_secs(5));
                     ticker.tick().await; // skip immediate tick
@@ -635,18 +483,6 @@ pub async fn run_with(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                         if !status_up {
                             task::wait::ensure_status_server(&state, status_port).await;
                         }
-
-                        let active_proxy = proxy::active_proxy_port(&state, proxy_port);
-                        let proxy_up = proxy::probe_port(active_proxy).await
-                            || (active_proxy != proxy_port && proxy::probe_port(proxy_port).await);
-                        if !proxy_up {
-                            proxy::ensure_proxy_server_for_upstream(
-                                &state,
-                                proxy_port,
-                                &upstream_root,
-                            )
-                            .await;
-                        }
                     }
                 }))
             };
@@ -654,33 +490,6 @@ pub async fn run_with(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             if let Some(supervisor) = supervisor {
                 supervisor.abort();
             }
-            res?;
-        }
-        Command::Proxy {
-            state_dir,
-            port,
-            engine_port,
-            upstream,
-        } => {
-            let loaded = config::load().map_err(|e| format!("config: {e}"))?;
-            let state = match state_dir {
-                Some(dir) => state::StateDir::new(crate::platform::to_host_path(dir)),
-                None => state::StateDir::from_config(&loaded.config),
-            };
-            let _ = state.ensure();
-            let port = port.unwrap_or(loaded.config.ports.proxy);
-            let upstream_root = upstream
-                .unwrap_or_else(|| proxy::resolve_upstream_root(&loaded.config, engine_port));
-            let server = proxy::ProxyServer::from_upstream_url(&state, upstream_root);
-            if !server.try_acquire_lock_with_retry(20, 50).await {
-                // Another live process holds the singleton lock: exit 0 with a
-                // single stderr line (never fight a live keeper).
-                eprintln!("proxy already running");
-                return Ok(());
-            }
-            let res = server.clone().serve(port).await;
-            let _ = std::fs::remove_file(state.ports().join("proxy.port"));
-            server.release_lock();
             res?;
         }
         Command::Status { state_dir, port } => {
@@ -729,11 +538,11 @@ pub async fn run_with(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let port = port.unwrap_or(18030);
             task::trace::serve_trace(&state, port).await?;
         }
-        Command::Server { action } => {
+        Command::Server { action, force } => {
             let loaded = config::load().map_err(|e| format!("config: {e}"))?;
             let state = state::StateDir::from_config(&loaded.config);
             let _ = state.ensure();
-            match run_server(&action, &loaded.config, &state).await {
+            match run_server(&action, &loaded.config, &state, force).await {
                 Ok((text, ok)) => {
                     println!("{text}");
                     if !ok {
@@ -752,18 +561,8 @@ pub async fn run_with(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 std::process::exit(1);
             }
         }
-        Command::Install { client } => match run_install(&client, None) {
-            Ok(text) => print!("{text}"),
-            Err(msg) => {
-                eprintln!("castor: {msg}");
-                std::process::exit(1);
-            }
-        },
-        Command::Clean { yes } => {
-            let loaded = config::load().map_err(|e| format!("config: {e}"))?;
-            let state = state::StateDir::from_config(&loaded.config);
-            let _ = state.ensure();
-            match run_clean(state.root(), yes) {
+        Command::Install { client, rules } => {
+            match run_install_with_rules(&client, None, rules) {
                 Ok(text) => print!("{text}"),
                 Err(msg) => {
                     eprintln!("castor: {msg}");
@@ -771,23 +570,18 @@ pub async fn run_with(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-        Command::Archive => {
-            let loaded = config::load().map_err(|e| format!("config: {e}"))?;
-            let state = state::StateDir::from_config(&loaded.config);
-            let _ = state.ensure();
-            match pruner::archive_state(state.root()) {
-                Ok(lines) if lines.is_empty() => println!("nothing to archive"),
-                Ok(lines) => {
-                    for line in lines {
-                        println!("{line}");
-                    }
-                }
-                Err(msg) => {
-                    eprintln!("castor: {msg}");
-                    std::process::exit(1);
-                }
+        Command::Contracts {
+            audience,
+            format,
+            out,
+            check,
+        } => match run_contracts(&audience, &format, out.as_deref(), check) {
+            Ok(text) => println!("{text}"),
+            Err(msg) => {
+                eprintln!("castor: {msg}");
+                std::process::exit(1);
             }
-        }
+        },
         Command::Stats {
             json,
             since,
@@ -877,44 +671,6 @@ pub async fn run_with(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
         }
-        Command::Evo { action } => {
-            #[cfg(feature = "evo")]
-            {
-                let loaded = config::load().map_err(|e| format!("config: {e}"))?;
-                let state = state::StateDir::from_config(&loaded.config);
-                let _ = state.ensure();
-                // `run_task` builds its own current-thread tokio runtime, so the
-                // evo work must run outside the `#[tokio::main]` runtime. We
-                // spawn a plain std thread for that.
-                let (tx, rx) = std::sync::mpsc::channel();
-                std::thread::spawn(move || {
-                    let result = match action {
-                        EvoAction::Run { evals } => run_evo(evals.as_deref(), &state),
-                        EvoAction::Status => evo_status(&state),
-                    };
-                    let _ = tx.send(result);
-                });
-                match rx.recv() {
-                    Ok(Ok(text)) => print!("{text}"),
-                    Ok(Err(msg)) => {
-                        eprintln!("castor: {msg}");
-                        std::process::exit(1);
-                    }
-                    Err(_) => {
-                        eprintln!("castor: evo worker thread panicked");
-                        std::process::exit(1);
-                    }
-                }
-            }
-            #[cfg(not(feature = "evo"))]
-            {
-                let _ = &action;
-                eprintln!(
-                    "castor: the `evo` subcommand requires the `evo` feature (--features evo)"
-                );
-                std::process::exit(1);
-            }
-        }
         Command::__SemChild {
             state_dir,
             task_id,
@@ -923,29 +679,11 @@ pub async fn run_with(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         } => {
             let state = state::StateDir::new(state_dir);
             let _ = state.ensure();
-            let sem = task::semaphore::TaskSemaphore::new(&state, max_slots);
-            let lease = sem.acquire(&task_id).await;
+            let gate = task::semaphore::TaskGate::new(&state, max_slots);
+            let guard = gate.acquire(&task_id).await.expect("slot acquire");
             println!("HELD");
             tokio::time::sleep(std::time::Duration::from_secs(hold_secs)).await;
-            let _ = sem.release(&lease);
-        }
-        Command::__EngineSupervisor {
-            state_dir,
-            endpoint,
-            model,
-            launch_command,
-            boot_timeout_ms,
-        } => {
-            engine::supervisor::run(
-                state::StateDir::new(state_dir),
-                endpoint,
-                model,
-                launch_command,
-                std::env::var("CASTOR_SUPERVISOR_TOKEN")
-                    .map_err(|e| format!("missing supervisor control token: {e}"))?,
-                boot_timeout_ms,
-            )
-            .await?;
+            guard.release();
         }
         Command::__Worker { spec_path } => {
             let _ = tracing_subscriber::fmt()
@@ -1004,12 +742,9 @@ mod tests {
 
     #[test]
     fn all_subcommands_parse() {
-        for name in [
-            "mcp", "proxy", "status", "server", "config", "install", "clean", "stats", "evo",
-        ] {
+        for name in ["mcp", "status", "server", "config", "install", "stats"] {
             let args: Vec<&str> = match name {
                 "server" => vec!["castor", "server", "status"],
-                "evo" => vec!["castor", "evo", "status"],
                 _ => vec!["castor", name],
             };
             let cli = Cli::parse_from(args);
@@ -1023,239 +758,18 @@ mod tests {
         assert!(matches!(
             cli.command,
             Some(Command::Server {
-                action
+                action,
+                force: false,
             }) if action == "start"
         ));
     }
 
-    #[test]
-    fn clean_parses_yes_flag() {
-        let cli = Cli::parse_from(["castor", "clean", "--yes"]);
-        assert!(matches!(cli.command, Some(Command::Clean { yes: true })));
-        let cli = Cli::parse_from(["castor", "clean"]);
-        assert!(matches!(cli.command, Some(Command::Clean { yes: false })));
-    }
-
-    // --- run_clean behavior tests -------------------------------------------
-
-    use std::io::Write;
-    use std::time::{Duration, SystemTime};
-
     static CLEAN_TMP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-    fn clean_tmp_dir() -> std::path::PathBuf {
+    fn clean_tmp_dir() -> (std::path::PathBuf, crate::platform::TempDirGuard) {
         let n = CLEAN_TMP.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let p = std::env::temp_dir().join(format!("castor-clean-{}-{}", std::process::id(), n));
-        let _ = std::fs::remove_dir_all(&p);
-        std::fs::create_dir_all(&p).unwrap();
-        p
-    }
-
-    fn set_mtime(path: &std::path::Path, t: SystemTime) {
-        let times = std::fs::FileTimes::new().set_modified(t);
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-            const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
-            if let Ok(f) = std::fs::OpenOptions::new()
-                .access_mode(FILE_WRITE_ATTRIBUTES)
-                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-                .open(path)
-            {
-                let _ = f.set_times(times);
-            }
-        }
-        #[cfg(not(windows))]
-        {
-            if let Ok(f) = std::fs::File::open(path) {
-                let _ = f.set_times(times);
-            }
-        }
-    }
-
-    /// A session dir with a terminal event, mtime 30 days old (past 14-day
-    /// retention) so the default policy prunes it.
-    fn make_old_session(root: &std::path::Path, id: &str) -> std::path::PathBuf {
-        let dir = root.join("sessions").join(id);
-        std::fs::create_dir_all(&dir).unwrap();
-        let events = dir.join("events.jsonl");
-        let mut f = std::fs::File::create(&events).unwrap();
-        writeln!(f, r#"{{"type":"session_start"}}"#).unwrap();
-        writeln!(f, r#"{{"type":"session_end"}}"#).unwrap();
-        f.flush().unwrap();
-        drop(f);
-        let old = SystemTime::now() - Duration::from_secs(30 * 86_400);
-        set_mtime(&events, old);
-        set_mtime(&dir, old);
-        dir
-    }
-
-    #[test]
-    fn run_clean_dry_run_deletes_nothing() {
-        let root = clean_tmp_dir();
-        let _ = std::fs::create_dir_all(root.join("tasks").join("slots"));
-        let _ = std::fs::create_dir_all(root.join("telemetry"));
-        let _ = std::fs::create_dir_all(root.join("locks"));
-        let _ = std::fs::create_dir_all(root.join("evo"));
-        let session = make_old_session(&root, "s_old");
-
-        let out = run_clean(&root, false).expect("dry run should succeed");
-        // Plan text names the old session.
-        assert!(
-            out.contains("s_old"),
-            "plan should list the old session: {out}"
-        );
-        // Nothing was deleted.
-        assert!(session.exists(), "dry run must not delete the session");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn run_clean_yes_deletes() {
-        let root = clean_tmp_dir();
-        let _ = std::fs::create_dir_all(root.join("tasks").join("slots"));
-        let _ = std::fs::create_dir_all(root.join("telemetry"));
-        let _ = std::fs::create_dir_all(root.join("locks"));
-        let _ = std::fs::create_dir_all(root.join("evo"));
-        let session = make_old_session(&root, "s_old");
-
-        let out = run_clean(&root, true).expect("apply should succeed");
-        // One line per deletion, plus the summary.
-        assert!(
-            out.contains("deleted session"),
-            "should report the deletion: {out}"
-        );
-        assert!(
-            out.contains("s_old"),
-            "deletion line should name the session: {out}"
-        );
-        // The session is actually gone.
-        assert!(!session.exists(), "apply must delete the session");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    // --- run_evo / evo_status behavior tests ---------------------------------
-
-    #[cfg(feature = "evo")]
-    static EVO_TMP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-    #[cfg(feature = "evo")]
-    fn evo_tmp_dir() -> std::path::PathBuf {
-        let n = EVO_TMP.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let p = std::env::temp_dir().join(format!("castor-evo-{}-{}", std::process::id(), n));
-        let _ = std::fs::remove_dir_all(&p);
-        std::fs::create_dir_all(&p).unwrap();
-        p
-    }
-
-    #[cfg(feature = "evo")]
-    /// Write a minimal passing task dir (same pattern as optimizer tests).
-    fn write_pass_task(task_dir: &std::path::Path) {
-        std::fs::create_dir_all(task_dir.join("fixture")).unwrap();
-        std::fs::write(
-            task_dir.join("task.toml"),
-            "id = \"t1\"\nprompt = \"p\"\ntimeout_s = 10\ntags = []\n[scorer]\nchecks = []\n",
-        )
-        .unwrap();
-        std::fs::write(
-            task_dir.join("trace.jsonl"),
-            "{\"timestamp\":\"t\",\"sessionId\":\"s\",\"type\":\"assistant_message\",\"content\":\"done\",\"toolCalls\":[]}\n",
-        )
-        .unwrap();
-    }
-
-    #[cfg(feature = "evo")]
-    #[test]
-    fn run_evo_appends_node_and_prints_fitness() {
-        let root = evo_tmp_dir();
-        let state = state::StateDir::new(&root);
-        let _ = state.ensure();
-
-        // Temp evals dir with one passing task.
-        let evals = root.join("evals");
-        std::fs::create_dir_all(&evals).unwrap();
-        write_pass_task(&evals.join("t1"));
-
-        let out = run_evo(Some(&evals.to_string_lossy()), &state).expect("run_evo should succeed");
-        assert!(out.contains("mean fitness: 1.0000"), "{out}");
-        assert!(out.contains("committed:"), "{out}");
-
-        // The lineage file now has one node.
-        let lin = Lineage::load(&evo_lineage_path(&state)).unwrap();
-        assert_eq!(lin.nodes().len(), 1);
-        assert_eq!(lin.nodes()[0].fitness, Some(1.0));
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[cfg(feature = "evo")]
-    #[test]
-    fn evo_status_empty_lineage() {
-        let root = evo_tmp_dir();
-        let state = state::StateDir::new(&root);
-        let _ = state.ensure();
-
-        let out = evo_status(&state).expect("status should succeed");
-        assert!(out.contains("nodes: 0"), "{out}");
-        assert!(out.contains("verdict: empty"), "{out}");
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[cfg(feature = "evo")]
-    #[test]
-    fn evo_status_stalled_old() {
-        let root = evo_tmp_dir();
-        let state = state::StateDir::new(&root);
-        let _ = state.ensure();
-
-        // Fabricate a lineage with a very old commit.
-        let path = evo_lineage_path(&state);
-        std::fs::write(
-            &path,
-            "{\"id\":\"a\",\"parents\":[],\"fitness\":1.0,\"artifact_ref\":\"x\",\"created_at\":\"2020-01-01T00:00:00.000Z\"}\n",
-        )
-        .unwrap();
-
-        let out = evo_status(&state).expect("status should succeed");
-        assert!(out.contains("stalled"), "{out}");
-        assert!(out.contains("older than 7 days"), "{out}");
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[cfg(feature = "evo")]
-    #[test]
-    fn evo_status_stalled_no_improvement() {
-        let root = evo_tmp_dir();
-        let state = state::StateDir::new(&root);
-        let _ = state.ensure();
-
-        // Fabricate 5 recent commits (within the last day, so the
-        // StalledOld rule cannot fire) with the same fitness (no improvement).
-        let now = now_epoch_ms();
-        let mut lines = String::new();
-        for i in 0..5 {
-            let parents = if i == 0 {
-                "[]".to_string()
-            } else {
-                format!("[\"n{}\"]", i - 1)
-            };
-            let created = optimizer::iso8601_utc(now - (5 - i) * 3_600_000);
-            lines.push_str(&format!(
-                "{{\"id\":\"n{}\",\"parents\":{},\"fitness\":0.5,\"artifact_ref\":\"x\",\"created_at\":\"{}\"}}\n",
-                i, parents, created
-            ));
-        }
-        let path = evo_lineage_path(&state);
-        std::fs::write(&path, &lines).unwrap();
-
-        let out = evo_status(&state).expect("status should succeed");
-        assert!(out.contains("stalled"), "{out}");
-        assert!(out.contains("no fitness improvement"), "{out}");
-
-        let _ = std::fs::remove_dir_all(&root);
+        let guard = crate::platform::TempDirGuard::new(&format!("castor-clean-{n}"));
+        (guard.path().to_path_buf(), guard)
     }
 
     // --- run_server behavior tests ------------------------------------------
@@ -1287,55 +801,131 @@ mod tests {
             model: Some("test-model".into()),
             base_url: None,
             api_key: None,
-            engine_type: None,
             launch_command: None,
             stop_command: None,
             max_context: None,
             ports: config::Ports {
                 engine: port,
                 status: 0,
-                proxy: 0,
             },
             max_concurrent_tasks: 1,
             tool_prefix: String::new(),
             searxng_url: None,
             brave_api_key: None,
-            openalex_email: None,
-            openalex_api_key: None,
             boot_timeout_secs: 180,
+            dgi_enabled: true,
             dgi_reject_margin: 1.5,
             dgi_bypass_warm_session: false,
+            dgi_reasoning_effort: "low".to_string(),
+            dgi_timeout_secs: 30,
+            dgi_fail_open: false,
             reasoning_open_tag: concat!("<th", "ink>").to_string(),
             reasoning_close_tag: concat!("</th", "ink>").to_string(),
             turn_timeout_secs: 600,
             max_turn_reasoning_tokens: 16384,
             tool_spill_bytes: 16384,
             workspace_skeleton_prefix: true,
+            extra_body: None,
             state_dir: state.root().to_path_buf(),
         }
     }
 
     #[tokio::test]
     async fn run_server_status_reports_canary() {
-        let state = state::StateDir::new(clean_tmp_dir());
+        let (state_dir, _guard) = clean_tmp_dir();
+        let state = state::StateDir::new(state_dir);
         let _ = state.ensure();
 
         // Healthy: the mock lists the configured model.
         let port = start_models_mock(vec!["test-model".into()]).await;
         let cfg = server_test_config(&state, port);
-        let (line, ok) = run_server("status", &cfg, &state).await.unwrap();
+        let (line, ok) = run_server("status", &cfg, &state, false).await.unwrap();
         assert_eq!(line, "healthy: model test-model listed");
         assert!(ok, "healthy status must exit 0");
 
         // Unhealthy: nothing listens on the engine port (offline, ephemeral).
         let cfg2 = server_test_config(&state, 1);
-        let (line2, ok2) = run_server("status", &cfg2, &state).await.unwrap();
+        let (line2, ok2) = run_server("status", &cfg2, &state, false).await.unwrap();
         assert_eq!(line2, "unhealthy: canary failed (engine not healthy)");
         assert!(!ok2, "unhealthy status must exit 1");
 
         // Unknown action is a typed error.
-        let err = run_server("reboot", &cfg, &state).await.unwrap_err();
+        let err = run_server("reboot", &cfg, &state, false).await.unwrap_err();
         assert!(err.contains("unknown action"), "{err}");
+
+        let _ = std::fs::remove_dir_all(state.root());
+    }
+
+    #[tokio::test]
+    async fn server_status_reports_unavailable_endpoint_honestly() {
+        // A healthy engine whose models endpoint cannot confirm a model id
+        // (404) must report `healthy (model endpoint unavailable)` — never a
+        // fabricated model name like `auto`.
+        let (state_dir, _guard) = clean_tmp_dir();
+        let state = state::StateDir::new(state_dir);
+        let app = axum::Router::new().route(
+            "/health",
+            axum::routing::get(|| async { axum::Json(serde_json::json!({"status": "ok"})) }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let mut cfg = server_test_config(&state, port);
+        // Pin the base URL to the mock. The configured model is `auto`, so
+        // readiness short-circuits on health-ok without a model check, while
+        // `canary_model` (which needs the models endpoint to bind) finds no
+        // confirmable id — the honest `None` path.
+        cfg.base_url = Some(format!("http://127.0.0.1:{port}/v1"));
+        cfg.model = Some("auto".into());
+        let (line, ok) = run_server("status", &cfg, &state, false).await.unwrap();
+        assert!(ok, "health-ok engine must exit 0");
+        assert_eq!(line, "healthy (model endpoint unavailable)");
+
+        let _ = std::fs::remove_dir_all(state.root());
+    }
+
+    #[tokio::test]
+    async fn server_stop_refuses_with_active_task_unless_forced() {
+        // With a task actively executing, `stop` (force=false) refuses with a
+        // clear error naming the task; force=true proceeds. The engine itself
+        // is unowned here (no launch/stop command, nothing to kill), so the
+        // forced path exercises the refusal gate only.
+        let (state_dir, _guard) = clean_tmp_dir();
+        let state = state::StateDir::new(state_dir);
+        let cfg = server_test_config(&state, 1);
+
+        // Seed an actively executing task record.
+        let registry = task::registry::TaskRegistry::new(&state);
+        let id = registry
+            .create(
+                "force-test dispatch",
+                "D:/usecastor/castor",
+                "castor_force_test",
+            )
+            .await
+            .unwrap();
+        let _ = registry
+            .update(&id, |t| {
+                t.status = task::registry::TaskStatus::Executing;
+            })
+            .await;
+
+        let err = run_server("stop", &cfg, &state, false).await.unwrap_err();
+        assert!(
+            err.contains("refusing to stop") && err.contains(&id),
+            "expected a clear refusal naming the active task {id}, got: {err}"
+        );
+
+        // force=true proceeds past the gate (the stop itself then fails
+        // honestly because the engine is unowned — that proves the gate was
+        // passed, not the refusal).
+        let err2 = run_server("stop", &cfg, &state, true).await.unwrap_err();
+        assert!(
+            !err2.contains("refusing to stop"),
+            "forced stop must bypass the active-task gate, got: {err2}"
+        );
 
         let _ = std::fs::remove_dir_all(state.root());
     }
@@ -1368,7 +958,8 @@ mod tests {
 
     #[tokio::test]
     async fn run_server_status_reports_auto_bound_model() {
-        let state = state::StateDir::new(clean_tmp_dir());
+        let (state_dir, _guard) = clean_tmp_dir();
+        let state = state::StateDir::new(state_dir);
         let _ = state.ensure();
 
         let port = start_vllm_status_mock().await;
@@ -1377,14 +968,14 @@ mod tests {
         // the engine's single served model; the status reports that id.
         let mut cfg_auto = server_test_config(&state, port);
         cfg_auto.model = None;
-        let (line_auto, ok_auto) = run_server("status", &cfg_auto, &state).await.unwrap();
+        let (line_auto, ok_auto) = run_server("status", &cfg_auto, &state, false).await.unwrap();
         assert_eq!(line_auto, "healthy: model auto-bound-model listed");
         assert!(ok_auto, "auto-bound healthy status must exit 0");
 
         // Adaptive model: `model = "auto"` behaves identically.
         let mut cfg_auto_kw = server_test_config(&state, port);
         cfg_auto_kw.model = Some("auto".into());
-        let (line_kw, ok_kw) = run_server("status", &cfg_auto_kw, &state).await.unwrap();
+        let (line_kw, ok_kw) = run_server("status", &cfg_auto_kw, &state, false).await.unwrap();
         assert_eq!(line_kw, "healthy: model auto-bound-model listed");
         assert!(ok_kw, "auto-keyword healthy status must exit 0");
 
@@ -1393,7 +984,7 @@ mod tests {
         // legacy "no model configured").
         let mut cfg_off = server_test_config(&state, 1);
         cfg_off.model = None;
-        let (line_off, ok_off) = run_server("status", &cfg_off, &state).await.unwrap();
+        let (line_off, ok_off) = run_server("status", &cfg_off, &state, false).await.unwrap();
         assert_eq!(line_off, "unhealthy: canary failed (engine not healthy)");
         assert!(!ok_off, "offline status must exit 1");
 
@@ -1404,17 +995,15 @@ mod tests {
 
     static INSTALL_TMP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-    fn install_tmp_dir() -> std::path::PathBuf {
+    fn install_tmp_dir() -> (std::path::PathBuf, crate::platform::TempDirGuard) {
         let n = INSTALL_TMP.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let p = std::env::temp_dir().join(format!("castor-install-{}-{}", std::process::id(), n));
-        let _ = std::fs::remove_dir_all(&p);
-        std::fs::create_dir_all(&p).unwrap();
-        p
+        let guard = crate::platform::TempDirGuard::new(&format!("castor-install-{n}"));
+        (guard.path().to_path_buf(), guard)
     }
 
     #[test]
     fn install_creates_entry_in_missing_file() {
-        let dir = install_tmp_dir();
+        let (dir, _guard) = install_tmp_dir();
         let cfg = dir.join("mcp_config.json");
         assert!(!cfg.exists());
 
@@ -1434,7 +1023,7 @@ mod tests {
 
     #[test]
     fn install_is_idempotent() {
-        let dir = install_tmp_dir();
+        let (dir, _guard) = install_tmp_dir();
         let cfg = dir.join("mcp_config.json");
 
         let first = run_install("antigravity", Some(&cfg)).unwrap();
@@ -1455,7 +1044,7 @@ mod tests {
 
     #[test]
     fn install_preserves_unrelated_keys() {
-        let dir = install_tmp_dir();
+        let (dir, _guard) = install_tmp_dir();
         let cfg = dir.join("mcp_config.json");
         std::fs::write(
             &cfg,
@@ -1487,7 +1076,7 @@ mod tests {
 
     #[test]
     fn install_updates_existing_entry_in_place() {
-        let dir = install_tmp_dir();
+        let (dir, _guard) = install_tmp_dir();
         let cfg = dir.join("mcp_config.json");
         std::fs::write(
             &cfg,
@@ -1510,7 +1099,7 @@ mod tests {
 
     #[test]
     fn install_rejects_invalid_client() {
-        let dir = install_tmp_dir();
+        let (dir, _guard) = install_tmp_dir();
         let cfg = dir.join("mcp_config.json");
         let err = run_install("gemini", Some(&cfg)).unwrap_err();
         assert!(err.contains("unknown client"), "{err}");
@@ -1520,12 +1109,80 @@ mod tests {
 
     #[test]
     fn install_all_writes_both_targets() {
-        let dir = install_tmp_dir();
+        let (dir, _guard) = install_tmp_dir();
         let cfg = dir.join("mcp_config.json");
         let out = run_install("all", Some(&cfg)).unwrap();
         // With a single override path both targets write the same file;
         // the summary must mention it twice (one line per target).
         assert_eq!(out.lines().count(), 2, "{out}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- contracts subcommand tests -----------------------------------------
+
+    #[test]
+    fn contracts_parses_defaults() {
+        let cli = Cli::parse_from(["castor", "contracts"]);
+        match cli.command {
+            Some(Command::Contracts {
+                audience,
+                format,
+                out,
+                check,
+            }) => {
+                assert_eq!(audience, "all");
+                assert_eq!(format, "summary");
+                assert!(out.is_none());
+                assert!(!check);
+            }
+            other => panic!("expected Contracts, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn contracts_check_gate_passes() {
+        let out = run_contracts("all", "summary", None, true).expect("drift gate must pass");
+        assert!(out.contains("OK"), "{out}");
+    }
+
+    #[test]
+    fn contracts_rejects_unknown_format_and_audience_paths() {
+        let err = run_contracts("all", "yaml", None, false).unwrap_err();
+        assert!(err.contains("unknown format"), "{err}");
+        // An invalid audience is a hard contract of the filter kernel.
+        let result = std::panic::catch_unwind(|| {
+            crate::contracts::render::filter(&crate::contracts::all_contracts(), Some("bogus"))
+        });
+        assert!(result.is_err(), "unknown audience must panic");
+    }
+
+    #[test]
+    fn contracts_summary_json_html_render_clean() {
+        let summary = run_contracts("all", "summary", None, false).unwrap();
+        assert!(summary.contains("cloud.server-instructions"));
+        assert!(summary.contains("local.tool.bash"));
+        let json = run_contracts("cloud", "json", None, false).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert!(parsed.as_array().unwrap().iter().all(|e| e["audience"] == "cloud"));
+        let html = run_contracts("all", "html", None, false).unwrap();
+        assert!(html.starts_with("<!doctype html>"));
+        assert!(html.contains("cloud.server-instructions"));
+    }
+
+    #[test]
+    fn contracts_out_writes_file() {
+        let (dir, _guard) = install_tmp_dir();
+        let out_path = dir.join("contracts.html");
+        let summary = run_contracts(
+            "local",
+            "html",
+            Some(out_path.to_str().unwrap()),
+            false,
+        )
+        .unwrap();
+        assert!(summary.contains("wrote"), "{summary}");
+        let html = std::fs::read_to_string(&out_path).unwrap();
+        assert!(html.starts_with("<!doctype html>"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

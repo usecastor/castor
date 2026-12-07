@@ -125,6 +125,114 @@ pub struct ToolCall {
     pub arguments: String,
 }
 
+/// Outcome of the Strata `/messages/count_tokens` probe.
+enum StrataCount {
+    /// Exact engine token count from `{"input_tokens": N}`.
+    Exact(usize),
+    /// Endpoint answered 404/405 — the engine has no Strata tokenizer.
+    Unsupported,
+    /// The endpoint exists but the request failed; caller still tries `/tokenize`.
+    Failed(EngineError),
+}
+
+/// Serialize a chat payload into the Anthropic content-block shape consumed by
+/// Strata's `POST /messages/count_tokens`:
+///
+/// - `role == "system"` messages are hoisted into the top-level `system` string;
+/// - assistant messages with tool calls become `text` + `tool_use` content blocks
+///   (`input` is the parsed JSON of the streamed tool-call arguments);
+/// - tool-role messages become `user` messages carrying a single `tool_result`
+///   block, merged with any adjacent user message so roles alternate;
+/// - OpenAI tool schemas `{type:"function", function:{name, description,
+///   parameters}}` map to `{name, description, input_schema}`.
+pub(crate) fn anthropic_count_tokens_payload(
+    model: &str,
+    messages: &[Message],
+    tools: &[ToolSchema],
+) -> Value {
+    let mut system_parts: Vec<String> = Vec::new();
+    let mut out: Vec<Value> = Vec::new();
+    // Index of the last emitted message, if it is an open `user` turn whose
+    // content blocks can absorb more (for merged tool results).
+    let mut open_user: Option<usize> = None;
+
+    for m in messages {
+        match m.role.as_str() {
+            "system" => {
+                open_user = None;
+                if !m.content.is_empty() {
+                    system_parts.push(m.content.clone());
+                }
+            }
+            "assistant" => {
+                open_user = None;
+                let mut blocks = Vec::new();
+                if !m.content.is_empty() {
+                    blocks.push(json!({"type": "text", "text": m.content}));
+                }
+                for tc in &m.tool_calls {
+                    let input: Value = serde_json::from_str(&tc.arguments)
+                        .unwrap_or_else(|_| json!({"_raw": tc.arguments}));
+                    blocks.push(json!({
+                        "type": "tool_use",
+                        "id": tc.id,
+                        "name": tc.name,
+                        "input": input,
+                    }));
+                }
+                out.push(json!({"role": "assistant", "content": blocks}));
+            }
+            "tool" => {
+                let block = json!({
+                    "type": "tool_result",
+                    "tool_use_id": m.tool_call_id.clone().unwrap_or_default(),
+                    "content": m.content,
+                });
+                match open_user {
+                    Some(idx) => {
+                        if let Some(Value::Array(content)) = out[idx].get_mut("content") {
+                            content.push(block);
+                        }
+                    }
+                    None => {
+                        out.push(json!({"role": "user", "content": [block]}));
+                        open_user = Some(out.len() - 1);
+                    }
+                }
+            }
+            _ => {
+                // Plain user (or unrecognized role): flush any open tool-result
+                // user turn and start a fresh one.
+                open_user = None;
+                out.push(json!({"role": "user", "content": m.content}));
+            }
+        }
+    }
+
+    let mut body = json!({
+        "model": model,
+        "messages": out,
+    });
+    if !system_parts.is_empty() {
+        body["system"] = json!(system_parts.join("\n\n"));
+    }
+    if !tools.is_empty() {
+        body["tools"] = json!(tools.iter().map(|t| {
+            let params = if t.parameters.is_null() || t.parameters == json!({}) {
+                json!({ "type": "object", "properties": {} })
+            } else {
+                t.parameters.clone()
+            };
+            json!({
+                "name": t.name,
+                "description": t.description,
+                "input_schema": params,
+            })
+        }).collect::<Vec<_>>());
+    }
+    body
+}
+
 impl ToolCall {
     /// Serialize to the OpenAI tool-call shape (for assistant messages).
     pub fn to_json(&self) -> Value {
@@ -275,8 +383,7 @@ pub struct EngineClient {
     model: String,
     api_key: Option<String>,
     max_turn_reasoning_tokens: u32,
-    pub backend: super::backend::Backend,
-    pub capabilities: super::backend::EngineCapabilities,
+    extra_body: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 impl EngineClient {
@@ -296,22 +403,20 @@ impl EngineClient {
                 url: base_url.clone(),
                 source: e,
             })?;
-        let backend = super::backend::Backend::from_config(cfg);
-        let capabilities = backend.capabilities();
         Ok(Self {
             http,
             base_url,
             model,
             api_key: cfg.api_key.clone(),
             max_turn_reasoning_tokens: cfg.max_turn_reasoning_tokens,
-            backend,
-            capabilities,
+            extra_body: cfg.extra_body.clone(),
         })
     }
 
     /// Send one chat-completion request, consuming the response.
     ///
-    /// Reasoning effort uses the selected engine's request format.
+    /// `reasoning_effort` is serialized as the standard top-level OpenAI
+    /// `reasoning_effort` field and omitted entirely when unset.
     pub async fn chat(
         &self,
         messages: &[Message],
@@ -345,6 +450,15 @@ impl EngineClient {
             "messages": messages.iter().map(|m| m.to_json()).collect::<Vec<_>>(),
             "stream": stream,
         });
+        // Declarative pass-through: `extra_body` keys are merged at the top
+        // level without clobbering core `model` / `messages` / `stream`.
+        if let Some(extra) = self.extra_body.as_ref() {
+            for (key, value) in extra {
+                if !matches!(key.as_str(), "model" | "messages" | "stream") {
+                    body[key.as_str()] = value.clone();
+                }
+            }
+        }
         if let Some(max_tokens) = options.max_tokens.filter(|&n| n > 0) {
             body["max_tokens"] = json!(max_tokens);
         }
@@ -355,27 +469,8 @@ impl EngineClient {
         if stream {
             body["stream_options"] = json!({ "include_usage": true });
         }
-        if let Some(effort) = reasoning_effort {
-            match self.backend.effort_serializer() {
-                super::backend::EffortSerializer::TopLevel => {
-                    let is_strata = self.backend == super::backend::Backend::Strata;
-                    let normalized = match effort.trim().to_ascii_lowercase().as_str() {
-                        "high" => Some(if is_strata { "high" } else { "xhigh" }),
-                        "xhigh" => Some("xhigh"),
-                        "medium" | "med" => Some(if is_strata { "high" } else { "medium" }),
-                        "low" => Some("low"),
-                        "none" | "off" | "false" | "0" => Some("none"),
-                        "" => None,
-                        _ => Some("xhigh"),
-                    };
-                    if let Some(tier) = normalized {
-                        body["reasoning_effort"] = json!(tier);
-                    }
-                }
-                super::backend::EffortSerializer::ChatTemplateKwargs => {
-                    body["chat_template_kwargs"] = json!({ "reasoning_effort": effort });
-                }
-            }
+        if let Some(effort) = reasoning_effort.filter(|e| !e.trim().is_empty()) {
+            body["reasoning_effort"] = json!(effort.trim());
         }
         let mut req = self.http.post(&url).json(&body);
         if let Some(key) = &self.api_key {
@@ -401,13 +496,86 @@ impl EngineClient {
         }
     }
 
-    /// Query the serving engine's `/tokenize` endpoint for an exact prompt token
-    /// count (including chat template and tool schemas) when supported by the
-    /// backend (vLLM / Legacy). Returns `None` on unsupported backends or errors.
+    /// Exact prompt token count from the serving engine's tokenizer endpoint,
+    /// including chat template and tool schemas.
+    ///
+    /// Probe order:
+    /// 1. Anthropic-style `POST {base_url}/messages/count_tokens` (Strata):
+    ///    `{model, system, messages, tools}` in Anthropic content-block shape,
+    ///    answered with `{"input_tokens": N}` — the exact token count the
+    ///    engine will compute for the same chat request, with no forward pass.
+    /// 2. OpenAI-style `POST {server_root}/tokenize` (vLLM / llama.cpp),
+    ///    answered with `{"count": N}`.
+    ///
+    /// Returns `None` (with a debug trace) only when neither endpoint
+    /// supports the request; callers then fall back to `usage.prompt_tokens`
+    /// or local sizing.
     pub async fn count_tokens(&self, messages: &[Message], tools: &[ToolSchema]) -> Option<usize> {
-        if !self.backend.is_vllm() {
-            return None;
+        match self.count_tokens_strata(messages, tools).await {
+            StrataCount::Exact(n) => return Some(n),
+            StrataCount::Unsupported => {
+                tracing::debug!(
+                    "engine /messages/count_tokens unsupported (404/405); trying /tokenize"
+                );
+            }
+            StrataCount::Failed(e) => {
+                tracing::debug!(error = %e, "engine /messages/count_tokens request failed");
+            }
         }
+        match self.count_tokens_tokenize(messages, tools).await {
+            Some(n) => Some(n),
+            None => {
+                tracing::debug!(
+                    model = %self.model,
+                    "no engine tokenizer endpoint available; caller falls back to estimated sizing"
+                );
+                None
+            }
+        }
+    }
+
+    /// Anthropic-style exact count via `{base_url}/messages/count_tokens`.
+    async fn count_tokens_strata(
+        &self,
+        messages: &[Message],
+        tools: &[ToolSchema],
+    ) -> StrataCount {
+        let url = format!("{}/messages/count_tokens", self.base_url.trim_end_matches('/'));
+        let body = anthropic_count_tokens_payload(&self.model, messages, tools);
+        let mut req = self.http.post(&url).json(&body);
+        if let Some(key) = &self.api_key {
+            req = req.bearer_auth(key);
+        }
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(e) => return StrataCount::Failed(EngineError::Connect { url, source: e }),
+        };
+        if matches!(resp.status().as_u16(), 404 | 405) {
+            return StrataCount::Unsupported;
+        }
+        if !resp.status().is_success() {
+            let status = resp.status().as_u16();
+            let body = resp.text().await.unwrap_or_default();
+            return StrataCount::Failed(EngineError::Http { status, body });
+        }
+        let val: Value = match resp.json().await {
+            Ok(v) => v,
+            Err(e) => {
+                return StrataCount::Failed(EngineError::Malformed(format!(
+                    "invalid JSON in count_tokens response: {e}"
+                )));
+            }
+        };
+        match val.get("input_tokens").and_then(Value::as_u64) {
+            Some(n) => StrataCount::Exact(n as usize),
+            None => StrataCount::Failed(EngineError::Malformed(
+                "count_tokens response missing input_tokens".into(),
+            )),
+        }
+    }
+
+    /// OpenAI-style fallback via `{server_root}/tokenize` (vLLM / llama.cpp).
+    async fn count_tokens_tokenize(&self, messages: &[Message], tools: &[ToolSchema]) -> Option<usize> {
         let root = super::backend::server_root(&self.base_url)?;
         let url = format!("{}/tokenize", root.trim_end_matches('/'));
         let mut body = json!({
@@ -590,9 +758,13 @@ impl EngineClient {
                 }
             }
         }
-        if self.capabilities.stream_sentinel == super::backend::StreamSentinel::RequiresDone {
+        // Clean HTTP EOF is the universal termination contract: accept it
+        // once a chunk delivered `finish_reason`. A stream that EOFs before
+        // emitting any finish signal is treated as a truncation error, the
+        // same contract that engines honoring `data: [DONE]` rely on.
+        if finish_reason.is_none() {
             return Err(EngineError::Sse(
-                "stream ended without [DONE] sentinel".into(),
+                "stream ended before any finish_reason".into(),
             ));
         }
         let rc = if reasoning_content.trim().is_empty() {
@@ -1065,23 +1237,55 @@ fn assemble(
         }
     });
     let reasoning_tokens = match reasoning_tokens {
-        Some(n) if n > 0 => Some(n),
-        other => {
+        Some(parsed) => {
             if let Some(rc) = reasoning_content
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
             {
-                let est = (rc.len() / 4).max(1) as u64;
+                // Audit fix #1: engines like Strata stream real `reasoning_content`
+                // deltas yet report a placeholder `reasoning_tokens: 1` in usage.
+                // Never let a parsed value below the streamed char estimate win:
+                // take the max of both (the /3 divisor matches
+                // `check_reasoning_budget` so accounting and budget agree).
+                let est = (rc.len() / 3).max(1) as u64;
+                let capped = completion_tokens
+                    .filter(|&c| c > 0)
+                    .map_or(est, |c| est.min(c));
+                Some(parsed.max(capped))
+            } else {
+                Some(parsed)
+            }
+        }
+        None => {
+            if let Some(rc) = reasoning_content
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                let est = (rc.len() / 3).max(1) as u64;
                 let capped = completion_tokens
                     .filter(|&c| c > 0)
                     .map_or(est, |c| est.min(c));
                 Some(capped)
             } else {
-                other
+                None
             }
         }
     };
-    let tokens_per_sec = tokens.map(|t| t as f64 / total.as_secs_f64());
+    // Audit fix #2: report true decode velocity, not the TTFT-diluted
+    // whole-request rate. Prefer engine-measured decode timing when present;
+    // otherwise fall back to client-side (total - ttft), floored at 1 ms.
+    let decode_window_ms = match (engine_timing.decode_tokens, engine_timing.decode_ms) {
+        (Some(_), Some(ms)) if ms > 0.0 => Some(ms),
+        _ => match (total.as_secs_f64() * 1000.0, ttft) {
+            (total_ms, Some(t)) => Some((total_ms - t.as_secs_f64() * 1000.0).max(1.0)),
+            _ => None,
+        },
+    };
+    let tokens_per_sec = match (tokens, decode_window_ms) {
+        (Some(t), Some(ms)) if ms > 0.0 => Some(t as f64 / (ms / 1000.0)),
+        (Some(t), _) => Some(t as f64 / total.as_secs_f64().max(f64::EPSILON)),
+        (None, _) => None,
+    };
     Completion {
         content: final_content,
         reasoning_content,
@@ -1118,7 +1322,6 @@ mod tests {
             model: Some("test-model".into()),
             base_url: Some(base_url.into()),
             api_key: Some("sk-test".into()),
-            engine_type: None,
             launch_command: None,
             stop_command: None,
             max_context: None,
@@ -1127,17 +1330,20 @@ mod tests {
             tool_prefix: String::new(),
             searxng_url: None,
             brave_api_key: None,
-            openalex_email: None,
-            openalex_api_key: None,
             boot_timeout_secs: 180,
+            dgi_enabled: true,
             dgi_reject_margin: 1.5,
             dgi_bypass_warm_session: false,
+            dgi_reasoning_effort: "low".to_string(),
+            dgi_timeout_secs: 30,
+            dgi_fail_open: false,
             reasoning_open_tag: concat!("<th", "ink>").to_string(),
             reasoning_close_tag: concat!("</th", "ink>").to_string(),
             turn_timeout_secs: 600,
             max_turn_reasoning_tokens: 16384,
             tool_spill_bytes: 16384,
             workspace_skeleton_prefix: true,
+            extra_body: None,
             state_dir: PathBuf::from("/tmp/castor-test"),
         }
     }
@@ -1274,8 +1480,90 @@ mod tests {
         assert_eq!(out.metrics.completion_tokens, Some(5));
     }
 
-    /// llama.cpp `timings{}` is the authoritative source: fresh prompt tokens,
-    /// cache reuse, and decode tokens/time come straight from the server.
+    /// RED (audit fix #1): Strata streams real `reasoning_content` deltas but
+    /// reports a placeholder `completion_tokens_details.reasoning_tokens: 1`.
+    /// 600 streamed reasoning chars at the budget-consistent /3 divisor must
+    /// dominate the bogus parsed value: `reasoning_tokens >= 180`, never `1`.
+    #[tokio::test]
+    async fn bogus_parsed_reasoning_tokens_never_overwrite_streamed_estimate() {
+        async fn bogus_usage_handler() -> axum::response::Response {
+            // 600 varied reasoning chars (avoids the repetition detector):
+            // chunks of 120 chars each so no single delta trips char-repeat.
+            let reasoning: String = (0..600)
+                .map(|i| (b'a' + (i % 26) as u8) as char)
+                .collect();
+            let chunks = vec![
+                axum::body::Bytes::from(format!(
+                    "data: {}\n\n",
+                    json!({"choices": [{"delta": {"reasoning_content": reasoning}}]})
+                )),
+                axum::body::Bytes::from(format!(
+                    "data: {}\n\n",
+                    json!({
+                        "choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}],
+                        "usage": {
+                            "prompt_tokens": 50,
+                            "completion_tokens": 220,
+                            "completion_tokens_details": {"reasoning_tokens": 1}
+                        }
+                    })
+                )),
+                axum::body::Bytes::from("data: [DONE]\n\n"),
+            ];
+            Body::from_stream(stream::iter(chunks).map(Ok::<_, std::io::Error>)).into_response()
+        }
+
+        let app = Router::new().route("/chat/completions", post(bogus_usage_handler));
+        let base = start(app).await;
+        let client = EngineClient::from_config(&test_config(&base)).unwrap();
+        let comp = client.chat(&[msg()], &[], true, None).await.unwrap();
+        let rt = comp
+            .metrics
+            .reasoning_tokens
+            .expect("reasoning_tokens must be populated");
+        assert!(
+            rt >= 180,
+            "streamed 600-char reasoning must yield >= 180 tokens (600/3), got {rt}"
+        );
+        assert!(rt < 220, "must not exceed the reported completion total: {rt}");
+    }
+
+    /// RED (audit fix #2): `tokens_per_sec` must reflect true decode velocity,
+    /// not the TTFT-diluted whole-request rate. Engine timings: 100 tokens in
+    /// 2,000 ms decode => 50 tok/s, while total_ms (~2,050 ms incl. prefill)
+    /// would dilute the headline to ~48.8 tok/s.
+    #[tokio::test]
+    async fn tokens_per_sec_reflects_decode_rate_not_ttft_diluted_total() {
+        async fn timed_stream_handler() -> axum::response::Response {
+            // Two frames each: first byte of a word is content (resets ttft),
+            // following frames carry timings/usage so the stream is well-formed.
+            sse_response(&[
+                r#"{"choices":[{"delta":{"content":"one "}}]}"#,
+                r#"{"choices":[{"delta":{"content":"two "}}]}"#,
+                r#"{"choices":[{"delta":{"content":"three "}}]}"#,
+                r#"{"choices":[],"timings":{"prompt_n":10,"prompt_ms":50.0,"predicted_n":5,"predicted_ms":100.0}}"#,
+                r#"{"choices":[{"delta":{"content":"four "}}]}"#,
+                r#"{"choices":[{"delta":{"content":"five"}}]}"#,
+                r#"{"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5}}"#,
+                "[DONE]",
+            ])
+        }
+
+        let app = Router::new().route("/chat/completions", post(timed_stream_handler));
+        let base = start(app).await;
+        let client = EngineClient::from_config(&test_config(&base)).unwrap();
+        let out = client.chat(&[msg()], &[], true, None).await.unwrap();
+        let tps = out.metrics.tokens_per_sec.expect("tokens_per_sec");
+        // Deterministic check: with engine decode timings present (5 tokens /
+        // 100 ms => 50 tok/s) the headline rate must match decode velocity.
+        // The pre-fix formula divided by whole-request wall time (~200 ms+
+        // locally incl. prefill + client overhead) and reported < 25 tok/s.
+        assert!(
+            (tps - 50.0).abs() < 5.0,
+            "tokens_per_sec must equal engine decode velocity (~50), got {tps}"
+        );
+    }
+
     #[test]
     fn extract_llama_cpp_timings() {
         let v = json!({
@@ -1433,28 +1721,24 @@ mod tests {
     // ------------------------------------------------------------------
     // reasoning_effort payload shape. A capturing handler records the
     // received request body; the test asserts on exactly what was
-    // serialized.
+    // serialized. The OpenAI-compatible contract sends `reasoning_effort`
+    // as a top-level string and omits it entirely when unset.
     // ------------------------------------------------------------------
 
     fn assert_effort_fields(body: &Value, effort: Option<&str>) {
-        let ct = body.get("chat_template_kwargs");
         let tl = body.get("reasoning_effort");
         match effort {
             Some(e) => {
                 assert_eq!(
-                    ct,
-                    Some(&json!({ "reasoning_effort": e })),
-                    "chat_template_kwargs must contain reasoning_effort: {body}"
-                );
-                assert!(
-                    tl.is_none(),
-                    "top-level reasoning_effort should not be sent: {body}"
+                    tl,
+                    Some(&json!(e)),
+                    "top-level reasoning_effort must be sent verbatim: {body}"
                 );
             }
             None => {
                 assert!(
-                    ct.is_none() && tl.is_none(),
-                    "absent effort must serialize no reasoning fields: {body}"
+                    tl.is_none(),
+                    "absent effort must omit reasoning_effort: {body}"
                 );
             }
         }
@@ -1484,7 +1768,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn effort_serialized_as_chat_template_kwargs() {
+    async fn effort_serialized_as_top_level_reasoning_effort() {
         let base = start_echo_server().await;
         let client = EngineClient::from_config(&test_config(&base)).unwrap();
         let out = client
@@ -1502,6 +1786,40 @@ mod tests {
         let out = client.chat(&[msg()], &[], false, None).await.unwrap();
         let sent = sent_body(&out);
         assert_effort_fields(&sent, None);
+    }
+
+    #[tokio::test]
+    async fn extra_body_merges_without_clobbering_core_fields() {
+        let base = start_echo_server().await;
+        let mut cfg = test_config(&base);
+        let mut extra = serde_json::Map::new();
+        extra.insert(
+            "chat_template_kwargs".into(),
+            json!({ "enable_thinking": true }),
+        );
+        // Hostile collision: core fields must survive untouched.
+        extra.insert("model".into(), json!("clobber-attempt"));
+        extra.insert("stream".into(), json!("clobber-attempt"));
+        cfg.extra_body = Some(extra);
+        let client = EngineClient::from_config(&cfg).unwrap();
+        let out = client.chat(&[msg()], &[], false, None).await.unwrap();
+        let sent = sent_body(&out);
+        assert_eq!(
+            sent.get("chat_template_kwargs"),
+            Some(&json!({ "enable_thinking": true })),
+            "extra_body keys must pass through: {sent}"
+        );
+        assert_eq!(
+            sent.get("model"),
+            Some(&json!("test-model")),
+            "core `model` must not be clobbered: {sent}"
+        );
+        assert_eq!(
+            sent.get("stream"),
+            Some(&json!(false)),
+            "core `stream` must not be clobbered: {sent}"
+        );
+        assert!(sent.get("messages").is_some(), "core `messages` must survive: {sent}");
     }
 
     #[test]
@@ -1764,11 +2082,10 @@ I will list the directory:
             axum::serve(listener, app).await.unwrap();
         });
 
-        let mut cfg = Config {
+        let cfg = Config {
             model: Some("qwen3.8-27b".into()),
             base_url: Some(format!("http://{addr}/v1")),
             api_key: None,
-            engine_type: Some("vllm".into()),
             launch_command: None,
             stop_command: None,
             max_context: None,
@@ -1777,18 +2094,20 @@ I will list the directory:
             tool_prefix: "castor".into(),
             searxng_url: None,
             brave_api_key: None,
-            openalex_email: None,
-            openalex_api_key: None,
             boot_timeout_secs: 10,
+            dgi_enabled: true,
             dgi_reject_margin: 1.5,
             dgi_bypass_warm_session: true,
+            dgi_reasoning_effort: "low".to_string(),
+            dgi_timeout_secs: 30,
+            dgi_fail_open: false,
             reasoning_open_tag: concat!("<th", "ink>").into(),
             reasoning_close_tag: concat!("</th", "ink>").into(),
             turn_timeout_secs: 0,
             max_turn_reasoning_tokens: 0,
             tool_spill_bytes: 16384,
             workspace_skeleton_prefix: true,
-            state_dir: std::env::temp_dir(),
+            extra_body: None,            state_dir: std::env::temp_dir(),
         };
         let client = EngineClient::from_config(&cfg).unwrap();
         let msgs = vec![Message {
@@ -1804,10 +2123,213 @@ I will list the directory:
         }];
         assert_eq!(client.count_tokens(&msgs, &tools).await, Some(321));
 
-        // Non-vLLM backends skip vLLM's chat-message /tokenize endpoint.
-        cfg.engine_type = Some("llama.cpp".into());
-        let llama_client = EngineClient::from_config(&cfg).unwrap();
-        assert_eq!(llama_client.count_tokens(&msgs, &tools).await, None);
+        // The same probe degrades gracefully to `None` when `/tokenize` is
+        // absent (404/405) — engines that publish it answer, others do not.
+        let app_missing = Router::new();
+        let base_missing = start(app_missing).await;
+        let cfg_missing = Config {
+            model: Some("qwen3.8-27b".into()),
+            base_url: Some(base_missing),
+            api_key: None,
+            launch_command: None,
+            stop_command: None,
+            max_context: None,
+            ports: crate::config::Ports::default(),
+            max_concurrent_tasks: 1,
+            tool_prefix: "castor".into(),
+            searxng_url: None,
+            brave_api_key: None,
+            boot_timeout_secs: 10,
+            dgi_enabled: true,
+            dgi_reject_margin: 1.5,
+            dgi_bypass_warm_session: true,
+            dgi_reasoning_effort: "low".to_string(),
+            dgi_timeout_secs: 30,
+            dgi_fail_open: false,
+            reasoning_open_tag: concat!("<th", "ink>").into(),
+            reasoning_close_tag: concat!("</th", "ink>").into(),
+            turn_timeout_secs: 0,
+            max_turn_reasoning_tokens: 0,
+            tool_spill_bytes: 16384,
+            workspace_skeleton_prefix: true,
+            extra_body: None,            state_dir: std::env::temp_dir(),
+        };
+        let missing_client = EngineClient::from_config(&cfg_missing).unwrap();
+        assert_eq!(missing_client.count_tokens(&msgs, &tools).await, None);
+    }
+
+    /// A vLLM-style engine that only publishes the Anthropic endpoint must get
+    /// the exact `{"input_tokens": N}` count without ever touching `/tokenize`.
+    #[tokio::test]
+    async fn count_tokens_prefers_strata_messages_endpoint() {
+        use axum::Json;
+        use axum::Router;
+        use axum::routing::post;
+
+        let app = Router::new().route(
+            "/v1/messages/count_tokens",
+            post(|Json(body): Json<Value>| async move {
+                assert_eq!(body["model"], "qwen3.8-27b");
+                // System prompt is hoisted out of the message list.
+                assert_eq!(body["system"], "be helpful");
+                assert!(body["messages"].is_array());
+                assert!(body["tools"].is_array());
+                Json(json!({"input_tokens": 777}))
+            }),
+        );
+        let base = start(app).await;
+        let cfg = Config {
+            model: Some("qwen3.8-27b".into()),
+            base_url: Some(format!("{base}/v1")),
+            api_key: None,
+            launch_command: None,
+            stop_command: None,
+            max_context: None,
+            ports: crate::config::Ports::default(),
+            max_concurrent_tasks: 1,
+            tool_prefix: "castor".into(),
+            searxng_url: None,
+            brave_api_key: None,
+            boot_timeout_secs: 10,
+            dgi_enabled: true,
+            dgi_reject_margin: 1.5,
+            dgi_bypass_warm_session: true,
+            dgi_reasoning_effort: "low".to_string(),
+            dgi_timeout_secs: 30,
+            dgi_fail_open: false,
+            reasoning_open_tag: concat!("<th", "ink>").into(),
+            reasoning_close_tag: concat!("</th", "ink>").into(),
+            turn_timeout_secs: 0,
+            max_turn_reasoning_tokens: 0,
+            tool_spill_bytes: 16384,
+            workspace_skeleton_prefix: true,
+            extra_body: None,
+            state_dir: std::env::temp_dir(),
+        };
+        let client = EngineClient::from_config(&cfg).unwrap();
+        let msgs = vec![
+            Message {
+                role: "system".into(),
+                content: "be helpful".into(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            },
+            Message {
+                role: "user".into(),
+                content: "hello".into(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            },
+        ];
+        let tools = vec![ToolSchema {
+            name: "bash".into(),
+            description: "run".into(),
+            parameters: json!({"type": "object"}),
+        }];
+        assert_eq!(client.count_tokens(&msgs, &tools).await, Some(777));
+    }
+
+    /// The Anthropic payload maps system hoisting, assistant `tool_use` blocks,
+    /// tool `tool_result` blocks (merged into one alternating `user` turn), and
+    /// OpenAI schemas → `input_schema`.
+    #[test]
+    fn anthropic_count_tokens_payload_shape() {
+        let messages = vec![
+            Message {
+                role: "system".into(),
+                content: "sys one".into(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            },
+            Message {
+                role: "system".into(),
+                content: "sys two".into(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            },
+            Message {
+                role: "user".into(),
+                content: "run the tool".into(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            },
+            Message {
+                role: "assistant".into(),
+                content: String::new(),
+                tool_calls: vec![ToolCall {
+                    index: 0,
+                    id: "call_1".into(),
+                    name: "bash".into(),
+                    arguments: r#"{"command": "ls"}"#.into(),
+                }],
+                tool_call_id: None,
+            },
+            Message {
+                role: "tool".into(),
+                content: "file_a".into(),
+                tool_calls: Vec::new(),
+                tool_call_id: Some("call_1".into()),
+            },
+            Message {
+                role: "tool".into(),
+                content: "file_b".into(),
+                tool_calls: Vec::new(),
+                tool_call_id: Some("call_2".into()),
+            },
+            Message {
+                role: "user".into(),
+                content: "and now?".into(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            },
+        ];
+        let tools = vec![ToolSchema {
+            name: "bash".into(),
+            description: "run a command".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {"command": {"type": "string"}},
+            }),
+        }];
+
+        let body = anthropic_count_tokens_payload("m1", &messages, &tools);
+
+        assert_eq!(body["model"], "m1");
+        // System messages hoisted and joined, absent from the message list.
+        assert_eq!(body["system"], "sys one\n\nsys two");
+        // Roles strictly alternate user/assistant starting with user.
+        let msgs = body["messages"].as_array().unwrap();
+        assert_eq!(msgs[0]["role"], "user");
+        assert_eq!(msgs[0]["content"], "run the tool");
+        assert_eq!(msgs[1]["role"], "assistant");
+        // assistant tool_use block carries parsed input JSON
+        let content = msgs[1]["content"].as_array().unwrap();
+        let tool_use = content
+            .iter()
+            .find(|b| b["type"] == "tool_use")
+            .expect("tool_use block");
+        assert_eq!(tool_use["id"], "call_1");
+        assert_eq!(tool_use["name"], "bash");
+        assert_eq!(tool_use["input"], json!({"command": "ls"}));
+        // Consecutive tool results merged into a single user turn.
+        assert_eq!(msgs[2]["role"], "user");
+        let results = msgs[2]["content"].as_array().unwrap();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0]["type"], "tool_result");
+        assert_eq!(results[0]["tool_use_id"], "call_1");
+        assert_eq!(results[0]["content"], "file_a");
+        assert_eq!(results[1]["tool_use_id"], "call_2");
+        assert_eq!(results[1]["content"], "file_b");
+        // Next plain user message starts a fresh turn.
+        assert_eq!(msgs[3]["role"], "user");
+        assert_eq!(msgs[3]["content"], "and now?");
+        // Tool schema mapped to Anthropic shape.
+        let t = &body["tools"][0];
+        assert_eq!(t["name"], "bash");
+        assert_eq!(t["description"], "run a command");
+        assert_eq!(t["input_schema"]["properties"]["command"]["type"], "string");
+        assert!(t.get("input_schema").is_some());
+        assert!(t.get("parameters").is_none());
     }
 
     #[tokio::test]
@@ -1887,6 +2409,10 @@ I will list the directory:
                     .to_string(),
                 );
             }
+            frames.push(
+                json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]})
+                    .to_string(),
+            );
             frames.push("[DONE]".to_string());
             let chunks: Vec<axum::body::Bytes> = frames
                 .into_iter()
@@ -1967,25 +2493,59 @@ I will list the directory:
     }
 
     #[tokio::test]
-    async fn strata_effort_maps_medium_to_high_and_preserves_none() {
-        let base = start_echo_server().await;
-        let mut cfg = test_config(&base);
-        cfg.engine_type = Some("strata".into());
-        let client = EngineClient::from_config(&cfg).unwrap();
+    async fn stream_eof_without_finish_reason_is_truncation_error() {
+        // A stream that delivers content then EOFs without ever sending
+        // `finish_reason` (and without `data: [DONE]`) is a truncation.
+        async fn truncate_handler() -> axum::response::Response {
+            let chunks = vec![
+                axum::body::Bytes::from(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n",
+                ),
+            ];
+            Body::from_stream(stream::iter(chunks).map(Ok::<_, std::io::Error>)).into_response()
+        }
 
-        for (input, expected) in [
-            ("medium", "high"),
-            ("high", "high"),
-            ("xhigh", "xhigh"),
-            ("low", "low"),
-            ("none", "none"),
-            ("off", "none"),
-        ] {
+        let app = Router::new().route("/chat/completions", post(truncate_handler));
+        let base = start(app).await;
+        let client = EngineClient::from_config(&test_config(&base)).unwrap();
+        let err = client.chat(&[msg()], &[], true, None).await.unwrap_err();
+        assert!(
+            matches!(err, EngineError::Sse(ref m) if m.contains("finish_reason")),
+            "expected truncation error, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_terminates_on_clean_eof_without_done_sentinel() {
+        // Engines that never send `data: [DONE]` terminate cleanly on HTTP
+        // EOF once a chunk delivered `finish_reason`.
+        async fn no_done_handler() -> axum::response::Response {
+            let chunks = vec![axum::body::Bytes::from(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+            )];
+            Body::from_stream(stream::iter(chunks).map(Ok::<_, std::io::Error>)).into_response()
+        }
+
+        let app = Router::new().route("/chat/completions", post(no_done_handler));
+        let base = start(app).await;
+        let client = EngineClient::from_config(&test_config(&base)).unwrap();
+        let comp = client.chat(&[msg()], &[], true, None).await.unwrap();
+        assert_eq!(comp.content, "ok");
+    }
+
+    #[tokio::test]
+    async fn effort_passthrough_is_verbatim_for_any_tier() {
+        // The OpenAI-compatible contract forwards the caller's effort tier
+        // verbatim — there is no per-engine tier mapping.
+        let base = start_echo_server().await;
+        let client = EngineClient::from_config(&test_config(&base)).unwrap();
+
+        for input in ["medium", "high", "xhigh", "low", "none"] {
             let out = client.chat(&[msg()], &[], false, Some(input)).await.unwrap();
             let sent = sent_body(&out);
             assert_eq!(
                 sent.get("reasoning_effort").and_then(Value::as_str),
-                Some(expected),
+                Some(input),
                 "input={input}"
             );
             assert!(sent.get("chat_template_kwargs").is_none());

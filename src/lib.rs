@@ -1,19 +1,19 @@
 //! Castor: local-first agent microkernel.
 //!
 //! Provides the core libraries for MCP serving, zero-trust sandbox execution,
-//! structural AST surgery, stream proxying, task lifecycle, and offline evolution.
+//! structural AST surgery, and task lifecycle.
+//!
+//! `castor-test-support` exposes `platform::TempDirGuard` and
+//! `tools::web::WebClient::allow_loopback_for_tests` to integration tests so
+//! they can own temp dirs with RAII cleanup and reach local mock servers; it
+//! is never needed by consumers.
 
 pub mod cli;
 pub mod config;
+pub mod contracts;
 pub mod engine;
-#[cfg(feature = "evals")]
-pub mod evals;
-#[cfg(feature = "evo")]
-pub mod evo;
 pub mod mcp;
 pub mod platform;
-pub mod proxy;
-pub mod pruner;
 pub mod runner;
 pub mod skills;
 pub mod state;
@@ -21,6 +21,4 @@ pub mod task;
 pub mod telemetry;
 pub mod tools;
 
-#[cfg(feature = "evo")]
-pub use cli::{evo_status, run_evo};
-pub use cli::{run_clean, run_install, run_server};
+pub use cli::{run_install, run_server};

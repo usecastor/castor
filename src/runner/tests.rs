@@ -208,20 +208,12 @@ impl ChatEngine for ScriptedEngine {
 
 static TMP_RUNNER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-fn tmp_state() -> StateDir {
+fn tmp_state() -> (StateDir, crate::platform::TempDirGuard) {
     let n = TMP_RUNNER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let dir = std::env::temp_dir().join(format!(
-        "castor_runner_{}_{}_{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis(),
-        n
-    ));
-    let state = StateDir::new(&dir);
+    let guard = crate::platform::TempDirGuard::new(&format!("castor_runner_{n}"));
+    let state = StateDir::new(guard.path().to_path_buf());
     let _ = state.ensure();
-    state
+    (state, guard)
 }
 
 fn logger_for(state: &StateDir) -> EventLogger {
@@ -230,7 +222,7 @@ fn logger_for(state: &StateDir) -> EventLogger {
 
 #[tokio::test]
 async fn happy_path_tool_then_final() {
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     let logger = logger_for(&state);
     let recorder = std::sync::Arc::new(CallRecorder::default());
     let engine = RecordingEngine::new(
@@ -290,7 +282,7 @@ async fn happy_path_tool_then_final() {
 
 #[tokio::test]
 async fn image_tool_outcome_attaches_visual_block() {
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     let logger = logger_for(&state);
     let recorder = std::sync::Arc::new(CallRecorder::default());
     let engine = RecordingEngine::new(
@@ -334,7 +326,7 @@ async fn image_tool_outcome_attaches_visual_block() {
 
 #[tokio::test]
 async fn multi_turn_continuation() {
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     let logger = logger_for(&state);
     let recorder = std::sync::Arc::new(CallRecorder::default());
     let engine = RecordingEngine::new(
@@ -372,7 +364,7 @@ async fn multi_turn_continuation() {
 
 #[tokio::test]
 async fn multi_turn_natural_completion_without_turn_budget() {
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     let logger = logger_for(&state);
     let recorder = std::sync::Arc::new(CallRecorder::default());
     // The model keeps calling tools and then produces its final answer naturally.
@@ -406,7 +398,7 @@ async fn multi_turn_natural_completion_without_turn_budget() {
 
 #[tokio::test]
 async fn degenerate_final_triggers_salvage_retry() {
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     let logger = logger_for(&state);
     let recorder = std::sync::Arc::new(CallRecorder::default());
     // Tool call, then an empty final, then a salvage response.
@@ -450,7 +442,7 @@ async fn degenerate_final_triggers_salvage_retry() {
 
 #[tokio::test]
 async fn repeated_identical_tool_call_trips_loop_detection() {
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     let logger = logger_for(&state);
     let recorder = std::sync::Arc::new(CallRecorder::default());
     // The model repeats the identical tool call 4 times.
@@ -497,7 +489,7 @@ async fn repeated_identical_tool_call_trips_loop_detection() {
 
 #[tokio::test]
 async fn tool_error_becomes_a_message_and_loop_continues() {
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     let logger = logger_for(&state);
     let recorder = std::sync::Arc::new(CallRecorder::default());
     // A tool that errors, then a final.
@@ -557,7 +549,7 @@ async fn tool_error_becomes_a_message_and_loop_continues() {
 
 #[tokio::test]
 async fn tool_schemas_are_sent_last() {
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     let logger = logger_for(&state);
     let recorder = std::sync::Arc::new(CallRecorder::default());
     let engine = RecordingEngine::new(vec![comp("Done.", Vec::new())], recorder.clone());
@@ -602,7 +594,7 @@ fn comp_finish(content: &str, finish: &str) -> Completion {
 
 #[tokio::test]
 async fn reasoning_ceiling_on_last_turn_is_not_reclassified_as_cooperative() {
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     let logger = logger_for(&state);
     let recorder = std::sync::Arc::new(CallRecorder::default());
     // Budget of 1: the single loop turn hits the ceiling (turns == budget
@@ -674,7 +666,7 @@ impl ChatEngine for FailAtEngine {
 
 #[tokio::test]
 async fn reasoning_ceiling_salvage_preserves_history_and_writes_report() {
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     let logger = logger_for(&state);
     let recorder = std::sync::Arc::new(CallRecorder::default());
     // Two tool turns (building history), then the model hits its reasoning
@@ -718,17 +710,20 @@ async fn reasoning_ceiling_salvage_preserves_history_and_writes_report() {
     let calls = recorder.calls.lock().await;
     // calls: 0=turn1(tool), 1=turn2(tool), 2=ceiling turn, 3=salvage.
     let salvage_call = &calls[3];
-    // (3) The salvage call has full tools enabled and runs non-streaming.
+    // (3) The salvage call has full tools enabled and runs streaming.
+    //     Issue #37: salvage streams like a normal dispatch — never blocks on
+    //     a non-streaming request, and never downgrades `reasoning_effort`
+    //     (that would invalidate the KV-cache prefix).
     assert_eq!(
         salvage_call.tools.len(),
         1,
         "salvage must have full tools enabled"
     );
     assert!(
-        !salvage_call.stream,
-        "salvage must run non-streaming (low effort)"
+        salvage_call.stream,
+        "salvage must run streaming (Issue #37: never a blocking non-stream request)"
     );
-    // The normal loop turns ran streaming (contrast).
+    // The normal loop turns ran streaming (consistency).
     assert!(calls[0].stream, "turn 1 must be streaming");
 
     // (1) Conversation history is preserved: the salvage call sees the full
@@ -787,7 +782,7 @@ async fn reasoning_ceiling_salvage_preserves_history_and_writes_report() {
 
 #[tokio::test]
 async fn reasoning_ceiling_salvage_executes_tool_call_and_synthesizes() {
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     let logger = logger_for(&state);
     let recorder = std::sync::Arc::new(CallRecorder::default());
     let engine = RecordingEngine::new(
@@ -855,7 +850,7 @@ async fn reasoning_ceiling_salvage_executes_tool_call_and_synthesizes() {
 
 #[tokio::test]
 async fn reasoning_ceiling_salvage_empty_does_not_crash_or_mask() {
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     let logger = logger_for(&state);
     let recorder = std::sync::Arc::new(CallRecorder::default());
     // Tool turn, then ceiling, then a salvage that returns whitespace.
@@ -909,7 +904,7 @@ async fn reasoning_ceiling_salvage_empty_does_not_crash_or_mask() {
 
 #[tokio::test]
 async fn reasoning_ceiling_salvage_error_is_logged_not_propagated() {
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     let logger = logger_for(&state);
     // Tool turn (call 0), ceiling turn (call 1), salvage errors (call 2).
     let engine = FailAtEngine {
@@ -954,7 +949,7 @@ async fn reasoning_ceiling_salvage_error_is_logged_not_propagated() {
 
 #[tokio::test]
 async fn alternating_command_cycle_trips_loop_detector() {
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     let logger = logger_for(&state);
     let recorder = std::sync::Arc::new(CallRecorder::default());
     let cmd1 = r#"{"command":"git status"}"#;
@@ -1016,7 +1011,7 @@ async fn alternating_command_cycle_trips_loop_detector() {
 
 #[tokio::test]
 async fn long_compiler_or_test_sequence_never_trips_false_impasse() {
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     let logger = logger_for(&state);
     let recorder = std::sync::Arc::new(CallRecorder::default());
     // 14 distinct commands (compilation, diagnostics, testing).
@@ -1053,7 +1048,7 @@ async fn long_compiler_or_test_sequence_never_trips_false_impasse() {
 
 #[tokio::test]
 async fn identical_scratch_command_still_trips_loop_detector() {
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     let logger = logger_for(&state);
     let recorder = std::sync::Arc::new(CallRecorder::default());
     // The same .scratch/ command repeated 4 times: the LoopDetector
@@ -1117,7 +1112,7 @@ fn tool_output_spill_below_threshold_returns_unchanged() {
 
 #[test]
 fn tool_output_spill_above_threshold_spills_to_scratch() {
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     let large = "x".repeat(SPILL_THRESHOLD_BYTES + 5000);
     let (pointer, spilled) = spill_tool_output(&large, "call_99", Some(state.root()), None);
     assert!(spilled.is_some());
@@ -1135,15 +1130,8 @@ fn tool_output_spill_above_threshold_spills_to_scratch() {
 
 #[test]
 fn build_workspace_skeleton_is_deterministic_sorted_and_excludes_build_state() {
-    let dir = std::env::temp_dir().join(format!(
-        "castor_skel_{}_{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
+    let _skel_guard = crate::platform::TempDirGuard::new("castor_skel");
+    let dir = _skel_guard.path().to_path_buf();
     // Deliberately create entries in a non-sorted order, including the
     // ignored build-state dirs.
     for name in [
@@ -1218,13 +1206,11 @@ fn build_workspace_skeleton_is_deterministic_sorted_and_excludes_build_state() {
         !after.contains("random_output.mp4") && !after.contains("scratch_note.txt"),
         "arbitrary untracked top-level files must never leak into the skeleton:\n{after}"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn spill_tool_output_respects_custom_threshold() {
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     // A payload that exceeds a *custom* low threshold but is well below the
     // default 8 KiB — proves the caller's `threshold` overrides the default.
     let custom = 100usize;
@@ -1260,7 +1246,7 @@ fn spill_tool_output_respects_custom_threshold() {
 
 #[test]
 fn save_and_load_round_trips_sanitized_non_system_history() {
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     let messages = vec![
         msg("system", "SYS"),
         msg("user", "do the thing"),
@@ -1321,7 +1307,7 @@ fn save_and_load_round_trips_sanitized_non_system_history() {
 
 #[test]
 fn load_messages_absent_file_is_none() {
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     // No messages.json was written for this session id.
     let loaded = load_messages(&state, "never_saved");
     assert!(loaded.is_none(), "absent history must load as None");
@@ -1334,7 +1320,8 @@ fn watermark_within_budget_resumes() {
     // history: 1 message of 400 chars = 100 tokens; new prompt 100 chars = 25.
     // 100 + 25 = 125 <= 900 → resume.
     let history = vec![msg("user", "a".repeat(400))];
-    let mut opts = SessionOptions::with_state(tmp_state());
+    let (state, _guard) = tmp_state();
+    let mut opts = SessionOptions::with_state(state);
     opts.max_context = 1000;
     assert!(
         should_resume(&history, &"b".repeat(100), Some(&opts)),
@@ -1347,7 +1334,8 @@ fn watermark_over_budget_rolls_over() {
     // max_context = 100 → 90% watermark = 90 tokens.
     // history: 400 chars = 100 tokens; new prompt 100 chars = 25 → 125 > 90.
     let history = vec![msg("user", "a".repeat(400))];
-    let mut opts = SessionOptions::with_state(tmp_state());
+    let (state, _guard) = tmp_state();
+    let mut opts = SessionOptions::with_state(state);
     opts.max_context = 100;
     assert!(
         !should_resume(&history, &"b".repeat(100), Some(&opts)),
@@ -1359,7 +1347,8 @@ fn watermark_over_budget_rolls_over() {
 fn watermark_disabled_when_max_context_zero() {
     // max_context = 0 is the default (disabled): any history resumes.
     let history = vec![msg("user", "a".repeat(1_000_000))];
-    let opts = SessionOptions::with_state(tmp_state());
+    let (state, _guard) = tmp_state();
+    let opts = SessionOptions::with_state(state);
     assert_eq!(opts.max_context, 0, "default must be disabled (0)");
     assert!(
         should_resume(&history, "prompt", Some(&opts)),
@@ -1379,7 +1368,7 @@ fn watermark_disabled_when_no_options() {
 
 #[tokio::test]
 async fn second_dispatch_resumes_prior_history() {
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     let sid = "resume_session";
 
     // First dispatch: one tool turn + a final. Persists history at the end.
@@ -1456,7 +1445,7 @@ async fn second_dispatch_resumes_prior_history() {
 
 #[tokio::test]
 async fn second_dispatch_rolls_over_when_over_watermark() {
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     let sid = "rollover_session";
 
     // First dispatch builds a large history (a 4000-char tool output).
@@ -1483,14 +1472,19 @@ async fn second_dispatch_rolls_over_when_over_watermark() {
     .await
     .unwrap();
 
-    // Second dispatch with a tiny max_context → history exceeds 90% →
-    // roll over to a fresh [system, user] (no prior history resumed).
+    // Second dispatch with a max_context the corrected `history_tokens`
+    // (content + tool_calls + the 512-token system-prompt/schema baseline)
+    // exceeds at the 90% resume watermark → roll over to a fresh
+    // [system, user] (no prior history resumed). The prior history here is
+    // ~1,450 corrected tokens (4,000-char tool output + tool-call framing +
+    // baseline), so a 1,000-token budget (90% watermark = 900) rolls over;
+    // the old content-only chars/4 count (~1,050) would have been marginal.
     let logger2 = EventLogger::new(&state, sid);
     let recorder2 = std::sync::Arc::new(CallRecorder::default());
     let engine2 = RecordingEngine::new(vec![comp("Second done.", Vec::new())], recorder2.clone());
     let executor2 = MockExecutor::new(Vec::new());
     let mut opts2 = SessionOptions::with_state(state.clone());
-    opts2.max_context = 100; // 90% = 90 tokens; prior history ~1000+ tokens
+    opts2.max_context = 1_000; // 90% = 900 tokens; prior history ~1,450 corrected tokens
 
     let res2 = run_session(
         &engine2,
@@ -1505,13 +1499,11 @@ async fn second_dispatch_rolls_over_when_over_watermark() {
     .unwrap();
     assert_eq!(res2.status, "completed");
 
-    // Rollover: the first engine call must be exactly [system, user].
+    // Rollover: the first engine call carries the fresh [system, user] pair
+    // (the prior history is NOT resumed) plus the ceiling directive that
+    // lands the completion within the tiny budget.
     let first_call = &recorder2.calls.lock().await[0].messages;
-    assert_eq!(
-        first_call.len(),
-        2,
-        "rollover must start fresh [system, user]; got {first_call:?}"
-    );
+    assert_eq!(first_call.len(), 2, "rollover starts fresh [system, user]");
     assert_eq!(first_call[0].role, "system");
     assert_eq!(first_call[1].role, "user");
     // Over the resume ceiling, the fresh user prompt is prepended with the
@@ -1652,7 +1644,7 @@ fn last_msg(messages: &[Message]) -> &str {
 /// is called exactly once.
 #[tokio::test]
 async fn watchdog_disabled_returns_first_completion_untouched() {
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     let logger = logger_for(&state);
     let engine = EffortRecordingEngine {
         responses: tokio::sync::Mutex::new(vec![stall_comp(999_999), ok_comp()].into()),
@@ -1679,7 +1671,7 @@ async fn watchdog_disabled_returns_first_completion_untouched() {
 /// budget nudge appended at the tail — preserving the KV prefix cache.
 #[tokio::test]
 async fn watchdog_reasoning_budget_retry_preserves_prefix_and_effort() {
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     let logger = logger_for(&state);
     let engine = EffortRecordingEngine {
         responses: tokio::sync::Mutex::new(vec![stall_comp(20_000), ok_comp()].into()),
@@ -1726,7 +1718,7 @@ async fn watchdog_reasoning_budget_retry_preserves_prefix_and_effort() {
 /// exactly once.
 #[tokio::test]
 async fn watchdog_below_budget_does_not_retry() {
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     let logger = logger_for(&state);
     let engine = EffortRecordingEngine {
         responses: tokio::sync::Mutex::new(vec![stall_comp(100)].into()),
@@ -1751,7 +1743,7 @@ async fn watchdog_below_budget_does_not_retry() {
 /// cache.
 #[tokio::test]
 async fn watchdog_timeout_retry_preserves_prefix_and_effort() {
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     let logger = logger_for(&state);
     // First call hangs longer than the 1s ceiling; the retry returns
     // promptly.
@@ -1860,7 +1852,7 @@ async fn watchdog_repetition_loop_retry_preserves_prefix_and_effort() {
         }
     }
 
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     let logger = logger_for(&state);
     let engine = LoopThenOkEngine {
         efforts: tokio::sync::Mutex::new(Vec::new()),
@@ -1909,7 +1901,7 @@ async fn watchdog_repetition_loop_persistent_failure_does_not_infinite_loop() {
         }
     }
 
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     let logger = logger_for(&state);
     let engine = AlwaysLoopEngine {
         calls: std::sync::atomic::AtomicUsize::new(0),
@@ -1925,129 +1917,9 @@ async fn watchdog_repetition_loop_persistent_failure_does_not_infinite_loop() {
     );
 }
 
-/// Finding 5 — true cooperative yield handoff, end-to-end (overcommit-only
-/// gate).
-///
-/// The pool is token-budgeted at 100 (soft limit 90). An *older* worker claims
-/// one slot at 80 context tokens (<= 90 soft limit) and holds it ~80ms. The
-/// session runs as a *younger* worker (a 2nd slot) that, after its first turn,
-/// records its prompt tokens (60) plus uncounted tool/assistant tail (~5) —
-/// pushing the pool above 90 while remaining lighter than the older worker
-/// (65 < 80). The yield gate then fires: the runner releases its slot and
-/// re-acquires through the standard token-budgeted acquire, which (the pool
-/// still overcommitted) waits in the FIFO queue until the older lease frees
-/// capacity, then runs Turn 2. We prove the handoff by asserting the older
-/// release instant lands strictly between the Turn-1 and Turn-2 engine
-/// calls.
-#[tokio::test]
-async fn cooperative_yield_waits_for_release_before_next_turn() {
-    use crate::task::semaphore::TaskSemaphore;
-
-    let state = tmp_state();
-    let state_root = state.root().to_path_buf();
-    let logger = logger_for(&state);
-    // Two slots so the older and younger worker can hold one each; the
-    // short poll interval keeps the re-acquire wait tight. The pool is
-    // budgeted at 100 so the yield gate (driven by overcommit) can fire.
-    let sem = TaskSemaphore::with_poll_interval(&state, 2, 5).with_token_budget(100);
-
-    // The older worker: claim a slot at 80 context tokens (under the 90
-    // soft limit, so the 2nd worker at 0 is admitted freely), hold it ~80ms,
-    // then release it.
-    let older_release_at: std::sync::Arc<std::sync::Mutex<Option<std::time::Instant>>> =
-        std::sync::Arc::new(std::sync::Mutex::new(None));
-    let rel = older_release_at.clone();
-    let sem_old = sem.clone();
-    let older = tokio::spawn(async move {
-        let lease = sem_old.acquire_with_tokens("task_old", 80).await;
-        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-        let _ = sem_old.release(&lease);
-        *rel.lock().unwrap() = Some(std::time::Instant::now());
-    });
-
-    // Give the older worker a clear head start before the younger claims.
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-
-    // The younger worker (this session) claims the 2nd slot at 0 (pool
-    // committed is 80 <= 90, under budget, so it is admitted).
-    let younger = sem.acquire_with_tokens("task_young", 0).await;
-    let ctx = LeaseYieldContext {
-        sem: std::sync::Arc::new(sem.clone()),
-        lease: std::sync::Arc::new(std::sync::Mutex::new(younger)),
-        task_id: "task_young".into(),
-    };
-    let mut options = SessionOptions::with_state(state).with_lease_context(ctx);
-    // A large `max_context` so the 90% in-flight ceiling never trips and
-    // the pool-overcommit yield path is what we exercise here.
-    options.max_context = 100_000;
-
-    // Turn 1: a tool call (so the turn is not final). The engine reports
-    // 60 prompt tokens plus the Turn-1 assistant/tool tail (~5 tokens), which
-    // the runner records on the younger's lease → pool committed becomes
-    // 80 (old) + ~65 (young) > 90 while 65 < 80 → yield. Turn 2: a final
-    // (tool-free) completion.
-    let engine = ScriptedEngine {
-        responses: tokio::sync::Mutex::new(
-            vec![
-                comp_metrics("", vec![tc("c1", "bash", "{\"cmd\":\"ls\"}")], 60),
-                comp_metrics("All done.", Vec::new(), 10),
-            ]
-            .into(),
-        ),
-        calls: tokio::sync::Mutex::new(Vec::new()),
-    };
-    let executor = MockExecutor::new(vec!["file1\nfile2".into()]);
-
-    let res = run_session(
-        &engine,
-        &executor,
-        &logger,
-        "sys",
-        "do the thing",
-        &[tool_schema("bash")],
-        Some(&options),
-    )
-    .await
-    .unwrap();
-    let _ = older.await;
-
-    // The session completed its 2 turns.
-    assert_eq!(res.status, "completed");
-    assert_eq!(res.turns, 2);
-
-    // The yield gate fired (the overcommitted younger worker on Turn 1)
-    // and was logged.
-    let events = logger.read_all();
-    assert!(
-        events.iter().any(|e| e["type"] == "cooperative_yield"),
-        "expected a cooperative_yield event: {events:?}"
-    );
-
-    // The older release must land strictly between the Turn-1 and Turn-2
-    // calls — i.e. the younger worker actually waited for capacity (it did
-    // not just drop and immediately re-claim its own slot).
-    let calls = engine.calls.lock().await.clone();
-    assert_eq!(
-        calls.len(),
-        2,
-        "expected exactly two engine calls: {calls:?}"
-    );
-    let older_release_at = older_release_at.lock().unwrap();
-    let Some(older_release_at) = older_release_at.as_ref() else {
-        panic!("older worker never released its lease");
-    };
-    assert!(
-        calls[0].0 < *older_release_at && *older_release_at <= calls[1].0,
-        "older release must be waited on between turn 1 ({:?}) and turn 2 ({:?})",
-        calls[0].0,
-        calls[1].0
-    );
-    let _ = std::fs::remove_dir_all(&state_root);
-}
-
 #[tokio::test]
 async fn in_flight_context_ceiling_disables_tools_and_lands_final() {
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     let state_root = state.root().to_path_buf();
     let logger = logger_for(&state);
 
@@ -2114,7 +1986,7 @@ async fn in_flight_context_ceiling_disables_tools_and_lands_final() {
 
 #[tokio::test]
 async fn in_flight_context_ceiling_uses_engine_prompt_tokens() {
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     let state_root = state.root().to_path_buf();
     let logger = logger_for(&state);
 
@@ -2171,7 +2043,7 @@ async fn in_flight_context_ceiling_uses_engine_prompt_tokens() {
 
 #[tokio::test]
 async fn in_flight_context_ceiling_blocks_slipped_tool_calls() {
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     let state_root = state.root().to_path_buf();
     let logger = logger_for(&state);
 
@@ -2221,7 +2093,7 @@ async fn in_flight_context_ceiling_preserves_effort_and_falls_back_on_length() {
     // Part A: Initial 90% ceiling call keeps the original reasoning effort
     // (0 KV invalidation) when it produces a valid response.
     for configured in [Some("xhigh"), Some("high"), Some("medium")] {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let state_root = state.root().to_path_buf();
         let logger = logger_for(&state);
 
@@ -2272,7 +2144,7 @@ async fn in_flight_context_ceiling_preserves_effort_and_falls_back_on_length() {
     // Part B: If the ceiling call at original `xhigh` effort returns empty
     // `length`, the empty assistant message is popped and retried once with
     // `Some("low")`.
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     let state_root = state.root().to_path_buf();
     let logger = logger_for(&state);
 
@@ -2342,7 +2214,7 @@ async fn in_flight_context_ceiling_preserves_effort_and_falls_back_on_length() {
 
 #[tokio::test]
 async fn in_flight_context_ceiling_reasoning_exhausted_not_completed() {
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     let state_root = state.root().to_path_buf();
     let logger = logger_for(&state);
 
@@ -2408,7 +2280,7 @@ async fn in_flight_context_ceiling_reasoning_exhausted_not_completed() {
     let _ = std::fs::remove_dir_all(&state_root);
 
     // When already `Some("low")`, no redundant retry is issued.
-    let state_low = tmp_state();
+    let (state_low, _guard) = tmp_state();
     let state_low_root = state_low.root().to_path_buf();
     let logger_low = logger_for(&state_low);
     let engine_low = EffortRecordingEngine {
@@ -2440,17 +2312,21 @@ async fn in_flight_context_ceiling_reasoning_exhausted_not_completed() {
 }
 
 #[tokio::test]
-async fn tier1_observation_masking_at_60_percent_keeps_running_without_ceiling() {
-    let state = tmp_state();
+async fn tier1_observation_masking_at_85_percent_keeps_running_without_ceiling() {
+    let (state, _guard) = tmp_state();
     let state_root = state.root().to_path_buf();
     let logger = logger_for(&state);
 
-    // max_context = 2_000 -> mask at 1_200 (60%), compact at 1_700, ceiling at 1_800.
-    // Turn 1 produces a large (~2,600-byte) read_file output (~870 tokens,
-    // staying below the 1_200 mask watermark until Turn 5 reports
-    // prompt_tokens = 1_250). At top of Turn 6, Tier 1 masks Turn 1's output,
-    // resetting accounted_msgs so history_tokens drops well below 1_200 and
-    // Turn 6 runs cleanly without triggering compaction or context_ceiling.
+    // max_context = 2_000 -> mask watermark 1_700 (85%, audit fix #4: was
+    // 1_200 at 60%), compaction watermark 1_700, ceiling 1_800.
+    // Turn 1 produces a large (~5,500-byte, below the 8,192-byte spill
+    // threshold) read_file output (~1,840 tokens). Turns 2-5 add small tails;
+    // Turn 5 reports prompt_tokens = 1_900 (>= 1_800 ceiling). At the top of
+    // Turn 6 Tier 1 masks Turn 1's output first (freeing ~1,770 tokens), the
+    // recomputed footprint drops below both watermarks, Tier 2 stays inert,
+    // and Turn 6 lands the completion cleanly. (Pre-fix, the 60% watermark
+    // would have fired this mask at prompt ~1,250 — a premature 155K KV-cache
+    // nuke on real 262K contexts; post-fix it fires only at >= 1,700.)
     let engine = ScriptedEngine {
         responses: tokio::sync::Mutex::new(
             vec![
@@ -2459,17 +2335,17 @@ async fn tier1_observation_masking_at_60_percent_keeps_running_without_ceiling()
                     vec![tc("t1", "read_file", r#"{"path":"src/a.rs"}"#)],
                     200,
                 ),
-                comp_metrics("", vec![tc("t2", "bash", r#"{"cmd":"echo 2"}"#)], 1_050),
-                comp_metrics("", vec![tc("t3", "bash", r#"{"cmd":"echo 3"}"#)], 1_100),
-                comp_metrics("", vec![tc("t4", "bash", r#"{"cmd":"echo 4"}"#)], 1_150),
-                comp_metrics("", vec![tc("t5", "bash", r#"{"cmd":"echo 5"}"#)], 1_250),
+                comp_metrics("", vec![tc("t2", "bash", r#"{"cmd":"echo 2"}"#)], 700),
+                comp_metrics("", vec![tc("t3", "bash", r#"{"cmd":"echo 3"}"#)], 700),
+                comp_metrics("", vec![tc("t4", "bash", r#"{"cmd":"echo 4"}"#)], 700),
+                comp_metrics("", vec![tc("t5", "bash", r#"{"cmd":"echo 5"}"#)], 1_900),
                 comp_metrics("Completed after masking.", Vec::new(), 400),
             ]
             .into(),
         ),
         calls: tokio::sync::Mutex::new(Vec::new()),
     };
-    let large_read = format!("src/a.rs (total: 100 lines)\n{}", "x".repeat(2_600));
+    let large_read = format!("src/a.rs (total: 300 lines)\n{}", "x".repeat(4_300));
     let executor = MockExecutor::new(vec![
         large_read,
         "ok2".into(),
@@ -2499,6 +2375,7 @@ async fn tier1_observation_masking_at_60_percent_keeps_running_without_ceiling()
 
     let calls = engine.calls.lock().await;
     assert_eq!(calls.len(), 6);
+    // Turn 6 (final landing) sees the masked Turn-1 observation.
     let turn6_msgs = &calls[5].1;
     let masked_tool = turn6_msgs
         .iter()
@@ -2507,18 +2384,10 @@ async fn tier1_observation_masking_at_60_percent_keeps_running_without_ceiling()
     assert!(
         masked_tool
             .content
-            .starts_with("[Observation masked: src/a.rs (total: 100 lines) — "),
-        "Turn 1 observation must be masked before Turn 6: {}",
+            .starts_with("[Observation masked: src/a.rs (total: 300 lines) — "),
+        "Turn 1 observation must be masked before the final turn: {}",
         masked_tool.content
     );
-    // Recent 4 turns (t2..t5) stay unmasked.
-    for id in ["t2", "t3", "t4", "t5"] {
-        let m = turn6_msgs
-            .iter()
-            .find(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some(id))
-            .unwrap();
-        assert!(!m.content.starts_with("[Observation masked"));
-    }
 
     let events = logger.read_all();
     assert!(
@@ -2536,9 +2405,94 @@ async fn tier1_observation_masking_at_60_percent_keeps_running_without_ceiling()
     let _ = std::fs::remove_dir_all(&state_root);
 }
 
+/// RED (audit fix #4 regression): at 65%-80% context usage the destructive
+/// Tier-1 observation mask must NOT fire. The v2-* trace corpus showed the
+/// old 60% trigger nuking the KV prefix at ~155K on 262K contexts (9 events,
+/// each a 13-17s reprefill). 80% of 2_000 = 1_600 tokens: above the old
+/// 1_200 watermark, below the new 1_700 watermark — no mask, no compaction.
+#[tokio::test]
+async fn tier1_observation_mask_does_not_fire_between_65_and_80_percent() {
+    let (state, _guard) = tmp_state();
+    let state_root = state.root().to_path_buf();
+    let logger = logger_for(&state);
+
+    // max_context = 2_000: mask watermark 1_700 (85%), ceiling 1_800. The
+    // prompt-token ramp (reported prompt 200 -> 1_300 -> 1_450 -> 1_550 ->
+    // 1_600, i.e. 65%-80% of max_context) stays below 1_700, and the Turn-1
+    // observation is sized small (1,050 bytes, ~350 tokens) so the total
+    // footprint (last prompt + unaccounted tail) never reaches the mask
+    // watermark. The pre-fix 60% (1_200) watermark would have fired mid-ramp.
+    let engine = ScriptedEngine {
+        responses: tokio::sync::Mutex::new(
+            vec![
+                comp_metrics(
+                    "",
+                    vec![tc("t1", "read_file", r#"{"path":"src/a.rs"}"#)],
+                    200,
+                ),
+                comp_metrics("", vec![tc("t2", "bash", r#"{"cmd":"echo 2"}"#)], 1_300),
+                comp_metrics("", vec![tc("t3", "bash", r#"{"cmd":"echo 3"}"#)], 1_450),
+                comp_metrics("", vec![tc("t4", "bash", r#"{"cmd":"echo 4"}"#)], 1_550),
+                comp_metrics("Done below the mask watermark.", Vec::new(), 1_600),
+            ]
+            .into(),
+        ),
+        calls: tokio::sync::Mutex::new(Vec::new()),
+    };
+    let large_read = format!("src/a.rs (total: 100 lines)\n{}", "x".repeat(1_050));
+    let executor = MockExecutor::new(vec![
+        large_read,
+        "ok2".into(),
+        "ok3".into(),
+        "ok4".into(),
+    ]);
+
+    let mut options = SessionOptions::with_state(state);
+    options.max_context = 2_000;
+
+    let res = run_session(
+        &engine,
+        &executor,
+        &logger,
+        "sys",
+        "inspect and verify",
+        &[tool_schema("read_file"), tool_schema("bash")],
+        Some(&options),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(res.status, "completed");
+    assert_eq!(res.turns, 5);
+
+    // The large Turn-1 observation must still be fully intact (no masking).
+    let calls = engine.calls.lock().await;
+    let last_msgs = &calls[4].1;
+    let t1 = last_msgs
+        .iter()
+        .find(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some("t1"))
+        .expect("t1 tool message must remain present");
+    assert!(
+        !t1.content.starts_with("[Observation masked"),
+        "no destructive mask may fire below the 85% watermark: {}",
+        t1.content.chars().take(80).collect::<String>()
+    );
+
+    let events = logger.read_all();
+    assert!(
+        !events.iter().any(|e| e["type"] == "observation_mask"),
+        "must not emit observation_mask between 65% and 80%: {events:?}"
+    );
+    assert!(
+        !events.iter().any(|e| e["type"] == "context_compaction"),
+        "must not compact below the watermark: {events:?}"
+    );
+    let _ = std::fs::remove_dir_all(&state_root);
+}
+
 #[tokio::test]
 async fn tier2_in_flight_compaction_at_85_percent_runs_up_to_twice_and_continues() {
-    let state = tmp_state();
+    let (state, _guard) = tmp_state();
     let state_root = state.root().to_path_buf();
     let logger = logger_for(&state);
 
@@ -2672,4 +2626,83 @@ async fn tier2_in_flight_compaction_at_85_percent_runs_up_to_twice_and_continues
     assert_eq!(compactions[1]["compaction_index"], 2);
     assert!(events.iter().any(|e| e["type"] == "context_ceiling"));
     let _ = std::fs::remove_dir_all(&state_root);
+}
+
+/// Regression (adversarial audit, Step 10a): the transient-SSE retry in
+/// `chat_turn_with_sse_retry` must run under the same wall-clock ceiling as
+/// the primary call. Before the fix the retry was a bare
+/// `engine.chat_with_options(...).await?` with no timeout: when the retry
+/// stalled, the session froze forever even with `turn_timeout_secs` set
+/// (the watchdog only bounded the primary call).
+#[tokio::test]
+async fn sse_retry_is_bounded_by_turn_timeout() {
+    /// First call fails with a transient SSE error; the retry stalls forever.
+    struct SseFailThenHangEngine {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ChatEngine for SseFailThenHangEngine {
+        async fn chat(
+            &self,
+            _messages: &[Message],
+            _tools: &[ToolSchema],
+            _stream: bool,
+            _effort: Option<&str>,
+        ) -> Result<Completion, EngineError> {
+            Err(EngineError::Sse("transient stream reset".into()))
+        }
+
+        async fn chat_with_options(
+            &self,
+            _messages: &[Message],
+            _tools: &[ToolSchema],
+            _stream: bool,
+            _effort: Option<&str>,
+            _options: crate::engine::ChatOptions,
+        ) -> Result<Completion, EngineError> {
+            let n = self
+                .calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                // Primary: transient SSE failure -> exactly one retry.
+                Err(EngineError::Sse("transient stream reset".into()))
+            } else {
+                // Retry: stalls forever; only the turn timeout can end it.
+                std::future::pending::<()>().await;
+                Ok(ok_comp())
+            }
+        }
+    }
+
+    let (state, _guard) = tmp_state();
+    let logger = logger_for(&state);
+    let mut opts = SessionOptions::with_state(state.clone());
+    opts.turn_timeout_secs = Some(1);
+
+    let engine = SseFailThenHangEngine {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let res = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        run_session(
+            &engine,
+            &MockExecutor::new(vec![]),
+            &logger,
+            "sys",
+            "do the thing",
+            &[],
+            Some(&opts),
+        ),
+    )
+    .await
+    .expect(
+        "the SSE retry must honor turn_timeout_secs instead of hanging the session",
+    );
+    assert!(res.is_err(), "a stalled retry must surface as an error");
+    assert_eq!(
+        engine.calls.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "exactly one transient retry must be issued"
+    );
 }

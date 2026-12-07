@@ -1,0 +1,206 @@
+{
+  "_redaction_note": "Live Qwen4-Strata 1-token classifier probe response (2026-12-05, qwen4-35b-a3b), redacted: id/created/timings removed; logprobs.refusal array dropped (present as a parallel array to logprobs.content); the single completion token step, its top-20 logprobs, and usage preserved verbatim. Request shape: max_tokens=1, temperature=0, logprobs=true, top_logprobs=20, reasoning_effort=none, chat_template_kwargs={enable_thinking:false}; user prompt wrapped in <dispatch> tags.",
+  "object": "chat.completion",
+  "model": "qwen4-35b-a3b",
+  "choices": [
+    {
+      "index": 0,
+      "finish_reason": "length",
+      "message": {
+        "role": "assistant",
+        "content": "AD"
+      },
+      "logprobs": {
+        "content": [
+          {
+            "token": "AD",
+            "logprob": -0.00014,
+            "bytes": [
+              65,
+              68
+            ],
+            "top_logprobs": [
+              {
+                "token": "AD",
+                "logprob": -0.00014,
+                "bytes": [
+                  65,
+                  68
+                ]
+              },
+              {
+                "token": "#",
+                "logprob": -10.46536,
+                "bytes": [
+                  35
+                ]
+              },
+              {
+                "token": "OVER",
+                "logprob": -10.501926,
+                "bytes": [
+                  79,
+                  86,
+                  69,
+                  82
+                ]
+              },
+              {
+                "token": "The",
+                "logprob": -11.063462,
+                "bytes": [
+                  84,
+                  104,
+                  101
+                ]
+              },
+              {
+                "token": "ADM",
+                "logprob": -11.527115,
+                "bytes": [
+                  65,
+                  68,
+                  77
+                ]
+              },
+              {
+                "token": "**",
+                "logprob": -11.619973,
+                "bytes": [
+                  42,
+                  42
+                ]
+              },
+              {
+                "token": "This",
+                "logprob": -12.016221,
+                "bytes": [
+                  84,
+                  104,
+                  105,
+                  115
+                ]
+              },
+              {
+                "token": "ad",
+                "logprob": -12.319337,
+                "bytes": [
+                  97,
+                  100
+                ]
+              },
+              {
+                "token": "CO",
+                "logprob": -12.72461,
+                "bytes": [
+                  67,
+                  79
+                ]
+              },
+              {
+                "token": "RE",
+                "logprob": -13.042579,
+                "bytes": [
+                  82,
+                  69
+                ]
+              },
+              {
+                "token": "OM",
+                "logprob": -13.260329,
+                "bytes": [
+                  79,
+                  77
+                ]
+              },
+              {
+                "token": "EM",
+                "logprob": -13.295562,
+                "bytes": [
+                  69,
+                  77
+                ]
+              },
+              {
+                "token": "Let",
+                "logprob": -13.311789,
+                "bytes": [
+                  76,
+                  101,
+                  116
+                ]
+              },
+              {
+                "token": "AP",
+                "logprob": -13.450239,
+                "bytes": [
+                  65,
+                  80
+                ]
+              },
+              {
+                "token": "Hmm",
+                "logprob": -13.797492,
+                "bytes": [
+                  72,
+                  109,
+                  109
+                ]
+              },
+              {
+                "token": "Ad",
+                "logprob": -13.848727,
+                "bytes": [
+                  65,
+                  100
+                ]
+              },
+              {
+                "token": "B",
+                "logprob": -13.89095,
+                "bytes": [
+                  66
+                ]
+              },
+              {
+                "token": "TR",
+                "logprob": -13.918514,
+                "bytes": [
+                  84,
+                  82
+                ]
+              },
+              {
+                "token": "##",
+                "logprob": -14.112518,
+                "bytes": [
+                  35,
+                  35
+                ]
+              },
+              {
+                "token": "DE",
+                "logprob": -14.256687,
+                "bytes": [
+                  68,
+                  69
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 364,
+    "completion_tokens": 1,
+    "total_tokens": 365,
+    "prompt_tokens_details": {
+      "cached_tokens": 0
+    },
+    "completion_tokens_details": {
+      "reasoning_tokens": 0
+    }
+  }
+}

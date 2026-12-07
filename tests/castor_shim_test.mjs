@@ -244,7 +244,9 @@ test("pruneStaleCaches removes older v* dirs while keeping current version and n
 
 test("node bin/castor.js --help executes against the existing local binary", () => {
   const version = readPackageVersion(path.join(REPO_ROOT, "package.json"));
-  assert.equal(version, "1.6.0");
+  // Version-agnostic: only require a well-formed semver string from package.json
+  // so future version bumps never break this test.
+  assert.match(version, /^\d+\.\d+\.\d+/);
 
   const tmpState = makeTmpDir("castor-help-state-");
   try {

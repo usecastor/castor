@@ -20,12 +20,13 @@
 //! 1. Loads the [`JobSpec`].
 //! 2. Runs the DGI gatekeeper classification; a rejected dispatch fails
 //!    fast before any lease is held.
-//! 3. Acquires a token-budgeted execution slot from [`TaskSemaphore`].
+//! 3. Acquires an execution slot from the FIFO [`TaskGate`] (a queued task
+//!    whose record turns terminal — e.g. cancelled — aborts without claiming).
 //! 4. Transitions the task status to `Executing` in [`TaskRegistry`] and records its PID.
 //! 5. Sets up the session [`EventLogger`], indexes relevant skills, and prepares [`CompositeExecutor`].
 //! 6. Drives [`crate::runner::run_session`].
 //! 7. Mirrors terminal status (`Completed` or `Failed`) to [`TaskRegistry`].
-//! 8. Releases the slot lease on both success and failure.
+//! 8. Releases the slot (RAII `SlotGuard`) on every exit path.
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -37,7 +38,7 @@ use crate::runner::{self, ChatEngine};
 use crate::skills;
 use crate::state::StateDir;
 use crate::task::registry::{TaskRegistry, TaskStatus};
-use crate::task::semaphore::TaskSemaphore;
+use crate::task::semaphore::{GateError, TaskGate};
 use crate::tools::CompositeExecutor;
 use crate::tools::extensions::ExtensionBridge;
 
@@ -64,6 +65,15 @@ pub struct JobSpec {
 
 fn now_epoch_ms() -> u64 {
     crate::platform::now_epoch_ms()
+}
+
+/// Resolve the wall-clock deadline for a job: `spec.timeout_ms` when set
+/// (the caller has already clamped it into safe bounds), else `None` (no
+/// ceiling). Pure so the deadline arithmetic is unit-testable.
+pub fn resolve_deadline(spec: &JobSpec) -> Option<std::time::Duration> {
+    spec.timeout_ms
+        .filter(|ms| *ms > 0)
+        .map(std::time::Duration::from_millis)
 }
 
 /// Probe the workspace repository's HEAD commit and dirty state without blocking
@@ -166,73 +176,19 @@ pub fn find_workspace_root(p: &std::path::Path) -> std::path::PathBuf {
 /// [`build_user_turn_augmentation`]) so the system prompt stays a 100%
 /// deterministic warm KV prefix that resumed sessions reuse byte-for-byte.
 ///
-/// Extracted from [`run_job_with_engine`] as a pure function of its inputs so
-/// the prefix ordering can be regression-tested without spawning a job.
+/// Thin delegation to the canonical contract builder in
+/// [`crate::contracts::local`], the single source of truth for the worker
+/// system-prompt bytes; the Local-facing registry entry
+/// `local.worker-system-prompt` describes exactly these bytes.
 pub fn build_worker_system_prompt(
     workspace_root: &std::path::Path,
     skeleton_enabled: bool,
     skeleton: &str,
     skills_index: &str,
 ) -> String {
-    let mut system_prompt = String::from(
-        "You are Castor, an autonomous senior peer engineer pairing with the Lead Architect.\n\n\
-Peer Engineering Invariants:\n\
-- Senior Peer Mandate: Reason, decide, explore, and execute autonomously. Challenge flawed assumptions, cite conflicting code coordinates, and propose cleaner architectural alternatives rather than looping on broken premises.\n\
-- Ground-Truth Hierarchy: Active source code and compiler/test diagnostics are ground truth. Documentation and notes are reference ledgers. Write present-state truth only—never historical changelogs, ticket tags, or defensive lore.\n\
-- Tool Routing Hierarchy (prefer dedicated native tools; use `bash` for Git, Python, and builds):\n\
-",
-    );
-
-    // Build the tool-routing bullets in a fixed, feature-aware order so the
-    // Turn-1 prefix stays byte-for-byte stable for a given build. The default
-    // surface is a lean 8-tool set (file I/O, search, shell, web); `ast` adds
-    // structural AST surgery and `paper` adds OpenAlex `paper_lookup`. Git and
-    // Python have no dedicated tool anymore and are driven through `bash`.
-    let mut routing: Vec<&'static str> = Vec::new();
-    routing.push(if cfg!(feature = "ast") {
-        "  * Code Discovery & Refactoring: Use `ast_search` and `ast_replace` for structural syntax queries and multi-file rewrites (prefer over regex); use `search_code`, `list_dir`, `read_file`, `edit_file`, and `write_file` for file operations.\n"
-    } else {
-        "  * File Operations & Code Discovery: Use `search_code` for literal pattern search, `read_file` for exact regions, and `list_dir`, `edit_file`, and `write_file` for file authoring.\n"
-    });
-    routing.push(
-        "  * Version Control: Use `bash` for git operations (`git status`, `git diff`, `git log`, `git commit`).\n",
-    );
-    routing.push(
-        "  * Data Inspection & Calculation: Use `bash` for Python execution (`python3`) and other computation/data tasks.\n",
-    );
-    routing.push(
-        "  * Visual & Document Inspection: Use `read_file` directly on local images (`.png`, `.jpg`, `.webp`, `.gif`, `.bmp`) and PDFs.\n",
-    );
-    routing.push(if cfg!(feature = "paper") {
-        "  * Research: Use `paper_lookup` (OpenAlex) for peer-reviewed literature, plus `web_search` (SearXNG/Brave) and `web_fetch` (HTML/PDF → Markdown).\n"
-    } else {
-        "  * Research: Use `web_search` (SearXNG/Brave) and `web_fetch` (HTML/PDF → Markdown).\n"
-    });
-    routing.push(
-        "  * Shell (`bash`): Also use for builds (`cargo build`), test/lint gates (`cargo test`, `cargo clippy`), and process/CI execution.\n",
-    );
-    let routing = routing.concat();
-    system_prompt.push_str(&routing);
-    system_prompt.push_str(
-        "- Verification Discipline: Never claim completion or close a task without running the verification gate and confirming clean output.\n\
-- High-Throughput Batching: Always emit ALL independent tool calls in parallel within a single turn. When exploring, diagnosing, or refactoring, batch your searches and reads together (e.g. issue multiple `read_file` or `search_code` calls in one turn). Never ping-pong single reads or searches sequentially when they can be dispatched concurrently.\n\
-- Security & Authority: Tool refusals tagged `Access denied`, `Execution blocked`, or `binary file` are binding policy decisions, not transient failures or permission requests. Never route around one \u{2014} no `bash`/`cat`/`cp`/`mv`/`tee` substitute, alternative path, symlink, or privilege escalation. If the blocked file or operation is essential to the task, stop that line of work and report the constraint in your final report, naming the exact target and the allowed root or permission that would unblock it, so the Lead Architect / user can adjust the workspace policy deliberately. (If the denial was your own typo \u{2014} a malformed or mistyped in-workspace path \u{2014} correct it and retry; that is fixing your error, not bypassing policy.)",
-    );
-
-    system_prompt.push_str(&format!(
-        "\n\n[Workspace]\nRoot: {}",
-        workspace_root.display()
-    ));
-    if skeleton_enabled && !skeleton.is_empty() {
-        system_prompt.push('\n');
-        system_prompt.push_str(skeleton);
-    }
-    if !skills_index.is_empty() {
-        system_prompt.push_str("\n\n");
-        system_prompt.push_str(skills_index);
-    }
-    system_prompt
+    crate::contracts::local::build_system_prompt(workspace_root, skeleton_enabled, skeleton, skills_index)
 }
+
 
 /// Build the **variable** Turn-1 augmentation block that is attached to the
 /// **user message** (never the system prompt), so the system prompt stays a
@@ -244,26 +200,53 @@ Peer Engineering Invariants:\n\
 /// yields an empty string when the `ast` feature is disabled, so this is a
 /// single call path regardless of feature configuration.
 ///
-/// Returns an empty string when the CPG context is absent, in which case the
-/// caller uses the raw dispatch prompt untouched (preserving the fresh
-/// `[system, user]` byte shape for zero-invalidation retries).
+/// Returns an empty string when there is neither CPG context nor a
+/// verification command, in which case the caller uses the raw dispatch
+/// prompt untouched (preserving the fresh `[system, user]` byte shape for
+/// zero-invalidation retries).
 ///
 /// The DGI gatekeeper is strictly binary ADMIT/REJECT and never injects any
 /// text into the worker prompt: a rejected dispatch fails fast before the
 /// session starts, and an admitted dispatch proceeds with the raw prompt.
-pub fn build_user_turn_augmentation(
+///
+/// `test_command` (when present) is appended as an explicit required
+/// verification contract block — **always on the user turn, never the system
+/// prompt**, so the byte-identical warm KV prefix invariant holds.
+pub async fn build_user_turn_augmentation(
     workspace_root: &std::path::Path,
     skeleton_enabled: bool,
     prompt: &str,
+    test_command: Option<&str>,
 ) -> String {
     let mut aug = String::new();
 
-    // CPG/PPR retrieved-code context (prompt-specific).
+    // CPG/PPR retrieved-code context (prompt-specific). The tree-sitter graph
+    // build + PPR walk is CPU-bound synchronous work, so it runs on the
+    // blocking pool (`spawn_blocking`) to keep the Tokio reactor threads free.
     if skeleton_enabled {
-        let ctx = runner::skeleton::build_prompt_retrieved_context(workspace_root, prompt);
+        let workspace_root = workspace_root.to_path_buf();
+        let prompt = prompt.to_string();
+        let ctx = tokio::task::spawn_blocking(move || {
+            runner::skeleton::build_prompt_retrieved_context(&workspace_root, &prompt)
+        })
+        .await
+        .unwrap_or_default();
         if !ctx.is_empty() {
             aug.push_str(&ctx);
         }
+    }
+
+    // The dispatch-supplied verification command: an explicit required
+    // verification contract on the *user* turn (user-specific, so it must
+    // never perturb the system-prompt KV prefix).
+    if let Some(cmd) = test_command.map(str::trim).filter(|c| !c.is_empty()) {
+        if !aug.is_empty() {
+            aug.push('\n');
+        }
+        aug.push_str(&format!(
+            "[Required Verification Command]\nBefore concluding, you MUST run this exact \
+             verification command via `bash` and confirm clean output: `{cmd}`\n"
+        ));
     }
 
     aug
@@ -282,43 +265,50 @@ pub async fn run_job(spec: &JobSpec, state: &StateDir, config: &Config) -> Resul
 
     let lc = crate::engine::EngineLifecycle::new(config, state);
     if let Err(e) = lc.ensure_running().await {
-        let err_msg = format!("Engine auto-boot failed: {e}");
-        let _ = registry
-            .transition(&spec.task_id, TaskStatus::Failed, Some(err_msg.clone()))
-            .await;
-        return Err(err_msg);
+        // Wedge-heal: the engine failed its readiness gate (dead, or wedged
+        // behind a health endpoint that cannot serve the configured model).
+        // When Castor owns the engine (`engine.pid` present) attempt exactly
+        // one serialized stop+boot heal before failing the dispatch; an
+        // engine Castor does not own is never touched.
+        let owned = state.root().join("engine.pid").exists();
+        if owned {
+            if let Err(heal_err) = lc.heal().await {
+                let err_msg = format!("Engine auto-boot failed: {e}; wedge heal failed: {heal_err}");
+                let _ = registry
+                    .transition(&spec.task_id, TaskStatus::Failed, Some(err_msg.clone()))
+                    .await;
+                return Err(err_msg);
+            }
+            // Re-verify after the heal before committing to the dispatch.
+            if let Err(e2) = lc.ensure_running().await {
+                let err_msg =
+                    format!("Engine auto-boot failed: {e}; post-heal readiness failed: {e2}");
+                let _ = registry
+                    .transition(&spec.task_id, TaskStatus::Failed, Some(err_msg.clone()))
+                    .await;
+                return Err(err_msg);
+            }
+        } else {
+            let err_msg = format!("Engine auto-boot failed: {e}");
+            let _ = registry
+                .transition(&spec.task_id, TaskStatus::Failed, Some(err_msg.clone()))
+                .await;
+            return Err(err_msg);
+        }
     }
 
-    // Resolve the effective configuration dynamically: when `model`,
-    // `max_context`, or `engine_type` are not pinned, adopt the values
-    // discovered from the live engine profile.
+    // Resolve the effective configuration dynamically: when `model` or
+    // `max_context` are not pinned, adopt the values discovered from the live
+    // engine profile.
     let mut effective_config = config.clone();
-    let budget = if let Ok(profile) = lc.profile().await {
+    if let Ok(profile) = lc.profile().await {
         if effective_config.model.is_none() {
             effective_config.model = Some(profile.model_id.clone());
         }
         if effective_config.max_context.is_none() {
             effective_config.max_context = profile.max_context;
         }
-        if effective_config.engine_type.is_none()
-            || (profile.backend == crate::engine::backend::Backend::Strata
-                && crate::engine::backend::Backend::from_config(&effective_config)
-                    == crate::engine::backend::Backend::LlamaCpp)
-        {
-            effective_config.engine_type = Some(profile.backend.as_str().to_string());
-        }
-        let budget = profile.kv_pool_budget(&effective_config);
-        if budget.pool_capacity_tokens > 0
-            && effective_config
-                .max_context
-                .is_some_and(|mc| mc > budget.pool_capacity_tokens)
-        {
-            effective_config.max_context = Some(budget.pool_capacity_tokens);
-        }
-        Some(budget)
-    } else {
-        None
-    };
+    }
 
     let engine = match EngineClient::from_config(&effective_config) {
         Ok(eng) => eng,
@@ -330,7 +320,7 @@ pub async fn run_job(spec: &JobSpec, state: &StateDir, config: &Config) -> Resul
             return Err(err_msg);
         }
     };
-    run_job_with_engine_budgeted(spec, state, &effective_config, &engine, budget).await
+    run_job_with_engine(spec, state, &effective_config, &engine).await
 }
 
 /// Execute a job specification with a provided [`ChatEngine`] (supports mock engines in tests).
@@ -339,18 +329,6 @@ pub async fn run_job_with_engine(
     state: &StateDir,
     config: &Config,
     engine: &dyn ChatEngine,
-) -> Result<String, String> {
-    run_job_with_engine_budgeted(spec, state, config, engine, None).await
-}
-
-/// Execute a job specification with a provided [`ChatEngine`] and an optional
-/// physical KV-pool budget from [`crate::engine::EngineProfile::kv_pool_budget`].
-pub async fn run_job_with_engine_budgeted(
-    spec: &JobSpec,
-    state: &StateDir,
-    config: &Config,
-    engine: &dyn ChatEngine,
-    budget: Option<crate::engine::backend::KvPoolBudget>,
 ) -> Result<String, String> {
     let registry = TaskRegistry::new(state);
     let max_slots = config.max_concurrent_tasks as usize;
@@ -362,9 +340,14 @@ pub async fn run_job_with_engine_budgeted(
     //    unadulterated error (no heuristic fallback), and an admitted dispatch
     //    proceeds with the raw prompt — the DGI injects no advisory text into
     //    the worker prompt.
+    //    The EventLogger is created BEFORE the gate so rejected dispatches
+    //    and probe errors also land a `dgi` event in the session ledger —
+    //    the ledger must explain every terminal state, including gate
+    //    rejections.
+    let logger = EventLogger::new(state, &spec.session_id);
     let mut dgi_telemetry: Option<crate::mcp::dgi::DgiEvaluation> = None;
-    if config.base_url.is_some() && config.model.is_some() {
-        let dgi = if crate::mcp::dgi::warm_session_bypass(config, state, &spec.session_id) {
+    if config.dgi_enabled && config.base_url.is_some() && config.model.is_some() {
+        let dgi = if crate::mcp::dgi::warm_session_bypass(config, state, &spec.session_id).await {
             tracing::info!(
                 session_id = %spec.session_id,
                 "[dgi] warm-session bypass: admitting without probe"
@@ -375,12 +358,8 @@ pub async fn run_job_with_engine_budgeted(
                 source: "warm_session_bypass",
             }
         } else {
-            let probe_timeout_secs = std::env::var("CASTOR_DGI_TIMEOUT_SECS")
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(30);
             let http = reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(probe_timeout_secs))
+                .timeout(std::time::Duration::from_secs(config.dgi_timeout_secs))
                 .build()
                 .unwrap_or_default();
             match crate::mcp::dgi::evaluate_configured_model_probe_with_metrics(
@@ -402,6 +381,17 @@ pub async fn run_job_with_engine_budgeted(
                 }
                 Err(err) => {
                     let err_msg = format!("DgiProbeError: {err}");
+                    // Terminal-event guarantee: the gate failed the dispatch,
+                    // so the ledger must record why before the task flips to
+                    // Failed.
+                    let _ = logger.append(json!({
+                        "type": "dgi",
+                        "verdict": "PROBE_ERROR",
+                        "margin": serde_json::Value::Null,
+                        "reject_margin": config.dgi_reject_margin,
+                        "source": "probe_error",
+                        "error": err,
+                    }));
                     let _ = registry
                         .transition(&spec.task_id, TaskStatus::Failed, Some(err_msg.clone()))
                         .await;
@@ -420,6 +410,15 @@ pub async fn run_job_with_engine_budgeted(
                 "DecompositionGateRejected: dispatch rejected by model decomposition gatekeeper:\n{body}\n\
                  Decompose into a single-concern slice (one subsystem, one verification gate) and re-dispatch."
             );
+            // Terminal-event guarantee: record the gate rejection in the
+            // ledger before the task flips to RejectedDecomposition.
+            let _ = logger.append(json!({
+                "type": "dgi",
+                "verdict": "REJECT",
+                "margin": dgi.margin,
+                "reject_margin": config.dgi_reject_margin,
+                "source": dgi.source,
+            }));
             let _ = registry
                 .transition(
                     &spec.task_id,
@@ -485,7 +484,9 @@ pub async fn run_job_with_engine_budgeted(
         &workspace_root,
         config.workspace_skeleton_prefix,
         &spec.prompt,
-    );
+        spec.test_command.as_deref(),
+    )
+    .await;
     // The user message: the raw prompt when there is no augmentation (preserves
     // the fresh `[system, user]` byte shape for zero-invalidation retries), or
     // the raw prompt preceded by the variable context block (with exactly one
@@ -503,73 +504,48 @@ pub async fn run_job_with_engine_budgeted(
         s
     };
 
-    // 3. Acquire execution slot (token-budgeted). The pool's total budget is
-    //    `budget.pool_capacity_tokens` (or `max_ctx` when no engine budget is
-    //    provided), plus `per_slot_state_tokens` per active slot. Include
-    //    built-in tool schemas in the pre-slot `/tokenize` count so Turn-1
-    //    admission and resume watermarking match `run_session`.
-    let pool_budget = budget.map(|b| b.pool_capacity_tokens).unwrap_or(max_ctx);
-    let per_slot_state_tokens = budget.map(|b| b.per_slot_state_tokens).unwrap_or(0);
-    let sem = TaskSemaphore::new(state, max_slots)
-        .with_token_budget(pool_budget)
-        .with_per_slot_state_tokens(per_slot_state_tokens);
-    let builtin_tools = crate::tools::builtin_tool_schemas();
-
-    let initial_tokens = {
-        let mut init_msgs = vec![runner::messages::msg("system", &system_prompt)];
-        if let Some(history) = runner::context::load_messages(state, &spec.session_id)
-            && !history.is_empty()
-        {
-            let mut candidate = Vec::with_capacity(1 + history.len() + 1);
-            candidate.push(runner::messages::msg("system", &system_prompt));
-            candidate.extend(history.iter().cloned());
-            candidate.push(runner::messages::msg("user", &user_prompt));
-            let fits_watermark = if max_ctx > 0 {
-                if let Some(exact) = engine.count_tokens(&candidate, &builtin_tools).await {
-                    exact <= runner::context::watermark_tokens(max_ctx as usize)
-                } else {
-                    runner::context::should_resume(&history, &user_prompt, max_ctx as usize)
-                }
-            } else {
-                true
-            };
-            if fits_watermark {
-                init_msgs.extend(history);
-            }
-        }
-        init_msgs.push(runner::messages::msg("user", &user_prompt));
-        if let Some(exact) = engine.count_tokens(&init_msgs, &builtin_tools).await {
-            exact.min(u32::MAX as usize) as u32
-        } else {
-            let has_history = init_msgs.len() > 2;
-            let resumed_tokens = if has_history {
-                runner::context::resumed_history_tokens(state, &spec.session_id, Some(max_ctx))
-            } else {
-                0
-            };
-            let prompt_tokens = runner::context::uncounted_tail_tokens(&[runner::messages::msg(
-                "user",
-                &user_prompt,
-            )]) as u32;
-            prompt_tokens.saturating_add(resumed_tokens)
+    // 3. Acquire an execution slot from the FIFO gate. If the task reaches a
+    //    terminal state (e.g. cancelled) while queued, the wait aborts here
+    //    and no slot is ever claimed.
+    let gate = TaskGate::new(state, max_slots);
+    let guard = match gate.acquire(&spec.task_id).await {
+        Ok(guard) => guard,
+        Err(GateError::TaskTerminal { task_id }) => {
+            return Err(format!(
+                "Task '{task_id}' was cancelled while waiting for an execution slot."
+            ));
         }
     };
-    let lease = sem.acquire_with_tokens(&spec.task_id, initial_tokens).await;
-    let shared_lease = std::sync::Arc::new(std::sync::Mutex::new(lease));
 
-    // 4. Transition status to Executing and stamp worker PID.
-    let now = now_epoch_ms();
-    let _ = registry
-        .update(&spec.task_id, |r| {
-            r.status = TaskStatus::Executing;
-            r.pid = Some(std::process::id());
-            r.started_at = Some(now);
-            r.heartbeat = now;
-        })
-        .await;
+    // 4. Transition status to Executing and stamp worker PID — but never
+    //    resurrect a cancelled task: a cancel that lands while this worker
+    //    waits for its slot (or during boot) must stay terminal. If the
+    //    on-disk record is already `cancelled`, release the slot just
+    //    claimed and exit without touching the record.
+    {
+        let now = now_epoch_ms();
+        let cancelled = registry
+            .update(&spec.task_id, |r| {
+                if r.status != TaskStatus::Cancelled {
+                    r.status = TaskStatus::Executing;
+                    r.pid = Some(std::process::id());
+                    r.started_at = Some(now);
+                    r.heartbeat = now;
+                }
+            })
+            .await
+            .map(|r| r.status == TaskStatus::Cancelled)
+            .unwrap_or(false);
+        if cancelled {
+            guard.release();
+            let _ = gate.reap_slots();
+            return Err("Task was cancelled before the worker started.".to_string());
+        }
+    }
 
-    // 5. Initialize EventLogger and record session start (with git provenance).
-    let logger = EventLogger::new(state, &spec.session_id);
+    // 5. Record session start (with git provenance) on the EventLogger
+    //    created before the DGI gate (step 1), so the ledger order is
+    //    session_start → dgi → dispatch/tool_result → final.
     let (base_commit, git_dirty) = probe_git_provenance(&workspace_root).await;
     // The effective tier is recorded on session_start (null when unset) so
     // the session ledger is self-explanatory: null = "server default applied".
@@ -593,9 +569,30 @@ pub async fn run_job_with_engine_budgeted(
         }));
     }
 
-    // 6. Initialize optional extensions and composite tool executor.
+    // 6. Initialize optional extensions and composite tool executor. A spawn
+    //    failure is not fatal (a single bad extension must never take down the
+    //    dispatch), but it is never silent either: the typed error detail is
+    //    logged to stderr and recorded in the session ledger as a typed
+    //    `extension_error` event so the diagnostics survive in the audit trail.
     let ext_bridge = if let Some(ref exts) = spec.extensions {
-        ExtensionBridge::spawn(exts).await.ok()
+        match ExtensionBridge::spawn(exts).await {
+            Ok(bridge) => Some(bridge),
+            Err(e) => {
+                eprintln!(
+                    "[extensions] WARNING: dispatch requested {} extension(s) but none \
+                     could be started: {e}",
+                    exts.len()
+                );
+                let _ = logger.append(json!({
+                    "type": "extension_error",
+                    "sessionId": spec.session_id,
+                    "taskId": spec.task_id,
+                    "requested": exts.len(),
+                    "error": e.to_string(),
+                }));
+                None
+            }
+        }
     } else {
         None
     };
@@ -604,8 +601,6 @@ pub async fn run_job_with_engine_budgeted(
         &workspace_root,
         config.searxng_url.clone(),
         config.brave_api_key.clone(),
-        config.openalex_email.clone(),
-        config.openalex_api_key.clone(),
         ext_bridge,
     ) {
         Ok(exec) => {
@@ -625,7 +620,7 @@ pub async fn run_job_with_engine_budgeted(
             // Terminal event guarantee: `session_start` was already logged
             // above, so append a `final` / `failed` event here too — the
             // event ledger must never end without a terminal event on an
-            // error exit (the pruner's terminal-set check relies on this).
+            // error exit.
             let _ = logger.append(json!({
                 "type": "final",
                 "status": "failed",
@@ -634,12 +629,9 @@ pub async fn run_job_with_engine_budgeted(
             let _ = registry
                 .transition(&spec.task_id, TaskStatus::Failed, Some(err_msg.clone()))
                 .await;
-            let guard = shared_lease.lock().unwrap();
-            let _ = sem.release(&guard);
-            // Defensive sweep: reclaim any orphaned slot (our lease is bound
-            // to a now-terminal task; the reaper also covers the case where
-            // this worker dies before releasing).
-            sem.clear_reclaimable();
+            // The RAII guard releases the slot on scope exit; sweep any
+            // other stale slot this crash may have left behind.
+            let _ = gate.reap_slots();
             return Err(err_msg);
         }
     };
@@ -665,17 +657,19 @@ pub async fn run_job_with_engine_budgeted(
     // are spooled to the scratch dir (keeping the in-conversation footprint
     // bounded and the Turn-1 prefix stable).
     options.tool_spill_bytes = Some(config.tool_spill_bytes);
-    options = options.with_lease_context(runner::LeaseYieldContext {
-        sem: std::sync::Arc::new(sem.clone()),
-        lease: shared_lease.clone(),
-        task_id: spec.task_id.clone(),
-    });
-
+    // Thread the dispatch-supplied verification command into the post-mutation
+    // verification latch: modifying code without running `test_command` keeps
+    // the nudge armed and the nudge names the exact command.
+    options.test_command = spec.test_command.clone();
     // 8. Run session loop. The system prompt is the byte-identical warm KV
     //    prefix; the (variable) user message carries the CPG/PPR + DGI
     //    augmentation, so a resumed continuation reuses the exact same system
     //    prompt bytes and its prior conversation KV prefix stays intact.
-    let outcome = runner::run_session(
+    //    When a `timeout_ms` is configured it is a hard wall-clock ceiling on
+    //    the whole session: on expiry the future is dropped, the task record
+    //    flips terminal `Failed` with a clear timeout reason, and the RAII
+    //    `SlotGuard` releases the FIFO gate slot on scope exit.
+    let session_fut = runner::run_session(
         engine,
         &executor,
         &logger,
@@ -683,8 +677,35 @@ pub async fn run_job_with_engine_budgeted(
         &user_prompt,
         &tools,
         Some(&options),
-    )
-    .await;
+    );
+    let outcome = match resolve_deadline(spec) {
+        Some(deadline) => match tokio::time::timeout(deadline, session_fut).await {
+            Ok(res) => res,
+            Err(_elapsed) => {
+                let ms = spec.timeout_ms.unwrap_or(0);
+                let reason = format!(
+                    "Task exceeded the {ms} ms wall-clock timeout; the session was terminated \
+                     and the execution slot released."
+                );
+                let _ = logger.append(json!({
+                    "type": "final",
+                    "status": "failed",
+                    "reason": reason.clone(),
+                }));
+                let _ = registry
+                    .transition(&spec.task_id, TaskStatus::Failed, Some(reason.clone()))
+                    .await;
+                // Explicit release: the guard would release on scope exit too,
+                // but sweeping now hands the FIFO slot to the next waiter
+                // without waiting for worker teardown.
+                guard.release();
+                let _ = gate.reap_slots();
+                let _ = crate::telemetry::rollup::derive_stats(state.root(), &Default::default());
+                return Err(reason);
+            }
+        },
+        _ => session_fut.await,
+    };
 
     // 9. Transition terminal status and release slot.
     match outcome {
@@ -724,11 +745,9 @@ pub async fn run_job_with_engine_budgeted(
             let _ = registry
                 .transition(&spec.task_id, terminal_status, Some(reason))
                 .await;
-            let guard = shared_lease.lock().unwrap();
-            let _ = sem.release(&guard);
-            // Defensive sweep: our lease is bound to a now-terminal task, so
-            // the reaper reclaims any orphaned slot this worker left behind.
-            sem.clear_reclaimable();
+            // The RAII guard releases the slot on scope exit; sweep any
+            // other stale slot this worker left behind.
+            let _ = gate.reap_slots();
             // Refresh `telemetry/stats.json` from the final session ledger so
             // the stats file stays current after every completed or failed
             // session (best-effort: a write failure never breaks the worker).
@@ -740,9 +759,8 @@ pub async fn run_job_with_engine_budgeted(
             // Terminal event guarantee: a `run_session` error exit returns
             // before its own `final` event is written, so append a
             // `final` / `failed` event here — the event ledger must never end
-            // without a terminal event (the pruner's terminal-set check
-            // relies on this). Written before `derive_stats` so the stats
-            // rollup sees it.
+            // without a terminal event. Written before `derive_stats` so the
+            // stats rollup sees it.
             let _ = logger.append(json!({
                 "type": "final",
                 "status": "failed",
@@ -751,11 +769,9 @@ pub async fn run_job_with_engine_budgeted(
             let _ = registry
                 .transition(&spec.task_id, TaskStatus::Failed, Some(err_msg.clone()))
                 .await;
-            let guard = shared_lease.lock().unwrap();
-            let _ = sem.release(&guard);
-            // Defensive sweep: our lease is bound to a now-terminal task, so
-            // the reaper reclaims any orphaned slot this worker left behind.
-            sem.clear_reclaimable();
+            // The RAII guard releases the slot on scope exit; sweep any
+            // other stale slot this worker left behind.
+            let _ = gate.reap_slots();
             // Refresh `telemetry/stats.json` from the final session ledger so
             // the stats file stays current after every completed or failed
             // session (best-effort: a write failure never breaks the worker).
@@ -795,18 +811,31 @@ mod tests {
         }
     }
 
-    fn tmp_state() -> (StateDir, PathBuf) {
-        let dir = std::env::temp_dir().join(format!(
-            "castor_worker_test_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+    fn tmp_state() -> (StateDir, PathBuf, crate::platform::TempDirGuard) {
+        let guard = crate::platform::TempDirGuard::new("castor_worker_test");
+        let dir = guard.path().to_path_buf();
         let state = StateDir::new(&dir);
         let _ = state.ensure();
-        (state, dir)
+        (state, dir, guard)
+    }
+
+    #[test]
+    fn zzz_cleanup_isolated_cfg_dirs() {
+        crate::config::cleanup_isolated_cfg_dirs();
+    }
+
+    /// Built-in defaults with the state dir pinned to the test's temp dir —
+    /// never the live user config, so tests stay hermetic regardless of what
+    /// `~/.castor/config.json` contains.
+    fn default_test_config(dir: &std::path::Path) -> crate::config::Config {
+        let loaded = crate::config::load_isolated_defaults()
+            .expect("builtin default config must load");
+        // The isolated-config dir exists only to pin `CASTOR_STATE_DIR` during
+        // the load; the config's state_dir is immediately overridden by the
+        // test's own guard dir, so drop the isolated dir now instead of
+        // relying on an end-of-run drain that races parallel test modules.
+        crate::config::remove_isolated_cfg_dir(&loaded.config.state_dir);
+        loaded.config.with_state_dir(dir.to_path_buf())
     }
 
     /// A scripted completion that ends the session via the explicit `finish`
@@ -839,7 +868,7 @@ mod tests {
 
     #[tokio::test]
     async fn run_job_happy_path_transitions_to_completed() {
-        let (state, dir) = tmp_state();
+        let (state, dir, _guard) = tmp_state();
         let registry = TaskRegistry::new(&state);
 
         let task_id = registry
@@ -866,9 +895,7 @@ mod tests {
             )])),
         };
 
-        let loaded = crate::config::load().expect("load default config");
-        let mut config = loaded.config;
-        config.state_dir = dir.clone();
+        let config = default_test_config(&dir);
 
         let res = run_job_with_engine(&spec, &state, &config, &engine)
             .await
@@ -900,12 +927,75 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Regression: a task cancelled while its worker is still booting (before
+    /// the Executing stamp) must NOT be resurrected to `executing` by the
+    /// worker. The worker must observe the terminal `cancelled` record, release
+    /// its slot, and exit — leaving the record terminal so the Trace UI never
+    /// shows it as a live QUEUED/executing session again.
+    #[tokio::test]
+    async fn run_job_never_resurrects_a_cancelled_task() {
+        let (state, dir, _guard) = tmp_state();
+        let registry = TaskRegistry::new(&state);
+
+        let task_id = registry
+            .create("cancel race", dir.to_str().unwrap(), "sess_cancel_race")
+            .await
+            .unwrap();
+
+        // Cancel before the worker ever starts (simulating a cancel that lands
+        // during boot / slot wait).
+        let rec = registry
+            .cancel(&task_id, Some("Cancelled by request.".into()))
+            .await
+            .unwrap();
+        assert_eq!(rec.status, TaskStatus::Cancelled);
+
+        let spec = JobSpec {
+            task_id: task_id.clone(),
+            prompt: "cancel race".to_string(),
+            cwd: dir.to_str().unwrap().to_string(),
+            session_id: "sess_cancel_race".to_string(),
+            reasoning_effort: None,
+            extensions: None,
+            skills: None,
+            test_command: None,
+            turns_budget: Some(10),
+            timeout_ms: None,
+        };
+
+        // A session that would complete instantly if the worker ran at all.
+        let engine = ScriptedEngine {
+            responses: tokio::sync::Mutex::new(VecDeque::from(vec![finish_completion(
+                "should never run",
+            )])),
+        };
+
+        let config = default_test_config(&dir);
+
+        let err = run_job_with_engine(&spec, &state, &config, &engine)
+            .await
+            .expect_err("a cancelled task must not execute");
+        assert!(
+            err.contains("cancelled"),
+            "worker must exit with a cancel explanation, got: {err}"
+        );
+
+        // The record must still be terminal `cancelled` with `ended_at` — never
+        // resurrected to executing/completed.
+        let rec = registry.get(&task_id).await.unwrap();
+        assert_eq!(rec.status, TaskStatus::Cancelled);
+        assert!(rec.ended_at.is_some());
+        assert_eq!(rec.reason.as_deref(), Some("Cancelled by request."));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// When a worker session terminates, the telemetry rollup re-derives the
     /// stats and persists `<state_dir>/telemetry/stats.json`, so the stats
     /// file stays current after every completed or failed session.
     #[tokio::test]
     async fn run_job_persists_telemetry_stats_json_on_session_end() {
-        let (state, dir) = tmp_state();
+        let (state, dir, _guard) = tmp_state();
         let registry = TaskRegistry::new(&state);
 
         let task_id = registry
@@ -932,9 +1022,7 @@ mod tests {
             )])),
         };
 
-        let loaded = crate::config::load().expect("load default config");
-        let mut config = loaded.config;
-        config.state_dir = dir.clone();
+        let config = default_test_config(&dir);
 
         let res = run_job_with_engine(&spec, &state, &config, &engine)
             .await
@@ -961,7 +1049,7 @@ mod tests {
     /// every chat turn).
     #[tokio::test]
     async fn session_start_carries_reasoning_effort() {
-        let (state, dir) = tmp_state();
+        let (state, dir, _guard) = tmp_state();
         let registry = TaskRegistry::new(&state);
 
         let task_id = registry
@@ -988,9 +1076,7 @@ mod tests {
             )])),
         };
 
-        let loaded = crate::config::load().expect("load default config");
-        let mut config = loaded.config;
-        config.state_dir = dir.clone();
+        let config = default_test_config(&dir);
 
         let res = run_job_with_engine(&spec, &state, &config, &engine)
             .await
@@ -1015,7 +1101,8 @@ mod tests {
 
     #[tokio::test]
     async fn run_job_marks_task_failed_when_auto_boot_fails() {
-        let dir = std::env::temp_dir().join(format!("test_boot_fail_{}", now_epoch_ms()));
+        let _guard = crate::platform::TempDirGuard::new("test_boot_fail");
+        let dir = _guard.path().to_path_buf();
         let state = StateDir::new(&dir);
         state.ensure().unwrap();
 
@@ -1038,9 +1125,7 @@ mod tests {
             timeout_ms: None,
         };
 
-        let loaded = crate::config::load().expect("load default config");
-        let mut config = loaded.config;
-        config.state_dir = dir.clone();
+        let mut config = default_test_config(&dir);
         config.launch_command = None;
         config.ports.engine = 0;
         config.base_url = None;
@@ -1210,7 +1295,7 @@ mod tests {
 
     #[tokio::test]
     async fn status_simplification_exhausted_reasoning_marks_task_completed_with_salvage() {
-        let (state, dir) = tmp_state();
+        let (state, dir, _guard) = tmp_state();
         let registry = TaskRegistry::new(&state);
         let task_id = registry
             .create("task reasoning fail", dir.to_str().unwrap(), "sess_fail")
@@ -1267,9 +1352,7 @@ mod tests {
             ])),
         };
 
-        let loaded = crate::config::load().expect("load default config");
-        let mut config = loaded.config;
-        config.state_dir = dir.clone();
+        let config = default_test_config(&dir);
 
         let res = run_job_with_engine(&spec, &state, &config, &engine)
             .await
@@ -1284,7 +1367,7 @@ mod tests {
 
     #[tokio::test]
     async fn run_job_with_engine_fails_fast_when_dgi_probe_fails() {
-        let (state, dir) = tmp_state();
+        let (state, dir, _guard) = tmp_state();
         let registry = TaskRegistry::new(&state);
         let task_id = registry
             .create("dgi fail fast", dir.to_str().unwrap(), "sess_dgi_fail")
@@ -1309,12 +1392,9 @@ mod tests {
         let closed_port = listener.local_addr().unwrap().port();
         drop(listener);
 
-        let loaded = crate::config::load().expect("load default config");
-        let mut config = loaded.config;
-        config.state_dir = dir.clone();
+        let mut config = default_test_config(&dir);
         config.base_url = Some(format!("http://127.0.0.1:{closed_port}/v1"));
         config.model = Some("test-model".to_string());
-        config.engine_type = Some("vllm".to_string());
 
         let engine = ScriptedEngine {
             responses: tokio::sync::Mutex::new(VecDeque::new()),
@@ -1335,14 +1415,218 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A DGI-rejected dispatch must (a) flip the task to
+    /// `RejectedDecomposition`, (b) never run the engine, and (c) leave a
+    /// `dgi` REJECT event in the session ledger (the EventLogger is created
+    /// before the gate precisely so rejections are explainable).
+    #[tokio::test]
+    async fn run_job_with_engine_rejects_monolith_and_logs_dgi_event() {
+        let (state, dir, _guard) = tmp_state();
+        let registry = TaskRegistry::new(&state);
+        let task_id = registry
+            .create("dgi reject", dir.to_str().unwrap(), "sess_dgi_reject")
+            .await
+            .unwrap();
+
+        let spec = JobSpec {
+            task_id: task_id.clone(),
+            prompt: "rewrite everything".to_string(),
+            cwd: dir.to_str().unwrap().to_string(),
+            session_id: "sess_dgi_reject".to_string(),
+            reasoning_effort: None,
+            extensions: None,
+            skills: None,
+            test_command: None,
+            turns_budget: None,
+            timeout_ms: None,
+        };
+
+        // Stub engine whose probe returns OVERLOADED.
+        use axum::Json;
+        use axum::Router;
+        use axum::routing::post;
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                Json(serde_json::json!({
+                    "choices": [{
+                        "finish_reason": "length",
+                        "message": {"content": "OVER"},
+                        "logprobs": {"content": [{
+                            "token": "OVER", "logprob": -0.2,
+                            "top_logprobs": [
+                                {"token": "OVER", "logprob": -0.2},
+                                {"token": "AD", "logprob": -3.0}
+                            ]
+                        }]}
+                    }]
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let mut config = default_test_config(&dir);
+        config.base_url = Some(format!("http://{addr}/v1"));
+        config.model = Some("test-model".to_string());
+
+        let engine = ScriptedEngine {
+            responses: tokio::sync::Mutex::new(VecDeque::from(vec![finish_completion(
+                "should never run",
+            )])),
+        };
+
+        let err = run_job_with_engine(&spec, &state, &config, &engine)
+            .await
+            .expect_err("a rejected dispatch must fail fast");
+        assert!(
+            err.starts_with("DecompositionGateRejected:"),
+            "expected gate rejection, got: {err}"
+        );
+
+        let rec = registry.get(&task_id).await.unwrap();
+        assert_eq!(rec.status, TaskStatus::RejectedDecomposition);
+
+        // The ledger must carry the gate rejection event.
+        let ledger = state.sessions().join("sess_dgi_reject").join("events.jsonl");
+        let raw = std::fs::read_to_string(&ledger).expect("ledger must exist");
+        let dgi_events: Vec<&str> = raw
+            .lines()
+            .filter(|l| l.contains("\"type\":\"dgi\""))
+            .collect();
+        assert!(
+            !dgi_events.is_empty(),
+            "rejected dispatch must log a dgi event, ledger was: {raw}"
+        );
+        assert!(
+            dgi_events[0].contains("REJECT"),
+            "dgi event must record REJECT, got: {}",
+            dgi_events[0]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A probe error must also land a `dgi` PROBE_ERROR event in the ledger
+    /// before the task flips to Failed (terminal-event guarantee).
+    #[tokio::test]
+    async fn run_job_with_engine_logs_dgi_probe_error_event() {
+        let (state, dir, _guard) = tmp_state();
+        let registry = TaskRegistry::new(&state);
+        let task_id = registry
+            .create("dgi probe error", dir.to_str().unwrap(), "sess_dgi_perr")
+            .await
+            .unwrap();
+
+        let spec = JobSpec {
+            task_id: task_id.clone(),
+            prompt: "fix something".to_string(),
+            cwd: dir.to_str().unwrap().to_string(),
+            session_id: "sess_dgi_perr".to_string(),
+            reasoning_effort: None,
+            extensions: None,
+            skills: None,
+            test_command: None,
+            turns_budget: None,
+            timeout_ms: None,
+        };
+
+        // Bind and drop an ephemeral listener so connection refuses immediately.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let mut config = default_test_config(&dir);
+        config.base_url = Some(format!("http://127.0.0.1:{closed_port}/v1"));
+        config.model = Some("test-model".to_string());
+
+        let engine = ScriptedEngine {
+            responses: tokio::sync::Mutex::new(VecDeque::new()),
+        };
+
+        let err = run_job_with_engine(&spec, &state, &config, &engine)
+            .await
+            .unwrap_err();
+        assert!(err.starts_with("DgiProbeError:"), "got: {err}");
+
+        let ledger = state.sessions().join("sess_dgi_perr").join("events.jsonl");
+        let raw = std::fs::read_to_string(&ledger).expect("ledger must exist");
+        assert!(
+            raw.contains("\"type\":\"dgi\"") && raw.contains("PROBE_ERROR"),
+            "probe error must log a dgi PROBE_ERROR event, ledger was: {raw}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `dgi_enabled = false` admits the dispatch without probing: the engine
+    /// runs even when the configured endpoint would refuse, and no `dgi`
+    /// event is emitted.
+    #[tokio::test]
+    async fn run_job_with_engine_dgi_disabled_skips_probe() {
+        let (state, dir, _guard) = tmp_state();
+        let registry = TaskRegistry::new(&state);
+        let task_id = registry
+            .create("dgi disabled", dir.to_str().unwrap(), "sess_dgi_off")
+            .await
+            .unwrap();
+
+        let spec = JobSpec {
+            task_id: task_id.clone(),
+            prompt: "fix something".to_string(),
+            cwd: dir.to_str().unwrap().to_string(),
+            session_id: "sess_dgi_off".to_string(),
+            reasoning_effort: None,
+            extensions: None,
+            skills: None,
+            test_command: None,
+            turns_budget: Some(4),
+            timeout_ms: None,
+        };
+
+        // Bind and drop an ephemeral listener: if the gate probed, it would
+        // fail; with dgi_enabled=false it must never be contacted.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let mut config = default_test_config(&dir);
+        config.base_url = Some(format!("http://127.0.0.1:{closed_port}/v1"));
+        config.model = Some("test-model".to_string());
+        config.dgi_enabled = false;
+
+        let engine = ScriptedEngine {
+            responses: tokio::sync::Mutex::new(VecDeque::from(vec![finish_completion(
+                "done without probing",
+            )])),
+        };
+
+        let res = run_job_with_engine(&spec, &state, &config, &engine)
+            .await
+            .expect("dgi_enabled=false must admit without probing");
+        assert_eq!(res, "done without probing");
+
+        let ledger = state.sessions().join("sess_dgi_off").join("events.jsonl");
+        let raw = std::fs::read_to_string(&ledger).unwrap_or_default();
+        assert!(
+            !raw.contains("\"type\":\"dgi\""),
+            "disabled gate must not emit dgi events, ledger was: {raw}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The system prompt is a pure function of the workspace's stable shape and
     /// the build — **not** of the dispatch prompt. Two different prompts in the
     /// same workspace must therefore produce **byte-identical** system prompts
     /// (the warm KV prefix that resumed sessions reuse). The prompt-specific
     /// CPG/PPR context must NOT appear in the system prompt; it attaches to the
     /// user message instead.
-    #[test]
-    fn system_prompt_is_byte_identical_across_prompts_and_cpg_goes_to_user_message() {
+    #[tokio::test]
+    async fn system_prompt_is_byte_identical_across_prompts_and_cpg_goes_to_user_message() {
         let root = std::path::PathBuf::from("/work/repo");
         let skeleton = "[Workspace Skeleton]\n- src/\n- Cargo.toml\n";
         let skills_index = skills::render_index(&[crate::skills::Skill {
@@ -1377,7 +1661,8 @@ mod tests {
         // is strictly binary and injects none), the augmentation is empty, so
         // the caller uses the raw prompt (preserving the fresh `[system, user]`
         // byte shape).
-        let empty_aug = build_user_turn_augmentation(&root, false, prompt_a);
+        let empty_aug =
+            build_user_turn_augmentation(&root, false, prompt_a, None).await;
         assert!(
             empty_aug.is_empty(),
             "no CPG context and no DGI advisory -> empty augmentation"
@@ -1391,8 +1676,8 @@ mod tests {
     /// relevant symbol, but does not embed the raw prompt text (the prompt is
     /// appended after the block by the caller).
     #[cfg(feature = "ast")]
-    #[test]
-    fn user_message_augmentation_carries_cpg_retrieved_context() {
+    #[tokio::test]
+    async fn user_message_augmentation_carries_cpg_retrieved_context() {
         let tmp = tempfile::tempdir().unwrap();
         let src = tmp.path().join("src");
         std::fs::create_dir_all(&src).unwrap();
@@ -1403,7 +1688,8 @@ mod tests {
         .unwrap();
 
         let prompt = "Need the calculate_sum implementation";
-        let aug = build_user_turn_augmentation(tmp.path(), true, prompt);
+        let aug =
+            build_user_turn_augmentation(tmp.path(), true, prompt, None).await;
 
         assert!(
             !aug.is_empty(),
@@ -1461,5 +1747,140 @@ mod tests {
         let (head2, dirty2) = probe_git_provenance(repo.path()).await;
         assert_eq!(head2, head);
         assert_eq!(dirty2, Some(true));
+    }
+
+    /// `test_command` must land in the **user-turn** augmentation as an
+    /// explicit required verification contract — never in the system prompt
+    /// (the byte-identical KV-prefix invariant).
+    #[tokio::test]
+    async fn test_command_is_injected_into_user_turn_and_never_the_system_prompt() {
+        let root = std::path::PathBuf::from("/work/repo");
+        let skeleton = "[Workspace Skeleton]\n- src/\n";
+        let sys = build_worker_system_prompt(&root, false, skeleton, "");
+        let cmd = "cargo test --lib";
+        let aug =
+            build_user_turn_augmentation(&root, false, "fix the parser", Some(cmd)).await;
+
+        assert!(
+            aug.contains("[Required Verification Command]"),
+            "the verification contract block must be present: {aug}"
+        );
+        assert!(
+            aug.contains(cmd),
+            "the augmentation must name the exact test command: {aug}"
+        );
+        // The KV-prefix invariant: the system prompt is byte-identical and
+        // carries no dispatch-specific text.
+        assert!(
+            !sys.contains(cmd) && !sys.contains("[Required Verification Command]"),
+            "the system prompt must NEVER carry the test_command"
+        );
+
+        // Whitespace-only commands are ignored (no empty contract block).
+        let blank =
+            build_user_turn_augmentation(&root, false, "p", Some("   ")).await;
+        assert!(blank.is_empty(), "a blank test_command adds nothing: {blank}");
+    }
+
+    /// `resolve_deadline` maps a configured `timeout_ms` to a wall-clock
+    /// duration and treats `None` / `0` as "no ceiling".
+    #[test]
+    fn resolve_deadline_maps_timeout_ms_and_disables_on_zero() {
+        let mut spec = JobSpec {
+            task_id: "t".into(),
+            prompt: "p".into(),
+            cwd: ".".into(),
+            session_id: "s".into(),
+            reasoning_effort: None,
+            extensions: None,
+            skills: None,
+            test_command: None,
+            turns_budget: None,
+            timeout_ms: None,
+        };
+        assert_eq!(resolve_deadline(&spec), None);
+        spec.timeout_ms = Some(0);
+        assert_eq!(resolve_deadline(&spec), None);
+        spec.timeout_ms = Some(15_000);
+        assert_eq!(
+            resolve_deadline(&spec),
+            Some(std::time::Duration::from_millis(15_000))
+        );
+    }
+
+    /// A `timeout_ms` deadline that expires mid-session transitions the task
+    /// to terminal `Failed` with a clear timeout reason and releases the FIFO
+    /// gate slot (the session never completes).
+    #[tokio::test]
+    async fn run_job_timeout_ms_deadline_fails_task_and_releases_slot() {
+        let (state, dir, _guard) = tmp_state();
+        let registry = TaskRegistry::new(&state);
+        let task_id = registry
+            .create("slow task", dir.to_str().unwrap(), "sess_timeout")
+            .await
+            .unwrap();
+
+        let spec = JobSpec {
+            task_id: task_id.clone(),
+            prompt: "slow task".to_string(),
+            cwd: dir.to_str().unwrap().to_string(),
+            session_id: "sess_timeout".to_string(),
+            reasoning_effort: None,
+            extensions: None,
+            skills: None,
+            test_command: None,
+            turns_budget: None,
+            // 30 s wall-clock ceiling; the engine stalls far longer.
+            timeout_ms: Some(30_000),
+        };
+
+        // An engine that never responds: the timeout must fire first.
+        struct HangingEngine;
+        #[async_trait]
+        impl ChatEngine for HangingEngine {
+            async fn chat(
+                &self,
+                _messages: &[Message],
+                _tools: &[ToolSchema],
+                _stream: bool,
+                _effort: Option<&str>,
+            ) -> Result<Completion, EngineError> {
+                std::future::pending::<()>().await;
+                unreachable!()
+            }
+        }
+
+        let mut config = default_test_config(&dir);
+        config.dgi_enabled = false;
+
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(120),
+            run_job_with_engine(&spec, &state, &config, &HangingEngine),
+        )
+        .await
+        .expect("the worker deadline must fire well inside the test budget")
+        .expect_err("a timed-out session must fail the dispatch");
+
+        assert!(
+            err.contains("wall-clock timeout"),
+            "the failure reason must name the timeout, got: {err}"
+        );
+        let rec = registry.get(&task_id).await.unwrap();
+        assert_eq!(rec.status, TaskStatus::Failed);
+        assert!(
+            rec.reason
+                .as_deref()
+                .is_some_and(|r| r.contains("30000") || r.contains("30_000") || r.contains("timeout")),
+            "the task record must carry a clear timeout reason: {:?}",
+            rec.reason
+        );
+
+        // The FIFO gate slot is cleanly released: no slot files remain.
+        let slots_left = std::fs::read_dir(state.task_slots())
+            .map(|rd| rd.count())
+            .unwrap_or(0);
+        assert_eq!(slots_left, 0, "the timed-out worker must release its slot");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

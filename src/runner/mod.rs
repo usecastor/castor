@@ -144,25 +144,6 @@ pub enum RunnerError {
     Io(#[from] std::io::Error),
 }
 
-#[derive(Clone)]
-pub struct LeaseYieldContext {
-    pub sem: std::sync::Arc<crate::task::semaphore::TaskSemaphore>,
-    pub lease: std::sync::Arc<std::sync::Mutex<crate::task::semaphore::SlotLease>>,
-    pub task_id: String,
-}
-
-impl std::fmt::Debug for LeaseYieldContext {
-    /// `sem` and `lease` hold non-`Debug` handles (`oneshot::Sender` inside the
-    /// wait-queue; the slot lease file path), so we print only the task id —
-    /// enough to log a yield decision without pulling in the whole semaphore
-    /// state.
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("LeaseYieldContext")
-            .field("task_id", &self.task_id)
-            .finish()
-    }
-}
-
 /// State / workspace context the runner uses for terminal artifacts.
 ///
 /// This is deliberately *only* the durable-location context — not the engine,
@@ -208,13 +189,6 @@ pub struct SessionOptions {
     /// Reasoning close tag (the paired `</...>` form). `None` uses the default
     /// (`concat!("</th","ink>")`).
     pub reasoning_close_tag: Option<String>,
-    /// When `Some`, the runner performs per-turn slot-bookkeeping and
-    /// cooperative yielding against the shared task-slot pool (Issues #23 /
-    /// #28): after each turn it records the turn's token footprint on the
-    /// held lease and, if the pool's yield gate fires, it releases and
-    /// re-acquires the lease to hand the slot to a younger / more
-    /// cache-efficient worker.
-    pub lease_context: Option<LeaseYieldContext>,
     /// Per-turn watchdog wall-clock ceiling (seconds). When `Some(s)` with
     /// `s > 0`, each `engine.chat` call is wrapped in
     /// [`tokio::time::timeout`]. A timeout triggers a single retry with the
@@ -231,6 +205,14 @@ pub struct SessionOptions {
     /// to disk (keeping only a head/tail preview in the conversation).
     /// `None` means "use the default" ([`SPILL_THRESHOLD_BYTES`] = 8192).
     pub tool_spill_bytes: Option<usize>,
+    /// The dispatch-supplied verification command (from
+    /// `CoworkerParams::test_command`). When set, the post-mutation
+    /// verification latch counts *this exact command* as the verification
+    /// gate (a different `bash` invocation no longer disarms the unverified
+    /// flag), and the verification nudge names the command explicitly.
+    /// `None` keeps the historical behavior: any `bash` call disarms the
+    /// latch.
+    pub test_command: Option<String>,
 }
 
 impl SessionOptions {
@@ -243,10 +225,10 @@ impl SessionOptions {
             max_context: 0,
             reasoning_open_tag: None,
             reasoning_close_tag: None,
-            lease_context: None,
             turn_timeout_secs: None,
             max_turn_reasoning_tokens: None,
             tool_spill_bytes: None,
+            test_command: None,
         }
     }
 
@@ -259,10 +241,10 @@ impl SessionOptions {
             max_context: 0,
             reasoning_open_tag: None,
             reasoning_close_tag: None,
-            lease_context: None,
             turn_timeout_secs: None,
             max_turn_reasoning_tokens: None,
             tool_spill_bytes: None,
+            test_command: None,
         }
     }
 
@@ -283,14 +265,6 @@ impl SessionOptions {
             max_turn_reasoning_tokens: Some(max_turn_reasoning_tokens),
             ..self
         }
-    }
-
-    /// Attach a [`LeaseYieldContext`] so the runner performs per-turn slot
-    /// bookkeeping and cooperative yielding (Issues #23 / #28). Returns `Self`
-    /// for chaining.
-    pub fn with_lease_context(mut self, ctx: LeaseYieldContext) -> Self {
-        self.lease_context = Some(ctx);
-        self
     }
 
     /// Set a provider-specific reasoning tag pair (e.g. `<reasoning>` /

@@ -33,18 +33,22 @@ const IGNORED_DIRS: &[&str] = &[
     ".git",
     "__pycache__",
     "target",
+    "target-staged",
     "dist",
     "build",
     "vendor",
     ".idea",
     ".vscode",
+    ".scratch",
+    ".evo",
+    ".claude",
 ];
 
 /// Files larger than this are skipped (implausible for AST).
 const MAX_FILE_BYTES: u64 = 1_000_000;
 
 /// Global cap on matches returned by a search (single file or directory scan).
-const MAX_MATCHES: usize = 25;
+pub const MAX_MATCHES: usize = 25;
 
 #[derive(Debug, Error)]
 pub enum AstError {
@@ -80,6 +84,19 @@ pub struct ReplaceSummary {
     pub replacements: usize,
     pub applied: Vec<String>,
     pub rolled_back: Vec<String>,
+    /// Per-file IO/parse errors encountered during the batch, as
+    /// `"<relative path>: <detail>"`. These files were skipped (or left
+    /// unchanged); the errors are surfaced to the caller instead of being
+    /// silently swallowed.
+    pub errors: Vec<String>,
+}
+
+/// Compute a best-effort workspace-relative display path for a scanned file,
+/// used for the per-file error strings in [`ReplaceSummary::errors`]. Falls
+/// back to the full path when the file is not under the resolved workspace
+/// root.
+fn display_of(path: &Path, root: &Path) -> String {
+    path.strip_prefix(root).unwrap_or(path).to_string_lossy().to_string()
 }
 
 /// Resolve a file path to its canonical `SupportLang` via
@@ -216,6 +233,14 @@ fn resolve_target(root: &Path, path: Option<&str>) -> Result<PathBuf, AstError> 
 /// `lang` is a target language alias from the 27-language `SupportLang` set
 /// (e.g. `"ts"`, `"js"`, `"py"`, `"go"`, `"rs"`). Files whose extension maps to
 /// a different language are skipped.
+///
+/// `Match.file` carries a workspace-relative path (consistent with the other
+/// tools). When the scan hits [`MAX_MATCHES`], an extra sentinel `Match` with
+/// `file == TRUNCATED_NOTICE_FILE` and the remaining-match count in `line` is
+/// appended so callers can surface an explicit truncation notice instead of
+/// silently dropping matches.
+pub const TRUNCATED_NOTICE_FILE: &str = "\u{1F6AB}truncated";
+
 pub fn ast_search(
     root: &Path,
     pattern: &str,
@@ -234,11 +259,15 @@ pub fn ast_search(
     let pat =
         Pattern::try_new(pattern, target_lang).map_err(|e| AstError::Pattern(e.to_string()))?;
 
+    // Workspace-relative display base: matches are reported relative to the
+    // resolved workspace root (falling back to the scan target only when the
+    // root is not an ancestor of the scanned file), never as absolute host
+    // paths — consistent with `search_code`'s walk output.
+    let display_base = sandbox::resolve_workspace_root(root).unwrap_or_else(|_| target.clone());
+
     let mut matches = Vec::new();
+    let mut truncated_total = 0usize;
     for file in &files {
-        if matches.len() >= MAX_MATCHES {
-            break;
-        }
         let file_lang = infer_lang_by_extension(file).unwrap_or(target_lang);
         if file_lang != target_lang {
             continue;
@@ -250,16 +279,30 @@ pub fn ast_search(
         let doc = target_lang.ast_grep(&content);
         for m in doc.root().find_all(&pat) {
             if matches.len() >= MAX_MATCHES {
-                break;
+                // Keep counting past the cap so the truncation notice can
+                // state how many matches were dropped.
+                truncated_total += 1;
+                continue;
             }
             let pos = m.start_pos();
+            let rel = file.strip_prefix(&display_base).unwrap_or(file);
             matches.push(Match {
-                file: file.to_string_lossy().to_string(),
+                file: rel.to_string_lossy().to_string(),
                 line: pos.line(),
                 col: pos.column(m.get_node()),
                 text: m.text().to_string(),
             });
         }
+    }
+    if truncated_total > 0 {
+        // Sentinel entry: the executor renders this as an explicit
+        // "[truncated: N more match(es) not shown]" notice.
+        matches.push(Match {
+            file: TRUNCATED_NOTICE_FILE.to_string(),
+            line: truncated_total,
+            col: 0,
+            text: String::new(),
+        });
     }
     Ok(matches)
 }
@@ -292,6 +335,12 @@ pub fn ast_replace(
         files_scanned: files.len(),
         ..Default::default()
     };
+    // Per-file IO/parse errors surfaced to the caller instead of being
+    // silently swallowed (the old `let _ = e` hid them from the summary).
+    let mut errors: Vec<String> = Vec::new();
+    // Display base for error strings: the resolved workspace root, so errors
+    // name portable relative paths.
+    let display_root = sandbox::resolve_workspace_root(root).unwrap_or_else(|_| root.to_path_buf());
 
     for file in &files {
         let file_lang = infer_lang_by_extension(file).unwrap_or(target_lang);
@@ -301,7 +350,10 @@ pub fn ast_replace(
 
         let original = match fs::read_to_string(file) {
             Ok(c) => c,
-            Err(_) => continue,
+            Err(e) => {
+                errors.push(format!("{}: read failed: {e}", display_of(file, &display_root)));
+                continue;
+            }
         };
 
         let is_pure_crlf =
@@ -322,10 +374,13 @@ pub fn ast_replace(
                     summary.rolled_back.push(file.to_string_lossy().to_string());
                     continue;
                 }
-                if let Err(e) = fs::write(file, &new_content) {
-                    summary.files_rolled_back += 1;
-                    summary.rolled_back.push(file.to_string_lossy().to_string());
-                    let _ = e;
+                // Atomic write through the shared `fs::atomic_write` (temp
+                // file + fsync + rename), with per-file IO errors surfaced.
+                if let Err(e) = super::fs::atomic_write(file, &new_content) {
+                    errors.push(format!(
+                        "{}: write failed: {e}",
+                        display_of(file, &display_root)
+                    ));
                     continue;
                 }
                 summary.files_applied += 1;
@@ -333,13 +388,14 @@ pub fn ast_replace(
                 summary.applied.push(file.to_string_lossy().to_string());
             }
             Err(e) => {
-                // Parse/pattern failure on this file -> skip, continue the batch.
-                let _ = e;
+                // Parse/pattern failure on this file: surface it, skip, continue the batch.
+                errors.push(format!("{}: {e}", display_of(file, &display_root)));
                 continue;
             }
         }
     }
 
+    summary.errors = errors;
     Ok(summary)
 }
 
@@ -874,23 +930,24 @@ fn walk_for_errors<'a>(
 mod tests {
     use super::*;
 
-    fn test_root(name: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!("castor_ast_{}_{}", std::process::id(), name));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(root.join("src")).unwrap();
-        dunce::canonicalize(&root).unwrap_or(root)
+    fn test_root(name: &str) -> (PathBuf, crate::platform::TempDirGuard) {
+        let guard = crate::platform::TempDirGuard::new(&format!("castor_ast_{name}"));
+        fs::create_dir_all(guard.path().join("src")).unwrap();
+        let canon = dunce::canonicalize(guard.path()).unwrap_or_else(|_| guard.path().to_path_buf());
+        (canon, guard)
     }
 
     #[test]
     fn search_finds_pattern_in_fixture() {
-        let root = test_root("search");
+        let (root, _guard) = test_root("search");
         let file = root.join("src").join("app.ts");
         fs::write(&file, "function greet(name) {\n  return `hi ${name}`;\n}\n").unwrap();
 
         let matches = ast_search(&root, "function $NAME($$$ARGS) { $$$BODY }", "ts", None).unwrap();
         assert!(!matches.is_empty(), "expected at least one match");
         let m = &matches[0];
-        assert_eq!(m.file, file.to_string_lossy());
+        // Paths are workspace-relative, never absolute host paths.
+        assert_eq!(m.file, "src/app.ts".replace('/', std::path::MAIN_SEPARATOR_STR));
         assert_eq!(m.line, 0);
         assert_eq!(m.col, 0);
         assert!(m.text.contains("greet"), "match text: {}", m.text);
@@ -899,7 +956,7 @@ mod tests {
 
     #[test]
     fn search_finds_pattern_in_rust_fixture() {
-        let root = test_root("search_rust");
+        let (root, _guard) = test_root("search_rust");
         let file = root.join("src").join("lib.rs");
         fs::write(
             &file,
@@ -911,14 +968,15 @@ mod tests {
             ast_search(&root, "fn $NAME($$$ARGS) -> $RET { $$$BODY }", "rs", None).unwrap();
         assert!(!matches.is_empty(), "expected at least one match");
         let m = &matches[0];
-        assert_eq!(m.file, file.to_string_lossy());
+        // Paths are workspace-relative, never absolute host paths.
+        assert_eq!(m.file, "src/lib.rs".replace('/', std::path::MAIN_SEPARATOR_STR));
         assert!(m.text.contains("compute_sum"), "match text: {}", m.text);
         let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn search_skips_unrelated_language_files() {
-        let root = test_root("mixed_langs");
+        let (root, _guard) = test_root("mixed_langs");
         let ts_file = root.join("src").join("app.ts");
         let rs_file = root.join("src").join("lib.rs");
         fs::write(
@@ -936,7 +994,8 @@ mod tests {
         let rs_matches =
             ast_search(&root, "fn $NAME($$$ARGS) -> $RET { $$$BODY }", "rs", None).unwrap();
         assert_eq!(rs_matches.len(), 1);
-        assert_eq!(rs_matches[0].file, rs_file.to_string_lossy());
+        // Paths are workspace-relative, never absolute host paths.
+        assert_eq!(rs_matches[0].file, "src/lib.rs".replace('/', std::path::MAIN_SEPARATOR_STR));
 
         // Searching TS pattern must succeed across mixed dir, ignoring the .rs file without error.
         let ts_matches = ast_search(
@@ -947,7 +1006,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ts_matches.len(), 1);
-        assert_eq!(ts_matches[0].file, ts_file.to_string_lossy());
+        // Paths are workspace-relative, never absolute host paths.
+        assert_eq!(ts_matches[0].file, "src/app.ts".replace('/', std::path::MAIN_SEPARATOR_STR));
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -956,7 +1016,7 @@ mod tests {
     fn search_resolves_representative_languages() {
         // Prove extension→SupportLang resolution + parsing across a
         // representative spread of the bundled grammars.
-        let root = test_root("representative");
+        let (root, _guard) = test_root("representative");
         // (relative fixture path, language alias, ast-grep pattern, expected match text, source)
         let cases: &[(&str, &str, &str, &str, &str)] = &[
             (
@@ -1031,15 +1091,15 @@ mod tests {
         }
 
         for (rel, lang, pattern, expected_text, _) in cases {
-            let expected = root.join(rel);
             let matches = ast_search(&root, pattern, lang, None).unwrap();
             assert!(
                 !matches.is_empty(),
                 "language '{lang}' ({rel}) should match pattern: {pattern}"
             );
+            // Paths are workspace-relative, never absolute host paths.
             assert_eq!(
-                std::path::Path::new(&matches[0].file),
-                expected.as_path(),
+                matches[0].file,
+                rel.replace('/', std::path::MAIN_SEPARATOR_STR),
                 "language '{lang}' resolved to wrong file: {}",
                 matches[0].file
             );
@@ -1087,7 +1147,7 @@ mod tests {
 
     #[test]
     fn search_targets_specific_file_path() {
-        let root = test_root("search_path");
+        let (root, _guard) = test_root("search_path");
         let file_a = root.join("src").join("a.ts");
         let file_b = root.join("src").join("b.ts");
         fs::write(&file_a, "function foo() { return 1; }\n").unwrap();
@@ -1102,7 +1162,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(matches.len(), 1);
-        assert_eq!(matches[0].file, file_a.to_string_lossy());
+        // Paths are workspace-relative, never absolute host paths.
+        assert_eq!(matches[0].file, "src/a.ts".replace('/', std::path::MAIN_SEPARATOR_STR));
         assert!(matches[0].text.contains("foo"));
 
         let _ = fs::remove_dir_all(&root);
@@ -1110,7 +1171,7 @@ mod tests {
 
     #[test]
     fn replace_applies_and_reparses_clean() {
-        let root = test_root("replace_ok");
+        let (root, _guard) = test_root("replace_ok");
         let file = root.join("src").join("app.ts");
         let original = "function greet(name) {\n  return `hi ${name}`;\n}\n";
         fs::write(&file, original).unwrap();
@@ -1137,7 +1198,7 @@ mod tests {
 
     #[test]
     fn replace_targets_specific_file_path() {
-        let root = test_root("replace_path");
+        let (root, _guard) = test_root("replace_path");
         let file_a = root.join("src").join("a.ts");
         let file_b = root.join("src").join("b.ts");
         fs::write(&file_a, "function target() {}\n").unwrap();
@@ -1169,7 +1230,7 @@ mod tests {
 
     #[test]
     fn invalid_replacement_rolls_back() {
-        let root = test_root("replace_bad");
+        let (root, _guard) = test_root("replace_bad");
         let file = root.join("src").join("app.ts");
         let original = "function greet(name) {\n  return `hi ${name}`;\n}\n";
         fs::write(&file, original).unwrap();
@@ -1729,13 +1790,14 @@ mod tests {
 
     #[test]
     fn search_and_replace_blank_path_use_resolved_root() {
-        let root = test_root("blank_path");
+        let (root, _guard) = test_root("blank_path");
         let file = root.join("src").join("app.ts");
         fs::write(&file, "function target() {}\n").unwrap();
 
         let matches = ast_search(&root, "function target() {}", "ts", Some("   ")).unwrap();
         assert_eq!(matches.len(), 1);
-        assert_eq!(matches[0].file, file.to_string_lossy());
+        // Paths are workspace-relative, never absolute host paths.
+        assert_eq!(matches[0].file, "src/app.ts".replace('/', std::path::MAIN_SEPARATOR_STR));
 
         let summary = ast_replace(
             &root,
@@ -1756,7 +1818,7 @@ mod tests {
 
     #[test]
     fn replace_preserves_pure_crlf_line_endings() {
-        let root = test_root("replace_crlf");
+        let (root, _guard) = test_root("replace_crlf");
         let file = root.join("src").join("app.ts");
         let original = "function greet(name) {\r\n  return name;\r\n}\r\n";
         fs::write(&file, original).unwrap();
@@ -1783,7 +1845,7 @@ mod tests {
 
     #[test]
     fn search_caps_at_max_matches_25() {
-        let root = test_root("search_cap_25");
+        let (root, _guard) = test_root("search_cap_25");
         let file = root.join("src").join("many.rs");
         let src = (0..40)
             .map(|i| format!("fn f_{i:02}() {{}}\n"))
@@ -1792,7 +1854,66 @@ mod tests {
         fs::write(&file, src).unwrap();
 
         let matches = ast_search(&root, "fn $NAME() {}", "rs", None).unwrap();
-        assert_eq!(matches.len(), 25, "ast_search must cap matches at 25");
+        // 25 real matches plus the sentinel truncation entry appended when the
+        // MAX_MATCHES cap is hit; the sentinel's `line` counts the dropped
+        // matches (40 total - 25 shown = 15).
+        assert_eq!(
+            matches.len(),
+            26,
+            "ast_search must cap matches at 25 plus the truncation sentinel"
+        );
+        assert_eq!(matches[25].file, super::TRUNCATED_NOTICE_FILE);
+        assert_eq!(matches[25].line, 15, "sentinel counts the dropped matches");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ast_search_reports_workspace_relative_paths() {
+        let (root, _guard) = test_root("relative_paths");
+        fs::create_dir_all(root.join("src/nested")).unwrap();
+        fs::write(root.join("src/nested/deep.ts"), "function a() {}\n").unwrap();
+        fs::write(root.join("src/top.ts"), "function b() {}\n").unwrap();
+
+        let matches = ast_search(&root, "function $NAME() {}", "ts", None).unwrap();
+        assert_eq!(matches.len(), 2);
+        for m in &matches {
+            assert!(
+                !std::path::Path::new(&m.file).is_absolute(),
+                "match paths must be workspace-relative, got: {}",
+                m.file
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ast_replace_surfaces_per_file_errors() {
+        let (root, _guard) = test_root("replace_errors");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src").join("ok.ts"), "function good() {}\n").unwrap();
+        // A file with valid syntax that fails the gate would be rolled back;
+        // the reliable per-file error to exercise is a read failure: target a
+        // single file whose content is binary garbage (UTF-8 read error).
+        fs::write(root.join("src").join("bad.ts"), [0xff, 0xfe, 0xfd]).unwrap();
+
+        // Whole-workspace batch: the unreadable file surfaces as an error
+        // while the good file still applies.
+        let summary = ast_replace(
+            &root,
+            "function good() {}",
+            "function better() {}",
+            "ts",
+            None,
+        )
+        .unwrap();
+        assert_eq!(summary.files_applied, 1);
+        assert!(
+            summary.errors.iter().any(|e| e.contains("read failed")),
+            "unreadable .ts file must be surfaced: {:?}",
+            summary.errors
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -9,7 +9,7 @@
 //!   to rank top relevant code symbols for a prompt.
 //!
 //! When enabled, top-ranked symbols are packed into a bounded context block
-//! (<=2,500 tokens / ~10,000 characters) in the Turn-1 workspace skeleton,
+//! (hard-capped at 10,000 characters) in the Turn-1 workspace skeleton,
 //! eliminating blind grepping and preventing partial-fix regressions.
 
 use std::collections::{HashMap, HashSet};

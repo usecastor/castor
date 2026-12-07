@@ -33,13 +33,27 @@ pub fn base64_encode(data: &[u8]) -> String {
     BASE64_STANDARD.encode(data)
 }
 
-/// Append `outline` to `out` while keeping the combined output strictly below
-/// the 8192-byte tool spill threshold (capped at 8000 bytes). Truncates
-/// trailing outline item lines if needed, or omits the outline when even the
-/// header and truncation footer cannot fit.
+/// Default line window when `end_line` is omitted: 300 lines.
+pub const DEFAULT_READ_WINDOW_LINES: usize = 300;
+/// Per-line character cap inside the numbered read window.
+pub const MAX_READ_LINE_CHARS: usize = 2000;
+
+/// Numbered read-window byte budget (header + numbered lines). Kept well
+/// below the tool spill threshold (`crate::runner::skeleton::SPILL_THRESHOLD_BYTES`,
+/// 16 KiB) so a `read_file` output can never be the trigger for a
+/// middle-deleting spill.
+pub const MAX_READ_OUTPUT_BYTES: usize = 10_240;
+/// Hard ceiling for `read_file` output *including* the AST outline appended
+/// under the `ast` feature (the header, the numbered window, and the outline
+/// together must stay at or below this budget — zero-spill invariant).
+pub const MAX_TOTAL_READ_BYTES: usize = 12_288;
+
+/// Append `outline` to `out` while keeping the combined output at or below
+/// [`MAX_TOTAL_READ_BYTES`] (strictly below the tool spill threshold).
+/// Truncates trailing outline item lines if needed, or omits the outline when
+/// even the header and truncation footer cannot fit.
 #[cfg(feature = "ast")]
 fn append_outline_within_budget(out: &mut String, outline: &str) {
-    const MAX_TOTAL_READ_BYTES: usize = 8_000;
     let remaining = MAX_TOTAL_READ_BYTES.saturating_sub(out.len());
     if remaining == 0 {
         return;
@@ -117,8 +131,9 @@ impl SearchCtx {
 }
 
 /// Accumulated results of a search walk: the matched lines (sorted
-/// deterministically before truncation by the caller) and the binary files
-/// skipped along the way.
+/// deterministically before truncation by the caller) and the files skipped
+/// along the way (oversized `>= 500 KB` files and non-UTF8 files that could
+/// not be read as text).
 #[derive(Default)]
 struct WalkOut {
     matches: Vec<String>,
@@ -288,7 +303,7 @@ impl FsExecutor {
             }
             None => {
                 let s = start_line.max(1);
-                (s, s.saturating_add(300).saturating_sub(1))
+                (s, s.saturating_add(DEFAULT_READ_WINDOW_LINES).saturating_sub(1))
             }
         };
         let start = raw_start.saturating_sub(1).min(total);
@@ -303,7 +318,6 @@ impl FsExecutor {
         // middle-deleting spill (see `spill_tool_output`) — the tool now returns
         // a cleanly truncated window plus, under the `ast` feature, an outline
         // of the unread tail instead of a raw oversized blob.
-        const MAX_READ_OUTPUT_BYTES: usize = 4_800;
         let mut numbered: Vec<String> = Vec::new();
         let mut acc: usize = 0;
         for (i, line) in slice.iter().enumerate() {
@@ -461,7 +475,10 @@ impl FsExecutor {
             None
         };
 
-        let (updated, count, effective_target, effective_replacement) = if let Some((
+        // Per-site effective (original-spelling, replacement-spelling) pairs in
+        // document order. Tier 1 (exact substring) replaces every occurrence
+        // with the same normalized replacement, so all sites share one pair.
+        let (updated, count, effective_pairs) = if let Some((
             eff_target,
             local_style,
         )) = exact_candidate
@@ -491,7 +508,7 @@ impl FsExecutor {
             } else {
                 original.replacen(&eff_target, &effective_replacement, 1)
             };
-            (updated, count, eff_target, effective_replacement)
+            (updated, count, vec![(eff_target.to_string(), effective_replacement)])
         } else {
             // Tier 2 & Tier 3: Resilient line-based matching (trailing whitespace & relative indentation alignment)
             let target_lines: Vec<&str> = target.lines().collect();
@@ -681,8 +698,12 @@ impl FsExecutor {
 
             let count = candidates.len();
             let mut updated = original.to_string();
-            let mut last_effective_target = String::new();
-            let mut last_effective_repl = String::new();
+            // Every effective (original-spelling, replacement-spelling) pair
+            // across ALL applied sites, in document order. For a
+            // `replace_all` edit the diff snippet must represent every
+            // replacement, not just the last one, so the snippet is rendered
+            // per site when there is more than one.
+            let mut effective_pairs: Vec<(String, String)> = Vec::new();
 
             for cand in candidates.iter().rev() {
                 let cand_raw = &original[cand.byte_start..cand.byte_end];
@@ -697,11 +718,11 @@ impl FsExecutor {
                 );
 
                 updated.replace_range(cand.byte_start..cand.byte_end, &reindented);
-                last_effective_target = cand_raw.to_string();
-                last_effective_repl = reindented;
+                effective_pairs.push((cand_raw.to_string(), reindented));
             }
+            effective_pairs.reverse();
 
-            (updated, count, last_effective_target, last_effective_repl)
+            (updated, count, effective_pairs)
         };
 
         // AST gate: when the `ast` feature is enabled, parse both the original
@@ -756,7 +777,32 @@ impl FsExecutor {
         }
 
         self.atomic_write(&resolved, &updated)?;
-        let diff_snippet = Self::render_diff_snippet(&effective_target, &effective_replacement);
+        // Render one diff snippet per replacement site so a `replace_all`
+        // edit's snippet accurately represents EVERY replacement (the old
+        // behavior showed only the last effective target, hiding the other
+        // sites). Sites are emitted in document order.
+        use std::fmt::Write;
+        let mut diff_snippet = String::from("\n```diff\n");
+        for (i, (target, replacement)) in effective_pairs.iter().enumerate() {
+            if effective_pairs.len() > 1 {
+                let _ = writeln!(diff_snippet, "--- site {} ---", i + 1);
+            }
+            let snippet = Self::render_diff_snippet(target, replacement);
+            // `render_diff_snippet` wraps the hunk in its own fence
+            // (`\n```diff\n` ... `hunk````, no trailing newline); strip both
+            // fences so multi-site output stays one block.
+            let hunk = snippet
+                .trim_start_matches('\n')
+                .strip_prefix("```diff\n")
+                .and_then(|s| s.strip_suffix("```"))
+                .unwrap_or(&snippet);
+            diff_snippet.push_str(hunk);
+            // Ensure each site's hunk ends on its own line.
+            if !diff_snippet.ends_with('\n') {
+                diff_snippet.push('\n');
+            }
+        }
+        diff_snippet.push_str("```\n");
         Ok(format!(
             "Replaced {} occurrence(s) in {}:{diff_snippet}",
             if replace_all { count } else { 1 },
@@ -847,12 +893,16 @@ impl FsExecutor {
         let search_dir = resolved;
 
         if self.is_inside_git_repo(&search_dir) {
-            // `git grep` only sees tracked files plus explicitly `--untracked` ones.
-            // If the search root lives inside a gitignored directory (e.g. a temp
-            // workspace nested under `.scratch/`), git would silently return no
-            // results even though the files exist on disk. Fall back to the
-            // filesystem walk, which reads them directly.
-            if !self.is_git_ignored(&search_dir) {
+            // `git grep` only sees tracked files plus explicitly `--untracked`
+            // ones, and its pathspec is resolved against the repo root. If the
+            // search root lives inside a gitignored directory (e.g. a temp
+            // workspace nested under `.scratch/`) or outside the workspace root
+            // entirely (an allowed out-of-root read path, e.g. the state dir),
+            // `git grep` would fail or silently return no results even though
+            // the files exist on disk. Fall back to the filesystem walk, which
+            // reads them directly.
+            let inside_root = search_dir.starts_with(self.root());
+            if !self.is_git_ignored(&search_dir) && inside_root {
                 return self.git_grep(query, &search_dir, max_results);
             }
         }
@@ -1035,7 +1085,7 @@ impl FsExecutor {
             (false, &exact.matches)
         };
 
-        // A pattern matched by neither pass (and with no skipped binaries to
+        // A pattern matched by neither pass (and with no skipped files to
         // report) yields the canonical no-match string, matching the git path.
         if matches.is_empty() && exact.skipped.is_empty() {
             return Ok("No matches found.".into());
@@ -1050,8 +1100,15 @@ impl FsExecutor {
         for m in matches {
             let _ = writeln!(out, "  {m}");
         }
-        if !exact.skipped.is_empty() && matches.is_empty() {
-            let _ = writeln!(out, "  ({} binary files skipped)", exact.skipped.len());
+        // The skipped-file footer always prints when anything was skipped
+        // (oversized `>= 500 KB`, binary extension, or non-UTF8), even when
+        // matches WERE found — the model must see the blind spots of the walk.
+        if !exact.skipped.is_empty() {
+            let _ = writeln!(
+                out,
+                "  ({} file(s) skipped: oversized (>= 500 KB), binary, or non-UTF8)",
+                exact.skipped.len()
+            );
         }
         Ok(out)
     }
@@ -1093,17 +1150,25 @@ impl FsExecutor {
                 out.skipped.extend(sub.skipped);
             } else if ft.is_file() {
                 let size = entry.metadata()?.len();
-                if size < 500_000 {
-                    if is_binary_extension(&name) {
-                        let rel = full.strip_prefix(&ctx.base).unwrap_or(&full);
-                        out.skipped.push(format!(
-                            "{} (skipped-binary: extension '{}')",
-                            rel.to_string_lossy(),
-                            name
-                        ));
-                        continue;
-                    }
-                    if let Ok(content) = fs::read_to_string(&full) {
+                if size >= 500_000 {
+                    let rel = full.strip_prefix(&ctx.base).unwrap_or(&full);
+                    out.skipped.push(format!(
+                        "{} (skipped-oversize: >= 500 KB)",
+                        rel.to_string_lossy()
+                    ));
+                    continue;
+                }
+                if is_binary_extension(&name) {
+                    let rel = full.strip_prefix(&ctx.base).unwrap_or(&full);
+                    out.skipped.push(format!(
+                        "{} (skipped-binary: extension '{}')",
+                        rel.to_string_lossy(),
+                        name
+                    ));
+                    continue;
+                }
+                match fs::read_to_string(&full) {
+                    Ok(content) => {
                         let rel = full.strip_prefix(&ctx.base).unwrap_or(&full);
                         let rel_str = rel.to_string_lossy().to_string();
                         for (i, line) in content.lines().enumerate() {
@@ -1124,6 +1189,14 @@ impl FsExecutor {
                             }
                         }
                     }
+                    Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                        let rel = full.strip_prefix(&ctx.base).unwrap_or(&full);
+                        out.skipped.push(format!(
+                            "{} (skipped-non-utf8)",
+                            rel.to_string_lossy()
+                        ));
+                    }
+                    Err(_) => {}
                 }
             }
         }
@@ -1212,45 +1285,55 @@ impl FsExecutor {
     }
 
     fn atomic_write(&self, target: &Path, content: &str) -> Result<(), FsError> {
-        use std::io::Write;
-
-        let parent = target.parent().unwrap_or(Path::new("."));
-        fs::create_dir_all(parent)?;
-
-        // `tempfile::NamedTempFile` creates its temp file with 0600, and
-        // `persist`'s rename keeps those bits — so a rewrite of an existing
-        // file would silently downgrade its permissions (e.g. 0644 → 0600).
-        // Capture the current permissions up front and restore them after the
-        // swap so a rewrite preserves the original file mode.
-        let original_perms = target
-            .exists()
-            .then(|| fs::metadata(target).ok())
-            .flatten()
-            .map(|m| m.permissions());
-
-        // Crate-first atomic write: `tempfile::NamedTempFile::new_in(parent)`
-        // guarantees the temp file lives on the same filesystem as the target
-        // (so `persist`'s rename is atomic), `write_all` + `sync_all` force the
-        // bytes to disk before the swap, and `persist(target)` atomically
-        // renames it into place. Every failure maps to `FsError::Io`.
-        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-        tmp.write_all(content.as_bytes())?;
-        tmp.as_file().sync_all()?;
-        if let Err(e) = tmp.persist(target) {
-            // `PersistError` carries the underlying `io::Error` (rename/lock
-            // failure) plus the un-persisted temp file, which is cleaned up by
-            // its `Drop`. Map it to a plain IO error; the existing target is
-            // left untouched.
-            let io_err: std::io::Error = e.into();
-            return Err(FsError::Io(io_err));
-        }
-        // Restore the pre-existing permissions (if the file already existed)
-        // so a rewrite does not downgrade the mode to the tempfile default.
-        if let Some(perms) = original_perms {
-            fs::set_permissions(target, perms)?;
-        }
-        Ok(())
+        atomic_write(target, content)
     }
+}
+
+/// Atomic file write shared by [`FsExecutor::atomic_write`] and the `ast`
+/// tools (`ast_replace`). `tempfile::NamedTempFile::new_in(parent)` creates
+/// the temp file with 0600 on the same filesystem as the target, so
+/// `persist`'s rename is atomic; the pre-existing file mode (if any) is
+/// captured and restored so a rewrite never downgrades permissions. Every
+/// failure maps to [`FsError::Io`] and leaves the target untouched.
+pub(crate) fn atomic_write(target: &Path, content: &str) -> Result<(), FsError> {
+    use std::io::Write;
+
+    let parent = target.parent().unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+
+    // `tempfile::NamedTempFile` creates its temp file with 0600, and
+    // `persist`'s rename keeps those bits — so a rewrite of an existing
+    // file would silently downgrade its permissions (e.g. 0644 → 0600).
+    // Capture the current permissions up front and restore them after the
+    // swap so a rewrite preserves the original file mode.
+    let original_perms = target
+        .exists()
+        .then(|| fs::metadata(target).ok())
+        .flatten()
+        .map(|m| m.permissions());
+
+    // Crate-first atomic write: `tempfile::NamedTempFile::new_in(parent)`
+    // guarantees the temp file lives on the same filesystem as the target
+    // (so `persist`'s rename is atomic), `write_all` + `sync_all` force the
+    // bytes to disk before the swap, and `persist(target)` atomically
+    // renames it into place. Every failure maps to `FsError::Io`.
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(content.as_bytes())?;
+    tmp.as_file().sync_all()?;
+    if let Err(e) = tmp.persist(target) {
+        // `PersistError` carries the underlying `io::Error` (rename/lock
+        // failure) plus the un-persisted temp file, which is cleaned up by
+        // its `Drop`. Map it to a plain IO error; the existing target is
+        // left untouched.
+        let io_err: std::io::Error = e.into();
+        return Err(FsError::Io(io_err));
+    }
+    // Restore the pre-existing permissions (if the file already existed)
+    // so a rewrite does not downgrade the mode to the tempfile default.
+    if let Some(perms) = original_perms {
+        fs::set_permissions(target, perms)?;
+    }
+    Ok(())
 }
 
 const IGNORED_DIRS: &[&str] = &[
@@ -1260,11 +1343,15 @@ const IGNORED_DIRS: &[&str] = &[
     ".git",
     "__pycache__",
     "target",
+    "target-staged",
     "dist",
     "build",
     "vendor",
     ".idea",
     ".vscode",
+    ".scratch",
+    ".evo",
+    ".claude",
 ];
 
 fn is_env_file(name: &str) -> bool {
@@ -1343,8 +1430,8 @@ fn normalize_line_endings(text: &str, style: Option<&str>) -> String {
     }
 }
 
-const MAX_SEARCH_LINE_CHARS: usize = 300;
-const MAX_READ_LINE_CHARS: usize = 2000;
+/// Per-line character cap for `search_code` match output.
+pub const MAX_SEARCH_LINE_CHARS: usize = 300;
 
 fn truncate_line(line: &str, max_chars: usize) -> String {
     if line.chars().count() > max_chars {
@@ -1435,11 +1522,9 @@ impl ToolExecutor for FsExecutor {
 mod tests {
     use super::*;
 
-    fn test_root(name: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!("castor_fs_{}_{}", std::process::id(), name));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
-        root
+    fn test_root(name: &str) -> (PathBuf, crate::platform::TempDirGuard) {
+        let guard = crate::platform::TempDirGuard::new(&format!("castor_fs_{name}"));
+        (guard.path().to_path_buf(), guard)
     }
 
     /// Test root for the Unix-only tests (permission modes, FIFOs).
@@ -1473,7 +1558,7 @@ mod tests {
             PathBuf::from("/tmp")
         }
 
-        let root = base_dir().join(format!("castor_fs_{}_{}", std::process::id(), name));
+        let root = base_dir().join(format!("castor_fs_{name}"));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         root
@@ -1485,7 +1570,7 @@ mod tests {
 
     #[test]
     fn edit_zero_occurrences_error_untouched() {
-        let root = test_root("edit_zero");
+        let (root, _guard) = test_root("edit_zero");
         let file = root.join("a.txt");
         fs::write(&file, "hello world\n").unwrap();
         let ex = executor(&root);
@@ -1499,7 +1584,7 @@ mod tests {
 
     #[test]
     fn edit_two_occurrences_error_untouched() {
-        let root = test_root("edit_two");
+        let (root, _guard) = test_root("edit_two");
         let file = root.join("a.txt");
         fs::write(&file, "foo bar foo\n").unwrap();
         let ex = executor(&root);
@@ -1511,7 +1596,7 @@ mod tests {
 
     #[test]
     fn edit_one_occurrence_applied() {
-        let root = test_root("edit_one");
+        let (root, _guard) = test_root("edit_one");
         let file = root.join("a.txt");
         fs::write(&file, "hello world\n").unwrap();
         let ex = executor(&root);
@@ -1522,7 +1607,7 @@ mod tests {
 
     #[test]
     fn edit_crlf_preserved() {
-        let root = test_root("edit_crlf");
+        let (root, _guard) = test_root("edit_crlf");
         let file = root.join("a.txt");
         fs::write(&file, "line1\r\nline2\r\nline3\r\n").unwrap();
         let ex = executor(&root);
@@ -1533,7 +1618,7 @@ mod tests {
 
     #[test]
     fn edit_lf_preserved() {
-        let root = test_root("edit_lf");
+        let (root, _guard) = test_root("edit_lf");
         let file = root.join("a.txt");
         fs::write(&file, "line1\nline2\nline3\n").unwrap();
         let ex = executor(&root);
@@ -1544,7 +1629,7 @@ mod tests {
 
     #[test]
     fn atomic_write_failure_leaves_target_untouched() {
-        let root = test_root("atomic_fail");
+        let (root, _guard) = test_root("atomic_fail");
         let file = root.join("a.txt");
         fs::write(&file, "original\n").unwrap();
         let ex = executor(&root);
@@ -1558,7 +1643,7 @@ mod tests {
 
     #[test]
     fn binary_read_fail_fast() {
-        let root = test_root("binary");
+        let (root, _guard) = test_root("binary");
         let bin = root.join("binary.bin");
         fs::write(
             &bin,
@@ -1576,7 +1661,7 @@ mod tests {
 
     #[test]
     fn read_file_image_returns_attachment() {
-        let root = test_root("image_read");
+        let (root, _guard) = test_root("image_read");
         let png = root.join("img.png");
         fs::write(
             &png,
@@ -1592,7 +1677,7 @@ mod tests {
 
     #[test]
     fn read_file_pdf_extracts_text() {
-        let root = test_root("pdf_read");
+        let (root, _guard) = test_root("pdf_read");
         let pdf = root.join("doc.pdf");
         let pdf_bytes = super::super::web::tests::build_minimal_pdf();
         fs::write(&pdf, &pdf_bytes).unwrap();
@@ -1604,7 +1689,7 @@ mod tests {
 
     #[test]
     fn out_of_tree_path_refused() {
-        let root = test_root("outofree");
+        let (root, _guard) = test_root("outofree");
         let ex = executor(&root);
 
         let err = ex.read_file("/etc/passwd", 1, None).unwrap_err();
@@ -1616,7 +1701,7 @@ mod tests {
     /// (no-bypass + escalate to the Lead Architect / user), not a bare refusal.
     #[test]
     fn out_of_tree_denial_reaches_model_with_directive() {
-        let root = test_root("directive_tool");
+        let (root, _guard) = test_root("directive_tool");
         let ex = executor(&root);
 
         let err = ex.read_file("/etc/passwd", 1, None).unwrap_err();
@@ -1639,18 +1724,13 @@ mod tests {
     /// binding directive (not just "not permitted").
     #[test]
     fn write_to_read_only_root_carries_binding_directive() {
-        let ws = test_root("directive_ro_write");
+        let (ws, _guard) = test_root("directive_ro_write");
         // An explicit RW/RO split (as the sandbox `rw_ro_policy` helper does):
         // RW = workspace, RO = state dir. A write under the state dir is a
         // read-only-root denial — independent of the OS `temp_dir()` write root
         // that `for_workspace` would otherwise add.
-        let state = std::env::temp_dir().join(format!(
-            "castor_directive_ro_{}_{}",
-            std::process::id(),
-            std::process::id() * 7 + 1
-        ));
-        let _ = fs::remove_dir_all(&state);
-        fs::create_dir_all(&state).unwrap();
+        let _state_guard = crate::platform::TempDirGuard::new("castor_directive_ro");
+        let state = _state_guard.path().to_path_buf();
         let policy = SandboxPolicy::new(
             vec![sandbox::canonical_or_self(&ws)],
             vec![
@@ -1668,7 +1748,6 @@ mod tests {
         assert!(msg.contains("is read-only"), "{msg}");
         assert!(msg.contains("Do NOT attempt to bypass"), "{msg}");
         assert!(msg.contains("Lead Architect / user"), "{msg}");
-        let _ = fs::remove_dir_all(&state);
     }
 
     #[test]
@@ -1684,7 +1763,7 @@ mod tests {
 
     #[test]
     fn read_file_image_case_insensitive_and_empty_check() {
-        let root = test_root("image_edge_cases");
+        let (root, _guard) = test_root("image_edge_cases");
         let ex = executor(&root);
 
         // Case-insensitivity: .PNG uppercase extension
@@ -1708,7 +1787,7 @@ mod tests {
 
     #[test]
     fn edit_file_returns_unified_diff() {
-        let root = test_root("edit_diff");
+        let (root, _guard) = test_root("edit_diff");
         let file = root.join("test.rs");
         fs::write(&file, "fn old_logic() -> bool { true }\n").unwrap();
         let ex = executor(&root);
@@ -1732,7 +1811,7 @@ mod tests {
     fn edit_file_rejects_syntax_error_without_writing() {
         // With the `ast` feature on, an edit whose result does not parse must be
         // refused with a SyntaxValidationError and the file must stay untouched.
-        let root = test_root("edit_syntax_gate");
+        let (root, _guard) = test_root("edit_syntax_gate");
         let file = root.join("lib.rs");
         let original = "fn broken_marker() {}\n";
         fs::write(&file, original).unwrap();
@@ -1770,7 +1849,7 @@ mod tests {
     #[test]
     fn edit_file_allows_valid_rust_edit() {
         // A syntactically valid rewrite passes the gate and is committed.
-        let root = test_root("edit_syntax_ok");
+        let (root, _guard) = test_root("edit_syntax_ok");
         let file = root.join("lib.rs");
         let original = "fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n";
         fs::write(&file, original).unwrap();
@@ -1794,7 +1873,7 @@ mod tests {
     #[cfg(feature = "ast")]
     #[test]
     fn write_file_rejects_syntax_errors_without_creating_file() {
-        let root = test_root("write_syntax_gate");
+        let (root, _guard) = test_root("write_syntax_gate");
         let ex = executor(&root);
 
         // 1. Python with broken syntax
@@ -1842,7 +1921,7 @@ mod tests {
     #[cfg(feature = "ast")]
     #[test]
     fn write_file_allows_valid_code_across_languages() {
-        let root = test_root("write_syntax_ok");
+        let (root, _guard) = test_root("write_syntax_ok");
         let ex = executor(&root);
 
         ex.write_file(
@@ -1891,7 +1970,7 @@ mod tests {
     #[cfg(feature = "ast")]
     #[test]
     fn edit_file_rejects_syntax_errors_across_languages() {
-        let root = test_root("edit_multilang_gate");
+        let (root, _guard) = test_root("edit_multilang_gate");
         let ex = executor(&root);
 
         // Python
@@ -1933,7 +2012,7 @@ mod tests {
         // An already-broken file (1 syntax error) may be edited as long as the
         // edit does not increase the error count. Fixing the one broken line
         // (1 -> 0) must be allowed and committed.
-        let root = test_root("edit_broken_fix");
+        let (root, _guard) = test_root("edit_broken_fix");
         let file = root.join("lib.rs");
         let broken = "fn a() {\n    let x = 1;\n}\nfn b() {\n    let y = ;\n}\n";
         fs::write(&file, broken).unwrap();
@@ -1961,7 +2040,7 @@ mod tests {
         // An already-broken file (1 syntax error) must be refused when the edit
         // adds MORE errors (1 -> 2): the file is left byte-identical and the
         // error is labelled SyntaxValidationError, reporting both counts.
-        let root = test_root("edit_broken_worsen");
+        let (root, _guard) = test_root("edit_broken_worsen");
         let file = root.join("lib.rs");
         let broken = "fn a() {\n    let x = 1;\n}\nfn b() {\n    let y = ;\n}\n";
         fs::write(&file, broken).unwrap();
@@ -1993,7 +2072,7 @@ mod tests {
 
     #[test]
     fn list_dir_caps_at_100_items() {
-        let root = test_root("list_cap");
+        let (root, _guard) = test_root("list_cap");
         let sub = root.join("files");
         fs::create_dir_all(&sub).unwrap();
         for i in 0..105 {
@@ -2007,7 +2086,7 @@ mod tests {
 
     #[test]
     fn search_code_truncates_long_matched_lines() {
-        let root = test_root("search_long_line");
+        let (root, _guard) = test_root("search_long_line");
         let file = root.join("bundle.js");
         let long_line = format!("const x = 'hello'; {}", "a".repeat(1000));
         fs::write(&file, &long_line).unwrap();
@@ -2025,7 +2104,7 @@ mod tests {
     /// emitted order is stable (depth-first, siblings sorted).
     #[test]
     fn fallback_search_order_is_deterministic_sorted_by_filename() {
-        let root = test_root("search_order");
+        let (root, _guard) = test_root("search_order");
         // Create in a non-alphabetical order so a naive enumeration-order
         // assertion would fail; the sorted walk must still come out ordered.
         for n in ["zeta.txt", "alpha.txt", "mid.txt"] {
@@ -2048,7 +2127,7 @@ mod tests {
 
     #[test]
     fn read_file_truncates_oversized_single_line() {
-        let root = test_root("read_long_line");
+        let (root, _guard) = test_root("read_long_line");
         let file = root.join("min.js");
         let long_line = "b".repeat(5000);
         fs::write(&file, &long_line).unwrap();
@@ -2074,10 +2153,10 @@ mod tests {
 
     #[test]
     fn read_file_byte_budget_stops_cleanly_without_spilling() {
-        let root = test_root("read_byte_budget");
+        let (root, _guard) = test_root("read_byte_budget");
         let file = root.join("big.rs");
-        // 400 function lines whose raw content totals well over 25 KB, so the
-        // default 300-line window would far exceed the 4.8 KB byte budget.
+        // 400 function lines whose raw content totals ~50 KB, so the default
+        // 300-line window would far exceed the 10 KiB byte budget.
         let content = (1..=400)
             .map(|i| {
                 format!(
@@ -2087,8 +2166,8 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(
-            content.len() > 25_000,
-            "fixture should exceed 25 KB: {}",
+            content.len() > 40_000,
+            "fixture should exceed 40 KB: {}",
             content.len()
         );
         fs::write(&file, &content).unwrap();
@@ -2103,13 +2182,24 @@ mod tests {
             "byte budget must truncate the window: actual_end={actual_end}"
         );
         assert!(actual_end >= 1, "at least one line must always be returned");
-        // The whole output (header + numbered lines + outline) stays strictly
-        // under the 8 KiB (8192) spill threshold, so a read can never trigger a
+        // The whole output (header + numbered lines + outline) stays at or
+        // below the 12 KiB total read budget, which is strictly below the
+        // default 16 KiB spill threshold — a read can never trigger a
         // middle-deleting spill of its own output.
         assert!(
-            out.len() < 8_192,
-            "output of {} bytes must stay strictly below the 8192-byte spill threshold",
-            out.len()
+            out.len() <= MAX_TOTAL_READ_BYTES,
+            "output of {} bytes must stay at or below the {}-byte total read budget",
+            out.len(),
+            MAX_TOTAL_READ_BYTES
+        );
+        // The numbered window alone stays within the 10 KiB window budget.
+        let window_len = out
+            .find("\n[Outline of unread lines")
+            .unwrap_or(out.len());
+        assert!(
+            window_len <= MAX_READ_OUTPUT_BYTES + 256,
+            "numbered window of {window_len} bytes must stay near the {}-byte window budget",
+            MAX_READ_OUTPUT_BYTES
         );
         // The numbered lines are contiguous from 1..=actual_end with no gaps:
         // each appears as `"\n{n}: "` at a line start (the leading newline
@@ -2128,7 +2218,7 @@ mod tests {
         );
         // Under the `ast` feature, the unread tail is surfaced as an outline
         // starting at `actual_end + 1` (no raw middle-deletion), truncated if
-        // necessary to stay below 8192 bytes.
+        // necessary to stay within the total read budget.
         if cfg!(feature = "ast") {
             assert!(
                 out.contains(&format!("[Outline of unread lines {}..", actual_end + 1)),
@@ -2139,7 +2229,7 @@ mod tests {
 
     #[test]
     fn read_file_omitted_end_line_defaults_to_300_lines() {
-        let root = test_root("read_default_300");
+        let (root, _guard) = test_root("read_default_300");
         let file = root.join("lines.txt");
         let content = (1..=400)
             .map(|i| format!("l{i}"))
@@ -2153,12 +2243,16 @@ mod tests {
         assert!(out.contains("showing: 1-300"), "got: {out}");
         assert!(out.contains("\n300: l300"));
         assert!(!out.contains("\n301: "));
-        assert!(out.len() < 8_192, "output len {} >= 8192", out.len());
+        assert!(
+            out.len() < 8_192,
+            "small-file output must stay well under the spill threshold: {}",
+            out.len()
+        );
     }
 
     #[test]
     fn read_file_inverted_bounds_auto_swaps_and_does_not_panic() {
-        let root = test_root("read_inverted_bounds");
+        let (root, _guard) = test_root("read_inverted_bounds");
         let file = root.join("test.txt");
         let content = (1..=50)
             .map(|i| format!("line {i}"))
@@ -2260,7 +2354,7 @@ mod tests {
     /// would return both.
     #[test]
     fn search_code_constrained_to_single_file() {
-        let root = test_root("search_single_file");
+        let (root, _guard) = test_root("search_single_file");
         fs::write(root.join("alpha.txt"), "alpha NEEDLE line\n").unwrap();
         fs::write(root.join("beta.txt"), "beta NEEDLE line\n").unwrap();
         let ex = executor(&root);
@@ -2284,7 +2378,7 @@ mod tests {
     /// branch (`git_grep_file`) rather than the filesystem-walk fallback.
     #[test]
     fn search_code_constrained_to_single_file_in_git_repo() {
-        let root = test_root("search_single_file_git");
+        let (root, _guard) = test_root("search_single_file_git");
         fs::write(root.join("alpha.txt"), "alpha NEEDLE line\n").unwrap();
         fs::write(root.join("beta.txt"), "beta NEEDLE line\n").unwrap();
         let init = std::process::Command::new("git")
@@ -2320,7 +2414,7 @@ mod tests {
     #[cfg(feature = "ast")]
     #[test]
     fn outline_no_block_on_complete_read() {
-        let root = test_root("outline_complete_rs");
+        let (root, _guard) = test_root("outline_complete_rs");
         let rust = root.join("lib.rs");
         let rust_src = (1..=5)
             .map(|i| format!("fn f_{i}() {{ let x = {i}; }}"))
@@ -2328,7 +2422,7 @@ mod tests {
             .join("\n");
         fs::write(&rust, &rust_src).unwrap();
 
-        let root2 = test_root("outline_complete_py");
+        let (root2, _guard) = test_root("outline_complete_py");
         let py = root2.join("mod.py");
         let py_src = (1..=5)
             .map(|i| format!("def f_{i}():\n    return {i}"))
@@ -2365,7 +2459,7 @@ mod tests {
     #[cfg(feature = "ast")]
     #[test]
     fn outline_truncated_read_nested_and_broken() {
-        let root = test_root("outline_nested");
+        let (root, _guard) = test_root("outline_nested");
         let file = root.join("widget.rs");
         // Lines 1-10 are the already-read prologue. The unread tail
         // (lines 11+) carries the `impl` with a nested method, then a
@@ -2422,7 +2516,7 @@ mod tests {
     /// no outline and does not error.
     #[test]
     fn outline_unsupported_file_no_block_no_error() {
-        let root = test_root("outline_md");
+        let (root, _guard) = test_root("outline_md");
         let md = root.join("notes.md");
         let md_src = (1..=50)
             .map(|i| format!("# Heading {i}\n\nSome prose line {i}.\n"))
@@ -2438,7 +2532,7 @@ mod tests {
         );
         assert!(out.contains("showing: 1-10"), "{out}");
 
-        let root2 = test_root("outline_json");
+        let (root2, _guard) = test_root("outline_json");
         let json = root2.join("data.json");
         let json_src = (1..=60)
             .map(|i| format!("  \"key{i}\": {i},"))
@@ -2462,7 +2556,7 @@ mod tests {
     #[cfg(feature = "ast")]
     #[test]
     fn outline_caps_at_40_with_more_summary() {
-        let root = test_root("outline_cap");
+        let (root, _guard) = test_root("outline_cap");
         let file = root.join("many.rs");
         // A short header (2 lines) then 100 functions, so functions 1-100
         // all fall in the unread tail after reading lines 1..2.
@@ -2501,7 +2595,7 @@ mod tests {
     /// header; a truly nonexistent string still returns "No matches found."
     #[test]
     fn search_code_case_insensitive_fallback() {
-        let root = test_root("search_ci_fallback");
+        let (root, _guard) = test_root("search_ci_fallback");
         let file = root.join("module.js");
         fs::write(&file, "function MyFunction(a) {\n  return a;\n}\n").unwrap();
         let ex = executor(&root);
@@ -2533,7 +2627,7 @@ mod tests {
 
     #[test]
     fn edit_tier2_3_empty_replacement_deletes_without_stray_newline() {
-        let root = test_root("tier2_3_delete");
+        let (root, _guard) = test_root("tier2_3_delete");
         let file = root.join("sample.txt");
         // File uses 4-space indentation; target uses 2-space indentation so Tier 1
         // does not match and Tier 2/3 relative-indentation matching runs.
@@ -2553,7 +2647,7 @@ mod tests {
 
     #[tokio::test]
     async fn search_code_default_max_results_is_25() {
-        let root = test_root("search_default_25");
+        let (root, _guard) = test_root("search_default_25");
         let content = (1..=40)
             .map(|i| format!("match_token_{i:02}"))
             .collect::<Vec<_>>()
@@ -2569,6 +2663,138 @@ mod tests {
         assert!(
             out.starts_with("25 match(es) for 'match_token':"),
             "default search_code max_results must be 25, got: {out}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A `replace_all` edit whose targets match at multiple sites (Tier 2/3
+    /// line-based matching) must render a diff snippet that represents EVERY
+    /// replacement site, not just the last effective target.
+    #[test]
+    fn edit_replace_all_tier2_3_diff_covers_every_site() {
+        let (root, _guard) = test_root("replace_all_diff");
+        let file = root.join("multi.txt");
+        // Two identical 4-space-indented blocks; the target uses 2-space
+        // indentation so Tier 1 does not match and Tier 2/3 runs twice.
+        fs::write(
+            &file,
+            "header\n    keep_a\n    keep_b\nmiddle\n    keep_a\n    keep_b\nfooter\n",
+        )
+        .unwrap();
+        let ex = executor(&root);
+
+        let out = ex
+            .edit_file("multi.txt", "  keep_a\n  keep_b", "  done_a\n  done_b", true)
+            .unwrap();
+        assert!(out.contains("Replaced 2 occurrence(s)"), "got: {out}");
+        // Both sites must appear as replacement sites in the snippet, and the
+        // reindented replacement must show up twice.
+        assert!(
+            out.contains("--- site 1 ---") && out.contains("--- site 2 ---"),
+            "both replacement sites must be labeled: {out}"
+        );
+        assert_eq!(
+            out.matches("done_a").count(),
+            2,
+            "snippet must show the replacement at both sites: {out}"
+        );
+        assert_eq!(
+            out.matches("keep_a").count(),
+            2,
+            "snippet must show the original at both sites: {out}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// `search_code` against an allowed out-of-root read path (e.g. a state
+    /// dir registered as a read-only root) must fall back to the filesystem
+    /// walk instead of failing `git grep` with a pathspec that resolves
+    /// outside the repo. The temp workspace has no `.git` of its own, but its
+    /// parent chain may; without the out-of-root check the git-grep branch
+    /// would run with a pathspec outside the repo and find nothing.
+    #[test]
+    fn search_code_out_of_root_read_path_walks_filesystem() {
+        let (root, _guard) = test_root("search_out_of_root");
+        let (outside, outside_guard) = test_root("search_out_of_root_state");
+        let outside_dir = outside.join("state-root");
+        fs::create_dir_all(&outside_dir).unwrap();
+        fs::write(outside_dir.join("notes.txt"), "needle in the state dir\n").unwrap();
+
+        let canon_root = dunce::canonicalize(&root).unwrap_or_else(|_| root.clone());
+        let policy = sandbox::SandboxPolicy::new(
+            vec![canon_root.clone()],
+            vec![
+                canon_root,
+                dunce::canonicalize(&outside_dir).unwrap_or_else(|_| outside_dir.clone()),
+            ],
+        );
+        let ex = FsExecutor::with_policy(policy);
+
+        let out = ex
+            .search_code("needle", outside_dir.to_str().unwrap(), 25)
+            .unwrap();
+        assert!(
+            out.contains("notes.txt"),
+            "out-of-root walk must find the file: {out}"
+        );
+        assert!(out.contains("needle"), "match line must surface: {out}");
+
+        drop(outside_guard);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The walk's skipped-file footer (oversized `>= 500 KB` and non-UTF8
+    /// files) must print even when matches WERE found — the model must see
+    /// the blind spots of the search.
+    #[cfg(unix)]
+    #[test]
+    fn search_code_skipped_footer_prints_with_matches() {
+        let (root, _guard) = test_root("search_skip_footer");
+        fs::write(root.join("hit.txt"), "NEEDLE here\n").unwrap();
+        // Oversized file: 600 KB of padding (>= the 500 KB skip threshold).
+        fs::write(root.join("huge.txt"), "x".repeat(600_000)).unwrap();
+        // Non-UTF8 file: invalid byte sequence in a text-ish extension.
+        fs::write(root.join("bad.bin.rs"), b"\xff\xfe\xfd").unwrap();
+
+        let ex = executor(&root);
+        let out = ex.search_code("NEEDLE", ".", 25).unwrap();
+        assert!(out.contains("1 match(es)"), "match must be found: {out}");
+        assert!(
+            out.contains("file(s) skipped"),
+            "skipped footer must print even with matches: {out}"
+        );
+        assert!(
+            out.contains("huge.txt") || out.contains("2 file(s) skipped"),
+            "oversized file must be accounted for in the footer: {out}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A `replace_all` Tier-1 edit renders one diff hunk covering the shared
+    /// replacement; the occurrence count reflects every replaced site.
+    #[test]
+    fn edit_replace_all_tier1_counts_all_sites() {
+        let (root, _guard) = test_root("replace_all_tier1");
+        let file = root.join("plain.txt");
+        fs::write(&file, "foo bar foo baz foo\n").unwrap();
+        let ex = executor(&root);
+
+        let out = ex.edit_file("plain.txt", "foo", "qux", true).unwrap();
+        assert!(out.contains("Replaced 3 occurrence(s)"), "got: {out}");
+        // The Tier-1 snippet diffs the target vs replacement text (the shared
+        // replacement every site receives).
+        assert!(out.contains("- foo"), "got: {out}");
+        assert!(out.contains("+ qux"), "got: {out}");
+        assert!(
+            !out.contains("--- site"),
+            "a single shared Tier-1 replacement needs no site labels: {out}"
+        );
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "qux bar qux baz qux\n"
         );
 
         let _ = fs::remove_dir_all(&root);

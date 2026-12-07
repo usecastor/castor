@@ -55,23 +55,14 @@ fn push_image_attachments(messages: &mut Vec<Message>, attachments: Vec<String>)
     }
 }
 
-/// Persist the turn's message history and record its token footprint on the
-/// held slot lease so the aggregate KV pool reflects active sessions.
+/// Persist the turn's message history.
 fn persist_and_record_turn(
     options: Option<&SessionOptions>,
     session_id: &str,
     messages: &[Message],
-    accounted_msgs: usize,
-    last_prompt_tokens: Option<usize>,
 ) {
     if let Some(state) = options.and_then(|o| o.state.as_ref()) {
         save_messages(state, session_id, messages);
-    }
-
-    if let Some(ctx) = options.and_then(|o| o.lease_context.as_ref()) {
-        let turn_tokens = in_flight_context_tokens(messages, accounted_msgs, last_prompt_tokens)
-            .min(u32::MAX as usize) as u32;
-        ctx.sem.update_context_tokens(&ctx.task_id, turn_tokens);
     }
 }
 
@@ -131,7 +122,6 @@ fn is_phase1_read(name: &str) -> bool {
             | "ast_search"
             | "web_search"
             | "web_fetch"
-            | "paper_lookup"
     )
 }
 
@@ -332,23 +322,65 @@ pub(crate) fn is_verifiable_code_mutation(
 }
 
 /// Apply the post-mutation verification guard bookkeeping for one executed
-/// tool call: a `bash` call disarms the unverified flag (any bash command
-/// counts as the verification command, so we never second-guess what the agent
-/// ran); a successful verifiable code mutation arms it. No-op on the ceiling
-/// synthesis turn (tool dispatch is disabled there).
+/// tool call: a `bash` call disarms the unverified flag; a successful
+/// verifiable code mutation arms it. No-op on the ceiling synthesis turn
+/// (tool dispatch is disabled there).
+///
+/// When the session carries a dispatch-supplied `test_command`
+/// ([`SessionOptions::test_command`]), only a `bash` call whose `command`
+/// argument contains that exact command counts as verification — an
+/// unrelated `bash` invocation no longer silently disarms the latch, so
+/// modifying code without running the required `test_command` keeps the
+/// verification nudge armed.
 fn record_verification_state(
     unverified_code_edit: &mut bool,
     break_after_turn: bool,
     tc: &ToolCall,
     outcome_is_error: bool,
+    test_command: Option<&str>,
 ) {
     if break_after_turn {
         return;
     }
     if tc.name == "bash" {
-        *unverified_code_edit = false;
+        if bash_runs_test_command(tc, test_command) {
+            *unverified_code_edit = false;
+        }
     } else if is_verifiable_code_mutation(&tc.name, &tc.arguments, outcome_is_error) {
         *unverified_code_edit = true;
+    }
+}
+
+/// Pure decision: does this `bash` tool call run the dispatch-supplied
+/// `test_command`? With no `test_command` configured, any `bash` call counts
+/// (the historical latch semantics). With one configured, the call's parsed
+/// JSON `command` argument must *contain* the exact command string; a
+/// different shell invocation does not verify.
+fn bash_runs_test_command(tc: &ToolCall, test_command: Option<&str>) -> bool {
+    let Some(expected) = test_command.map(str::trim).filter(|c| !c.is_empty()) else {
+        return true;
+    };
+    let Ok(args) = serde_json::from_str::<serde_json::Value>(&tc.arguments) else {
+        return false;
+    };
+    let Some(cmd) = args.get("command").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    cmd.contains(expected)
+}
+
+/// The verification nudge text for a session: names the exact
+/// dispatch-supplied `test_command` when present, otherwise falls back to the
+/// generic `bash` advisory.
+fn verification_nudge_text(test_command: Option<&str>) -> String {
+    match test_command.map(str::trim).filter(|c| !c.is_empty()) {
+        Some(cmd) => format!(
+            "[System: Code modified without running the required verification command. \
+             Run `{cmd}` via `bash` (and confirm clean output) before concluding.]"
+        ),
+        None => "[System: Code modified without verification command. \
+                 Verify your changes via `bash` or conclude.]"
+            .to_string(),
     }
 }
 
@@ -460,9 +492,29 @@ async fn chat_turn_with_sse_retry(
                 max_tokens,
                 max_turn_reasoning_tokens: Some(wd_max_reasoning),
             };
-            Ok(engine
-                .chat_with_options(messages, tools, true, effort, chat_options)
-                .await?)
+            // Audit fix (Step 10a): the retry runs under the same
+            // wall-clock ceiling as the primary call. A bare await here let a
+            // stalled retry freeze the session forever even when
+            // `turn_timeout_secs` was configured.
+            let retry = engine.chat_with_options(messages, tools, true, effort, chat_options);
+            if wd_timeout > 0 {
+                match tokio::time::timeout(std::time::Duration::from_secs(wd_timeout), retry).await
+                {
+                    Ok(r) => r.map_err(RunnerError::Engine),
+                    Err(_elapsed) => {
+                        tracing::warn!(
+                            "SSE retry on turn {turns} stalled on wall-clock timeout ({}s)",
+                            wd_timeout
+                        );
+                        Err(RunnerError::Engine(crate::engine::EngineError::Http {
+                            status: 408,
+                            body: format!("SSE retry timed out after {wd_timeout}s"),
+                        }))
+                    }
+                }
+            } else {
+                retry.await.map_err(RunnerError::Engine)
+            }
         }
         Err(err) => Err(RunnerError::Engine(err)),
     }
@@ -610,6 +662,14 @@ pub async fn run_session(
     // turn and the session can never loop on it.
     let mut unverified_code_edit = false;
     let mut verification_nudge_sent = false;
+    // The dispatch-supplied verification command (from `test_command`): when
+    // set, only a `bash` call running this exact command disarms the latch
+    // and the nudges name it explicitly. `None` preserves the historical
+    // any-`bash`-counts semantics.
+    let test_command = options
+        .and_then(|o| o.test_command.as_deref())
+        .map(str::trim)
+        .filter(|c| !c.is_empty());
     // Explicit `finish` opt-in, detected by *schema name presence*: the session
     // is considered to have advertised the `finish` control-flow tool iff some
     // tool schema in the (unchanged, byte-identical) list is named `finish`
@@ -640,44 +700,8 @@ pub async fn run_session(
     } else {
         0
     };
-    if let Some(ctx) = options.and_then(|o| o.lease_context.as_ref())
-        && let Some(pt) = last_prompt_tokens
-    {
-        let pt_u32 = pt.min(u32::MAX as usize) as u32;
-        let current = ctx
-            .lease
-            .lock()
-            .ok()
-            .and_then(|g| crate::task::semaphore::lease::read_lease(&g.file))
-            .map(|l| l.context_tokens);
-        if current != Some(pt_u32) {
-            ctx.sem.update_context_tokens(&ctx.task_id, pt_u32);
-        }
-    }
-
     loop {
         turns += 1;
-
-        // Pre-turn backpressure: if the aggregate KV pool is under pressure
-        // and another heavier or senior active task has priority, pause asynchronously
-        // until that task finishes and frees its KV footprint.
-        if let Some(ctx) = options.and_then(|o| o.lease_context.as_ref()) {
-            let lease = match ctx.lease.lock() {
-                Ok(guard) => Some(guard.clone()),
-                Err(_) => None,
-            };
-            if let Some(l) = lease
-                && ctx.sem.should_yield(&l)
-            {
-                let _ = logger.append(serde_json::json!({
-                    "type": "cooperative_yield",
-                    "turn": turns,
-                    "task_id": ctx.task_id,
-                    "reason": "pool_backpressure",
-                }));
-                ctx.sem.wait_backpressure(&l).await;
-            }
-        }
 
         if !ceiling_triggered && ceiling_tokens > 0 {
             if accounted_msgs < messages.len()
@@ -706,11 +730,20 @@ pub async fn run_session(
                     }
                     current_tokens =
                         in_flight_context_tokens(&messages, accounted_msgs, last_prompt_tokens);
+                    // Honest pre-mask telemetry: report the actual footprint
+                    // that tripped the watermark — the real engine
+                    // `usage.prompt_tokens` when Strata serves it, else the
+                    // corrected `history_tokens` (tool_calls + baseline) —
+                    // instead of the old undercounted chars/4 value.
+                    let pre_mask_tokens = last_prompt_tokens
+                        .unwrap_or_else(|| crate::runner::context::history_tokens(&messages));
                     tracing::info!(
                         session = %session_id,
                         turn = turns,
                         masked_count = mask_res.masked_count,
+                        tool_args_masked = mask_res.tool_args_masked,
                         freed_chars = mask_res.freed_chars,
+                        pre_mask_tokens,
                         context_tokens = current_tokens,
                         "Tier 1 observation masking applied"
                     );
@@ -718,15 +751,11 @@ pub async fn run_session(
                         "type": "observation_mask",
                         "turn": turns,
                         "masked_count": mask_res.masked_count,
+                        "tool_args_masked": mask_res.tool_args_masked,
                         "freed_chars": mask_res.freed_chars,
+                        "pre_mask_tokens": pre_mask_tokens,
                         "context_tokens": current_tokens,
                     }));
-                    if let Some(ctx) = options.and_then(|o| o.lease_context.as_ref()) {
-                        ctx.sem.update_context_tokens(
-                            &ctx.task_id,
-                            current_tokens.min(u32::MAX as usize) as u32,
-                        );
-                    }
                 }
             }
 
@@ -789,12 +818,6 @@ pub async fn run_session(
                     "tokens_before": tokens_before,
                     "context_tokens": current_tokens,
                 }));
-                if let Some(ctx) = options.and_then(|o| o.lease_context.as_ref()) {
-                    ctx.sem.update_context_tokens(
-                        &ctx.task_id,
-                        current_tokens.min(u32::MAX as usize) as u32,
-                    );
-                }
             }
 
             // Tier 3 (90%): Hard in-flight context ceiling.
@@ -1126,6 +1149,7 @@ pub async fn run_session(
                 break_after_turn,
                 tc,
                 outcome.text.starts_with("Error:"),
+                test_command,
             );
 
             let (raw_tool_content, image_attachment) =
@@ -1240,22 +1264,25 @@ impasse, state your findings and ask for alignment rather than continuing to re-
                     "turn": turns,
                     "reason": "unverified_code_edit",
                 }));
+                let defer_msg = match test_command {
+                    Some(cmd) => format!(
+                        "Finish deferred: verifiable code was modified without running the \
+                         required verification command `{cmd}` via bash. Run `{cmd}` now \
+                         (and confirm clean output), then call finish(summary)."
+                    ),
+                    None => "Finish deferred: verifiable code was modified without running \
+                     verification via bash. Run verification now, then call finish(summary)."
+                        .to_string(),
+                };
                 append_finish_results(
                     &mut messages,
                     logger,
                     turns,
                     &phase4_finish,
-                    "Finish deferred: verifiable code was modified without running \
-                     verification via bash. Run verification now, then call finish(summary).",
+                    &defer_msg,
                 );
                 push_image_attachments(&mut messages, pending_image_attachments);
-                persist_and_record_turn(
-                    options,
-                    session_id,
-                    &messages,
-                    accounted_msgs,
-                    last_prompt_tokens,
-                );
+                persist_and_record_turn(options, session_id, &messages);
                 continue;
             }
 
@@ -1277,13 +1304,7 @@ impasse, state your findings and ask for alignment rather than continuing to re-
                     "Finish rejected: provide a non-empty grounded `summary` argument.",
                 );
                 push_image_attachments(&mut messages, pending_image_attachments);
-                persist_and_record_turn(
-                    options,
-                    session_id,
-                    &messages,
-                    accounted_msgs,
-                    last_prompt_tokens,
-                );
+                persist_and_record_turn(options, session_id, &messages);
                 continue;
             }
 
@@ -1315,22 +1336,12 @@ impasse, state your findings and ask for alignment rather than continuing to re-
                 "type": "verification_advisory",
                 "turn": turns,
             }));
-            messages.push(msg(
-                "user",
-                "[System: Code modified without verification command. Verify your changes via `bash` or conclude.]",
-            ));
+            messages.push(msg("user", verification_nudge_text(test_command)));
         }
 
         // End of turn: persist the sanitized history so a later dispatch can
-        // resume it (subject to the 90% ceiling-aligned resume watermark on load),
-        // and record the turn's token footprint on the held lease.
-        persist_and_record_turn(
-            options,
-            session_id,
-            &messages,
-            accounted_msgs,
-            last_prompt_tokens,
-        );
+        // resume it (subject to the 90% ceiling-aligned resume watermark on load).
+        persist_and_record_turn(options, session_id, &messages);
     }
 
     // Record the final event.
@@ -1475,21 +1486,13 @@ mod tests {
         }
     }
 
-    fn tmp_state() -> StateDir {
+    fn tmp_state() -> (StateDir, crate::platform::TempDirGuard) {
         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!(
-            "castor_sess_{}_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-            n
-        ));
-        let state = StateDir::new(&dir);
+        let guard = crate::platform::TempDirGuard::new(&format!("castor_sess_{n}"));
+        let state = StateDir::new(guard.path().to_path_buf());
         let _ = state.ensure();
-        state
+        (state, guard)
     }
 
     // (a) The ceiling synthesis turn passes the full tool schema list — the
@@ -1497,7 +1500,7 @@ mod tests {
     // vLLM APC prompt prefix is preserved across the ceiling turn.
     #[tokio::test]
     async fn ceiling_turn_passes_tools_unchanged() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let logger = EventLogger::new(&state, "sess_a");
         let big_prompt = "x".repeat(3_700); // 925 tokens > 900 (90% of 1000)
         let engine = RecordingEngine::new(vec![
@@ -1549,7 +1552,7 @@ mod tests {
     // completes cleanly without artificial string regex stalls.
     #[tokio::test]
     async fn announcement_does_not_stall_or_inject_nudges() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let logger = EventLogger::new(&state, "sess_b");
         let text = "I have the core evidence. Now let me run a final verification pass.";
         let engine = RecordingEngine::new(vec![comp(text, Vec::new(), None)]);
@@ -1580,7 +1583,7 @@ mod tests {
     // message content stays untouched.
     #[tokio::test]
     async fn duplicate_byte_identical_read_compresses_tail_only() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let logger = EventLogger::new(&state, "sess_c");
         let big = "x".repeat(300); // > 256 bytes
         let args = r#"{"path":"f.txt"}"#;
@@ -1741,7 +1744,7 @@ mod tests {
     // and the session terminates immediately on that reply. `turns` is 2 (edit turn + final answer).
     #[tokio::test]
     async fn verification_nudge_fires_once_and_session_terminates() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let logger = EventLogger::new(&state, "sess_va");
         let engine = RecordingEngine::new(vec![
             comp(
@@ -1794,12 +1797,147 @@ mod tests {
         let _ = std::fs::remove_dir_all(state.root());
     }
 
+    // (A2) With a dispatch-supplied `test_command`, an unrelated `bash` call
+    // does NOT disarm the verification latch, and the end-of-turn nudge names
+    // the exact command.
+    #[tokio::test]
+    async fn test_command_latch_requires_exact_verification_command() {
+        let (state, _guard) = tmp_state();
+        let logger = EventLogger::new(&state, "sess_tc_latch");
+        // Turn 1: verifiable code edit. Turn 2: an unrelated bash call
+        // (does NOT verify). The nudge must fire at the end of turn 2 naming
+        // the exact command.
+        let engine = RecordingEngine::new(vec![
+            comp(
+                "Editing the module.",
+                vec![tc(
+                    "e1",
+                    "edit_file",
+                    r#"{"path":"src/lib.rs","content":"fn x(){}"}"#,
+                )],
+                None,
+            ),
+            comp(
+                "Ran something unrelated.",
+                vec![tc("b1", "bash", r#"{"command":"echo hi"}"#)],
+                None,
+            ),
+            comp("Applied the change.", Vec::new(), None),
+        ]);
+        let executor = MockExecutor {
+            results: tokio::sync::Mutex::new(vec!["ok".to_string(), "hi".to_string()].into()),
+        };
+
+        let mut options = SessionOptions::with_state(state.clone());
+        options.test_command = Some("cargo test --lib".to_string());
+
+        let res = run_session(
+            &engine,
+            &executor,
+            &logger,
+            "sys",
+            "work",
+            &[tool_schema("edit_file"), tool_schema("bash")],
+            Some(&options),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.status, "completed");
+
+        let events = logger.read_all();
+        let advisory_count = events
+            .iter()
+            .filter(|e| e["type"] == "verification_advisory")
+            .count();
+        assert_eq!(
+            advisory_count, 1,
+            "an unrelated bash call must NOT disarm the latch: {events:?}"
+        );
+        // The injected nudge names the exact required command.
+        let calls = engine.calls.lock().await;
+        let nudge = calls
+            .iter()
+            .flat_map(|c| c.messages.iter())
+            .find(|m| m.content.contains("[System: Code modified"))
+            .expect("a verification nudge must be injected");
+        assert!(
+            nudge.content.contains("cargo test --lib"),
+            "the nudge must name the exact test_command: {}",
+            nudge.content
+        );
+
+        let _ = std::fs::remove_dir_all(state.root());
+    }
+
+    // (A3) Running the exact `test_command` via bash disarms the latch: no
+    // verification advisory fires.
+    #[tokio::test]
+    async fn running_the_exact_test_command_disarms_the_latch() {
+        let (state, _guard) = tmp_state();
+        let logger = EventLogger::new(&state, "sess_tc_ok");
+        let engine = RecordingEngine::new(vec![
+            comp(
+                "Editing the module.",
+                vec![tc(
+                    "e1",
+                    "edit_file",
+                    r#"{"path":"src/lib.rs","content":"fn x(){}"}"#,
+                )],
+                None,
+            ),
+            comp(
+                "Verified.",
+                vec![tc("b1", "bash", r#"{"command":"cargo test --lib"}"#)],
+                None,
+            ),
+            comp("Applied the change.", Vec::new(), None),
+        ]);
+        let executor = MockExecutor {
+            results: tokio::sync::Mutex::new(
+                vec!["ok".to_string(), "test ok".to_string()].into(),
+            ),
+        };
+
+        let mut options = SessionOptions::with_state(state.clone());
+        options.test_command = Some("cargo test --lib".to_string());
+
+        let res = run_session(
+            &engine,
+            &executor,
+            &logger,
+            "sys",
+            "work",
+            &[tool_schema("edit_file"), tool_schema("bash")],
+            Some(&options),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.status, "completed");
+
+        // The advisory fires once at the end of the *edit* turn (before any
+        // verification has had a chance to run — the nudge is what prompts
+        // the model to run the command). What must NOT happen is a *second*
+        // advisory after the exact `test_command` ran: the latch is disarmed.
+        let events = logger.read_all();
+        let advisory_count = events
+            .iter()
+            .filter(|e| e["type"] == "verification_advisory")
+            .count();
+        assert_eq!(
+            advisory_count, 1,
+            "the edit-turn nudge fires once; running the exact test_command \
+             must not re-arm it: {events:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(state.root());
+    }
+
     // (B) Non-code edits are ignored: editing a `.md`, `.toml`, and a
     // `.scratch/*.rs` file never arms the verification gate, so stopping after
     // them produces zero nudges.
     #[tokio::test]
     async fn non_code_edits_do_not_trigger_verification_nudge() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let logger = EventLogger::new(&state, "sess_vb");
         let engine = RecordingEngine::new(vec![
             comp(
@@ -1854,7 +1992,7 @@ mod tests {
     // mutation actually occurred and the nudge does not fire.
     #[tokio::test]
     async fn failed_code_edit_does_not_trigger_verification_nudge() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let logger = EventLogger::new(&state, "sess_vc");
         let engine = RecordingEngine::new(vec![
             comp(
@@ -1905,7 +2043,7 @@ mod tests {
     // unverified flag, so no advisory fires.
     #[tokio::test]
     async fn code_edit_then_bash_clears_verification_flag() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let logger = EventLogger::new(&state, "sess_vd");
         let engine = RecordingEngine::new(vec![
             comp(
@@ -1956,7 +2094,7 @@ mod tests {
     // the session on repeated identical nudges.
     #[tokio::test]
     async fn consecutive_unverified_code_edits_advisory_fires_exactly_once() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let logger = EventLogger::new(&state, "sess_ve");
         let engine = RecordingEngine::new(vec![
             comp(
@@ -2056,7 +2194,7 @@ mod tests {
     // effect) and its non-empty `summary` argument becomes the final report.
     #[tokio::test]
     async fn finish_tool_terminates_session_with_summary() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let logger = EventLogger::new(&state, "sess_fin_1");
         let engine = RecordingEngine::new(vec![comp(
             "",
@@ -2114,7 +2252,7 @@ mod tests {
     // than terminating.
     #[tokio::test]
     async fn empty_tool_call_with_explicit_finish_nudges_and_continues() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let logger = EventLogger::new(&state, "sess_fin_2");
         let engine = RecordingEngine::new(vec![
             // Real tool activity first: `tool_activity` becomes true, which is
@@ -2186,7 +2324,7 @@ mod tests {
     // session lands — it can never loop on repeated nudges.
     #[tokio::test]
     async fn empty_tool_call_nudge_is_bounded_and_terminates() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let logger = EventLogger::new(&state, "sess_fin_3");
         // Three plain-text answers with no tool calls. `prompt_tokens` stays
         // well under the 90% in-flight ceiling (900 of 1000), so the nudge
@@ -2244,7 +2382,7 @@ mod tests {
     // retries `finish`, the session completes.
     #[tokio::test]
     async fn finish_after_unverified_edit_defers_once_then_completes_after_bash() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let logger = EventLogger::new(&state, "sess_fin_4");
         let engine = RecordingEngine::new(vec![
             comp(
@@ -2329,7 +2467,7 @@ mod tests {
     // turn, `finish` partitioned out of the executor entirely.
     #[tokio::test]
     async fn batched_phases_1_2_3_and_finish_execute_in_order() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let logger = EventLogger::new(&state, "sess_fin_5");
         let engine = RecordingEngine::new(vec![comp(
             "",
@@ -2414,7 +2552,7 @@ mod tests {
     // the `finish` summary becomes the report, and the turn is not nudged.
     #[tokio::test]
     async fn context_ceiling_90_percent_with_finish_extracts_summary_and_closes_tool_calls() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let logger = EventLogger::new(&state, "sess_fin_6");
         let big_prompt = "x".repeat(3_700); // ~925 chars/4 → triggers the 90% gate at max_context=1000
         let engine = RecordingEngine::new(vec![comp(
@@ -2482,7 +2620,7 @@ mod tests {
     // `no_tool_nudge` (the ceiling path bypasses the nudge).
     #[tokio::test]
     async fn context_ceiling_90_percent_with_plain_text_breaks_without_nudging() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let logger = EventLogger::new(&state, "sess_fin_7");
         let big_prompt = "x".repeat(3_700);
         let engine = RecordingEngine::new(vec![comp("Final synthesis.", Vec::new(), Some(950))]);
@@ -2533,7 +2671,7 @@ mod tests {
     // call is made.
     #[tokio::test]
     async fn reasoning_ceiling_length_with_explicit_finish_runs_salvage_without_nudging() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let logger = EventLogger::new(&state, "sess_fin_8");
         // Force the `length` finish reason on the ceiling turn.
         let mut ceiling = comp("partial thoughts", Vec::new(), None);
@@ -2597,7 +2735,7 @@ mod tests {
     // nudge, and the salvage retry's text becomes the report.
     #[tokio::test]
     async fn degenerate_empty_final_with_explicit_finish_runs_salvage_without_nudging() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let logger = EventLogger::new(&state, "sess_fin_9");
         let engine = RecordingEngine::new(vec![
             comp(
@@ -2656,7 +2794,7 @@ mod tests {
     // result, alternating) and the resumed turn continues from there.
     #[tokio::test]
     async fn resumed_session_after_finish_preserves_valid_message_alternation() {
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let logger = EventLogger::new(&state, "sess_fin_10");
 
         // Seed a persisted history exactly as the Phase-4 `finish` path would
@@ -2762,7 +2900,7 @@ mod tests {
     async fn image_attachment_preserves_tool_adjacency_with_other_tool_and_finish() {
         // Case A: `[read_file(img), other_tool]` -> `assistant(tool_calls)` ->
         // `tool(img)` -> `tool(other_tool)` -> `user(image)`.
-        let state = tmp_state();
+        let (state, _guard) = tmp_state();
         let logger = EventLogger::new(&state, "sess_img_adj_other");
         let engine = RecordingEngine::new(vec![
             comp(
@@ -2830,7 +2968,7 @@ mod tests {
 
         // Case B: `[read_file(img), finish]` -> `assistant(tool_calls)` ->
         // `tool(img)` -> `tool(finish)` with no trailing `user(image)` message.
-        let state2 = tmp_state();
+        let (state2, _guard) = tmp_state();
         let logger2 = EventLogger::new(&state2, "sess_img_adj_finish");
         let engine2 = RecordingEngine::new(vec![comp(
             "",

@@ -1,0 +1,292 @@
+//! Cloud-facing LLM contracts (v2.0.0): the truthful prompt surfaces the MCP
+//! server presents to a Cloud Lead Architect client, plus the canonical
+//! dispatch protocol the `CLAUDE.md` / `GEMINI.md` doc roots state.
+//!
+//! Every entry describes bytes the runtime actually serves (MCP `tools/list`
+//! descriptions, `ServerInfo::instructions`) or the canonical protocol the doc
+//! roots carry. Numeric facts are bound to their live constants so the
+//! registry gate re-asserts them.
+
+use super::{Audience, ContractEntry};
+
+/// Canonical `ServerInfo::instructions` bytes for the MCP handshake, served
+/// verbatim by `ServerHandler::get_info` via
+/// `.with_instructions(crate::contracts::cloud::SERVER_INSTRUCTIONS)`: the
+/// pair-programming dispatch protocol condensed to the tool surface the
+/// client sees.
+pub const SERVER_INSTRUCTIONS: &str = "\
+Castor is a local-first agent microkernel exposing exactly three tools: \
+castor_coworker, castor_task, and castor_server. \
+Offload all workspace execution — reading, searching, editing, AST surgery, \
+shell/test runs, web research, and image/PDF inspection — to castor_coworker \
+from turn 1; do not bulk-read source files, edit repository files, or run \
+build/test loops directly when the coworker can do it. \
+Dispatch one cohesive concern per slice with an explicit cwd and a verification \
+command, run dispatches sequentially (never concurrently), and reuse a warm \
+named session_id with a steady reasoning_effort (default \"high\") so the \
+engine keeps its KV prefix cache warm. \
+Short tasks return their result directly; longer tasks return a task ID and a \
+wait command — run the wait command and wait, don't poll status in a loop. \
+Manage tasks with castor_task (status, list, stats, extend_lease, cancel, \
+cancel_all, kill) and the local serving engine with castor_server (status, \
+start, stop); the coworker boots the engine automatically, so start it with \
+castor_server when it is offline instead of falling back to cloud tools. \
+Require verification before closing, and write plain present-state docs — \
+no changelogs, ticket tags, or defensive lore.";
+
+/// Canonical Lead Architect dispatch protocol — the operating contract the
+/// `CLAUDE.md` and `GEMINI.md` roots carry for working with `castor_coworker`.
+pub const LEAD_ARCHITECT_PROTOCOL: &str = "\
+# Castor Pair-Programming Protocol
+
+Operating contract for the Cloud Lead Architect working with `castor_coworker`.
+
+## 1. Roles
+
+- **Lead Architect (Cloud):** Plans, decomposes work, reviews results, and makes design decisions. Do not bulk-read source files, edit repository files, or run build/test loops directly when the coworker can do it.
+- **Peer Engineer (`castor_coworker`, Local):** Owns workspace execution — reading, searching, editing, AST surgery, shell/test runs, web research, and image/PDF inspection inside the sandbox.
+
+## 2. How to Dispatch
+
+1. **Offload from Turn 1:** Delegate code exploration, edits, debugging, tests, web lookups, and visual/PDF checks to `castor_coworker` immediately.
+2. **One concern per slice:** Pass `cwd`, the problem or goal, and clear verification criteria (such as a test command). Keep each dispatch focused on one cohesive concern; split multi-subsystem work into separate slices.
+3. **Run sequentially, not concurrently:** Wait for the active task to finish before dispatching the next. Parallel dispatches contend for local memory and cache, hurting both cache reuse and speed.
+4. **Keep sessions warm:** Reuse a named `session_id` across sequential slices in the same area so the engine keeps its prefix cache warm. Default to `reasoning_effort: \"high\"` (or `\"medium\"` at minimum for trivial tasks — avoid `\"low\"`), and keep it steady within a session so the prompt prefix stays intact.
+
+## 3. Waiting & Engine Lifecycle
+
+- **Wait, don't poll:** Short tasks return directly. Longer tasks return a task ID and a wait command — run the wait command in the background and wait for completion rather than polling status in a loop.
+- **Keep execution local:** The coworker boots the local engine automatically. If the engine is offline, start it with `castor_server` instead of falling back to cloud file or shell tools.
+
+## 4. Quality & Honesty
+
+- **Verify before closing:** Require the coworker to run the relevant tests and checks before reporting done.
+- **Be honest about attribution:** Only claim coworker collaboration when `castor_coworker` actually ran and its output was used.
+- **Write plain, present-state docs:** Describe how the system works now — no changelogs, ticket tags, or defensive lore.";
+
+/// Contract for the `castor_coworker` MCP tool: dispatch description and
+/// parameter surface exactly as `CastorMcpServer::tools` serves it.
+const COWORKER_TOOL_CONTRACT: &str = "\
+castor_coworker dispatches one bounded, single-concern slice to the local peer \
+engineer. The served description is feature-aware: with the `ast` feature it \
+advertises structural AST search/replace (ast_search, ast_replace) on top of \
+the lean 8-tool sandboxed surface (file I/O with native image & PDF inspection \
+— read_file, write_file, edit_file, list_dir, search_code; Git & Python via the \
+isolated shell, bash; and web research — web_search, web_fetch).
+
+Parameters (CoworkerParams):
+- prompt (required): task, inquiry, or architectural instruction — must be a \
+single cohesive concern; monolithic multi-subsystem dispatches are rejected \
+by the DGI gatekeeper before any lease is held.
+- cwd (required): explicit, existing working directory; validated at dispatch \
+before any worker spawn.
+- session_id (optional): named persistent session; omitting it auto-generates \
+a collision-resistant castor_session_{epoch_ms}_{seq} id. Reuse a named id \
+across sequential slices to keep the engine KV prefix warm.
+- reasoning_effort (optional): one of xhigh | high | medium | low (exactly \
+those case-sensitive tiers); invalid values are rejected at dispatch. Prefer \
+\"high\" for normal work, \"medium\" at minimum for trivial tasks; avoid \"low\".
+- extensions (optional): stdio MCP extension commands, e.g. \
+[\"uvx free-search-mcp\"]. A failed extension spawn is logged, never fatal.
+- skills (optional): explicit list of skill names to inject by name. There is \
+NO keyword auto-matching — without this field every discovered skill is \
+indexed, and with it only the named skills are injected.
+- test_command (optional): required verification command; the worker injects \
+it on the user turn and the post-mutation verification latch counts only a \
+bash invocation containing this exact command as verification.
+- timeout_ms (optional): wall-clock session ceiling, clamped into \
+[mcp::TIMEOUT_MS_MIN, mcp::TIMEOUT_MS_MAX] (10 s ..= 1 h).
+
+Return contract: tasks finishing inside the sync window (default 15 s, \
+CASTOR_SYNC_TIMEOUT_SECS) return their result directly; longer tasks return an \
+honest `queued` background ack carrying the task ID, the CLI wait command \
+(`castor wait {task_id}`), the long-poll wait curl, and the status command.";
+
+/// Contract for the `castor_task` MCP tool: lifecycle and telemetry actions.
+const TASK_TOOL_CONTRACT: &str = "\
+castor_task manages coworker tasks and telemetry. Actions (explicit JSON \
+Schema enum TaskActionKind):
+- status (task_id required): live status line for queued/executing tasks \
+(surfaces turn number, token metrics, and the last tool from the session \
+ledger), plus terminal results, reasons, and wait commands.
+- list: every task record (ID | Status | Session | Created).
+- stats: operational telemetry rollup (token totals, task status counts, \
+tool-call totals, decode/prefill TPS, estimated cost saved).
+- extend_lease (task_id required): extend the task's turn budget.
+- cancel (task_id required): kill the worker process tree and stamp the \
+record terminal `cancelled`; idempotent.
+- cancel_all: cancel every active/queued task and reap stale slots.
+- kill: alias of cancel — kill the worker process tree and cancel the task.";
+
+/// Contract for the `castor_server` MCP tool: engine lifecycle actions.
+const SERVER_TOOL_CONTRACT: &str = "\
+castor_server manages the local OpenAI-compatible serving engine lifecycle. \
+Actions (explicit JSON Schema enum ServerActionKind):
+- status: engine health and active model.
+- start: boot the serving engine.
+- stop: stop the serving engine; `force: true` stops even while a task is \
+actively executing.";
+
+/// Canonical one-line MCP tool descriptions served in `tools/list`. These are
+/// the single source of truth for the descriptions a Cloud client sees; the
+/// parameter-level detail lives in the `CoworkerParams` / `TaskParams` /
+/// `ServerParams` schema doc comments.
+pub const COWORKER_TOOL_DESCRIPTION: &str = "\
+Autonomous Senior Peer Engineer (Castor Microkernel). Executes single-concern \
+slices across a sandboxed environment: file I/O with native image & PDF \
+inspection (read_file, write_file, edit_file, list_dir, search_code), Git & \
+Python via the isolated shell (bash), and web research (web_search, web_fetch).";
+
+pub const COWORKER_TOOL_DESCRIPTION_AST: &str = "\
+Autonomous Senior Peer Engineer (Castor Microkernel). Executes single-concern \
+slices across a sandboxed environment: structural AST search/replace \
+(ast_search, ast_replace), file I/O with native image & PDF inspection \
+(read_file, write_file, edit_file, list_dir, search_code), Git & Python via \
+the isolated shell (bash), and web research (web_search, web_fetch).";
+
+pub const TASK_TOOL_DESCRIPTION: &str = "\
+Manage coworker tasks and telemetry: inspect live turn metrics and output \
+(status), list tasks (list), view operational telemetry (stats), extend turn \
+budget (extend_lease), or cancel tasks (cancel, cancel_all, kill).";
+
+pub const SERVER_TOOL_DESCRIPTION: &str = "\
+Manage the local OpenAI-compatible serving engine lifecycle: check health \
+and active model (status), boot engine (start), or stop engine (stop).";
+
+/// The DGI (decomposition granularity) rejection contract the Cloud client
+/// sees when a dispatch is classified OVERLOADED.
+const DGI_REJECTION_CONTRACT: &str = "\
+The DGI Gatekeeper classifies each dispatch with a single-forward-pass \
+logit probe (max_tokens 1, temperature 0) and returns a strictly binary \
+ADMIT/REJECT verdict; it never injects advisory text into the worker prompt. \
+A rejected dispatch fails fast before any execution slot lease is held, the \
+task record flips to RejectedDecomposition, and the client receives: \
+`Decomposition rejected: DecompositionGateRejected: dispatch rejected by \
+model decomposition gatekeeper ... Decompose into a single-concern slice \
+(one subsystem, one verification gate) and re-dispatch.` A probe failure \
+fails the task as Failed with the unadulterated DgiProbeError (fail-closed \
+unless config `dgi_fail_open`). Warm sessions with a verified prior admit \
+bypass the probe entirely (warm_session_bypass).";
+
+/// Status/wait-surface contract: how the Cloud client observes a backgrounded
+/// dispatch.
+const STATUS_WAIT_CONTRACT: &str = "\
+Wait, don't poll. A backgrounded dispatch ack carries a long-poll wait \
+command (`curl ... /task/{id}/wait?timeout_s=3600`, bounded by \
+mcp::TIMEOUT_MS_MAX at the 1-hour cap) and the CLI fallback \
+`castor wait {task_id}`. Run the wait command in the background and wait for \
+its completion; do not poll castor_task status in a loop. The status surface \
+reports the honest lifecycle: queued -> executing -> completed | \
+completed_with_salvage | failed | rejected_decomposition | cancelled.";
+
+/// Build all Cloud-facing contract entries.
+pub fn entries() -> Vec<ContractEntry> {
+    vec![
+        ContractEntry {
+            id: "cloud.server-instructions",
+            title: "MCP ServerInfo::instructions",
+            audience: Audience::Cloud,
+            source_location: "src/mcp/mod.rs (ServerHandler::get_info)",
+            body: SERVER_INSTRUCTIONS.to_string(),
+            bound_constants: vec![],
+        },
+        ContractEntry {
+            id: "cloud.lead-architect-protocol",
+            title: "Lead Architect pair-programming protocol (CLAUDE.md / GEMINI.md)",
+            audience: Audience::Cloud,
+            source_location: "CLAUDE.md:1, GEMINI.md:1",
+            body: LEAD_ARCHITECT_PROTOCOL.to_string(),
+            bound_constants: vec![("3,600,000", "mcp::TIMEOUT_MS_MAX")],
+        },
+        ContractEntry {
+            id: "cloud.tool.castor-coworker",
+            title: "castor_coworker tool contract",
+            audience: Audience::Cloud,
+            source_location: "src/mcp/mod.rs (CoworkerParams, tools(), handle_coworker)",
+            body: COWORKER_TOOL_CONTRACT.to_string(),
+            bound_constants: vec![
+                ("10,000", "mcp::TIMEOUT_MS_MIN"),
+                ("3,600,000", "mcp::TIMEOUT_MS_MAX"),
+            ],
+        },
+        ContractEntry {
+            id: "cloud.tool.castor-task",
+            title: "castor_task tool contract",
+            audience: Audience::Cloud,
+            source_location: "src/mcp/mod.rs (TaskParams, handle_task)",
+            body: TASK_TOOL_CONTRACT.to_string(),
+            bound_constants: vec![],
+        },
+        ContractEntry {
+            id: "cloud.tool.castor-server",
+            title: "castor_server tool contract",
+            audience: Audience::Cloud,
+            source_location: "src/mcp/mod.rs (ServerParams, handle_server)",
+            body: SERVER_TOOL_CONTRACT.to_string(),
+            bound_constants: vec![],
+        },
+        ContractEntry {
+            id: "cloud.dgi-rejection",
+            title: "DGI decomposition gatekeeper rejection contract",
+            audience: Audience::Cloud,
+            source_location: "src/mcp/dgi.rs, src/mcp/worker.rs (run_job_with_engine)",
+            body: DGI_REJECTION_CONTRACT.to_string(),
+            bound_constants: vec![],
+        },
+        ContractEntry {
+            id: "cloud.status-wait",
+            title: "Background dispatch status & wait contract",
+            audience: Audience::Cloud,
+            source_location: "src/mcp/mod.rs (wait_command, handle_task \"status\")",
+            body: STATUS_WAIT_CONTRACT.to_string(),
+            bound_constants: vec![("3,600,000", "mcp::TIMEOUT_MS_MAX")],
+        },
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_instructions_name_exactly_the_three_served_tools() {
+        for tool in ["castor_coworker", "castor_task", "castor_server"] {
+            assert!(
+                SERVER_INSTRUCTIONS.contains(tool),
+                "SERVER_INSTRUCTIONS must name {tool}"
+            );
+        }
+    }
+
+    #[test]
+    fn protocol_pins_single_concern_warm_session_and_effort() {
+        assert!(LEAD_ARCHITECT_PROTOCOL.contains("One concern per slice"));
+        assert!(LEAD_ARCHITECT_PROTOCOL.contains("session_id"));
+        assert!(LEAD_ARCHITECT_PROTOCOL.contains("reasoning_effort: \"high\""));
+        assert!(LEAD_ARCHITECT_PROTOCOL.contains("Wait, don't poll"));
+    }
+
+    #[test]
+    fn coworker_contract_declares_explicit_skills_and_timeout_bounds() {
+        // The stale keyword-matching claim is gone: skills are injected by
+        // explicit name only.
+        assert!(!COWORKER_TOOL_CONTRACT.contains("keyword auto-matching."));
+        assert!(COWORKER_TOOL_CONTRACT.contains("NO keyword auto-matching"));
+        assert!(COWORKER_TOOL_CONTRACT.contains("xhigh | high | medium | low"));
+        assert!(COWORKER_TOOL_CONTRACT.contains("test_command"));
+    }
+
+    #[test]
+    fn entries_carry_cloud_audience_and_unique_ids() {
+        let entries = entries();
+        assert!(entries.len() >= 7);
+        for e in &entries {
+            assert_eq!(e.audience, Audience::Cloud, "entry {} audience", e.id);
+        }
+        let mut ids: Vec<&str> = Vec::new();
+        for e in &entries {
+            assert!(!ids.contains(&e.id));
+            ids.push(e.id);
+        }
+    }
+}
