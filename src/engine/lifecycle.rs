@@ -1787,14 +1787,16 @@ mod tests {
     #[tokio::test]
     async fn stop_kills_process_group_when_no_stop_command() {
         let (state, _guard) = tmp_state();
-        let pidfile = state.root().join("engine.pid");
         // Engine becomes healthy after 2 canary requests; the launch command
-        // records its own pid so we can verify the group was killed.
+        // records its own pid in a SEPARATE marker so we can verify the group
+        // was killed without colliding with Castor's own `engine.pid` record.
         let (_base, port) = start_mock(vec!["test-model".into()], 2).await;
+        let pidfile = state.root().join("launcher.pid");
         // The launch command `exec`s `sleep 30`, so the spawned shell IS the
-        // recorded pid (the process group leader on Unix) and `stop` must kill
-        // the whole group. The pidfile is written by the shell BEFORE the exec
-        // so the test observes exactly the pid Castor recorded.
+        // process group leader (and the pid Castor records in `engine.pid`).
+        // The marker lets the test assert the recorded pid is exactly the
+        // shell it spawned — with zero path collision against the ownership
+        // record.
         let mut cfg = test_config(
             &state,
             Some(&format!("echo $$ > {}; exec sleep 30", pidfile.display())),
@@ -1808,10 +1810,19 @@ mod tests {
             .read_pid_record()
             .expect("boot must record engine.pid");
         let pid = record.pid;
-        assert!(
-            Path::new(&format!("/proc/{pid}")).exists(),
-            "child should be alive"
+        // The shell wrote its own pid to the marker before exec; because the
+        // launch command is `sh -c "echo $$ > …; exec sleep 30"`, the shell
+        // and the recorded group leader are the same process.
+        let marker_pid: u32 = std::fs::read_to_string(&pidfile)
+            .expect("launcher must write its pid marker")
+            .trim()
+            .parse()
+            .expect("marker must contain a pid");
+        assert_eq!(
+            pid, marker_pid,
+            "the recorded pid must be the launched shell (group leader)"
         );
+        assert!(crate::platform::pid_alive(pid), "child should be alive");
 
         lc.stop().await.unwrap();
         // Reap the in-process child handle so /proc/{pid} is fully gone (a
