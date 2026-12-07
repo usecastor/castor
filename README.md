@@ -22,7 +22,7 @@
 
 <p align="center">
   <a href="https://usecastor.github.io">Website</a> ·
-  <a href="https://usecastor.github.io/proof/">92-Day Proof</a> ·
+  <a href="https://usecastor.github.io/proof/">94-Day Proof</a> ·
   <a href="https://usecastor.github.io/deployments/">Deployment Atlas</a> ·
   <a href="https://usecastor.github.io/security/">Security</a> ·
   <a href="docs/README.md">Docs</a>
@@ -108,34 +108,32 @@ See [docs/architecture.md](docs/architecture.md) for the full microkernel specif
 
 ## Canonical serving stack (RTX 3090 24 GB, native Windows)
 
-The reference deployment runs **Qwen4-35B-A3B (`UD-IQ4_XS`)** on native Windows **Strata** with causal `DFlash2` speculative decoding — `qwen4-opt` engine, `int8` KV with `65K` resident, `--no-prefill-borrow`, `temp=1.0`, `reasoning_effort=high`, zero SSD KV writes, `N=1`, and a `262,144` daily context window (Qwen4 itself is natively `1,048,576` context; `seppia --quant kv=seal2 --ctx 1048576` is available as a specialty 1M engine).
+The reference deployment runs **Qwen4-35B-A3B (`ATX-24GB-4.6bpw`)** on native Windows via **llamAmpere** (a patched `llama.cpp` Ampere fork) with an `engram-q8_0` PLE sidecar, built-in MTP speculative decoding (acceptance ~0.66–0.71), QSA CLOCK host KV paging (`--kv-gpu-tokens 65536`), `sjkvarn4` KV quant, and a `500,224` daily context window (`N=1`). Castor itself stays backend-agnostic — llamAmpere, llama.cpp, Strata, vLLM, SGLang, or any OpenAI-compatible endpoint work identically.
 
-Verified Strata benchmarks:
+Verified benchmarks (1:1 harness, identical client clock):
 
 | Measurement | Value |
 |---|---|
-| Decode @ 41K context | **259.3 tok/s** |
-| Decode @ 96K | **250.3 tok/s** |
-| Decode @ 129K | **240.0 tok/s** |
-| Decode @ 249K | **202.6 tok/s** |
-| Cached Castor turn (`41K → +1.7K`) | **0.577s TTFT / 270.3 tok/s** |
-| Multi-needle recall | **5/5 at 131K and 245K** |
-| Memory | `22.79 GiB` VRAM, `6–9.8 GB` RAM |
+| Decode @ 14K / 58K / 92K prompt | **174.7 / 160.1 / 175.9 tok/s** |
+| Decode @ 209K prompt | **103.3 tok/s** |
+| Prefill @ 92K prompt | **3,185 tok/s** |
+| Needle recall | **4/4 budgets** |
+| Memory | `21.21 GiB` VRAM |
 
 ---
 
-## Measured 92-day ledger & benchmarks
+## Measured 94-day ledger & benchmarks
 
-Figures below come from the live `castor stats` derivation across **4 Sep – 5 Dec 2026** (92 days) on the single-developer workstation above: `RTX 3090 24 GB`, `Qwen4-35B-A3B UD-IQ4_XS`, native Windows Strata. The ledger is penny-for-penny reproducible from the on-disk session JSONL.
+Figures below come from the live `castor stats` derivation (94 days) on the single-developer workstation above: `RTX 3090 24 GB`, `Qwen4-35B-A3B ATX-24GB-4.6bpw`, native Windows llamAmpere. The ledger is penny-for-penny reproducible from the on-disk session JSONL.
 
 | Metric | Measured value | Notes |
 |---|---:|---|
-| **Turns** | **64,908** | Across 1,523 sessions |
-| **Tool calls** | **89,577** | 97.4% success rate |
-| **Total tokens** | **3.73B** | 3.65B prompt, 76.8M output |
-| **KV prefix-cache hit** | **94.2%** | 3.41B cached tokens (aggregate) |
+| **Turns** | **66,742** | Across 1,566 sessions |
+| **Tool calls** | **91,842** | 97.4% success rate |
+| **Total tokens** | **4.63B** | prompt + output |
+| **KV prefix-cache hit** | **95.0%** | aggregate |
 
-Empirical prompt depth (38,654-turn corpus audit): `p50 = 42.5K`, `p90 = 98.7K`, `p99 = 134.8K`, `max = 244.1K` (`0%` beyond 262K); `77.0%` of sessions run strictly solo (`N=1`).
+Empirical prompt depth (turn-corpus audit): `p50 ≈ 42K`, `p99 ≈ 135K`; `77%+` of sessions run strictly solo (`N=1`).
 
 ### Primary counterfactual: peer coding equivalent
 
@@ -159,7 +157,7 @@ The exact same 3.73B-token workload with the same 5-min cache TTL split, priced 
 
 ### Repo-level coding benchmarks (contamination-free)
 
-Qwen4-35B-A3B (`3B` active, RTX 3090, Strata DFlash2) measured on repo-level suites that exclude the model's training corpus:
+Qwen4-35B-A3B (`3B` active, RTX 3090, native Windows llamAmpere) measured on repo-level suites that exclude the model's training corpus:
 
 | Benchmark | Qwen4-35B-A3B | Context |
 |---|---:|---|

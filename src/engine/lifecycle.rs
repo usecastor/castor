@@ -1631,8 +1631,14 @@ mod tests {
         // Record a dead pid (this process is alive, so use a spawned-and-waited
         // child pid) so the recorded-tree path is skipped and the canary path
         // decides.
+        #[cfg(windows)]
         let mut child = std::process::Command::new("cmd")
             .args(["/c", "exit", "0"])
+            .spawn()
+            .unwrap();
+        #[cfg(unix)]
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
             .spawn()
             .unwrap();
         let dead = child.id();
@@ -1785,10 +1791,15 @@ mod tests {
         // Engine becomes healthy after 2 canary requests; the launch command
         // records its own pid so we can verify the group was killed.
         let (_base, port) = start_mock(vec!["test-model".into()], 2).await;
+        // The launch command writes the SHELL's pid into `engine.pid` (what a
+        // real launcher like the Windows start bat does with its own pid).
+        // Castor's boot records the spawned `sh` wrapper's pid — its process
+        // group leader on Unix — and `stop` must kill the whole group.
         let mut cfg = test_config(
             &state,
             Some(&format!(
-                "echo $$ > {}; exec sleep 30",
+                "echo {} > {}; exec sleep 30",
+                "$$",
                 pidfile.display()
             )),
             None,
@@ -1797,17 +1808,10 @@ mod tests {
         let lc = EngineLifecycle::new(&cfg, &state).with_boot_timeout(Duration::from_secs(5));
         lc.boot().await.unwrap();
 
-        let mut pid: Option<u32> = None;
-        for _ in 0..50 {
-            if let Ok(s) = std::fs::read_to_string(&pidfile)
-                && let Ok(p) = s.trim().parse()
-            {
-                pid = Some(p);
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        let pid = pid.expect("pidfile should be written by the launch command");
+        let record = lc
+            .read_pid_record()
+            .expect("boot must record engine.pid");
+        let pid = record.pid;
         assert!(
             Path::new(&format!("/proc/{pid}")).exists(),
             "child should be alive"

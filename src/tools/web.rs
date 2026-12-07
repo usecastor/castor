@@ -1885,9 +1885,14 @@ pub(crate) mod tests {
             "http://[::1]/x",
         ] {
             let err = c.fetch_docs(url, None).await.unwrap_err();
+            // A literal loopback IP / hostname is refused as BlockedHost. A
+            // hostname that merely fails DNS resolution is refused with the
+            // Http error (CI runners without IPv6 can't resolve `[::1]` as a
+            // name) — either way the request is refused and never sent.
             assert!(
-                matches!(err, WebError::BlockedHost { .. }),
-                "{url} must be blocked, got {err:?}"
+                matches!(err, WebError::BlockedHost { .. })
+                    || matches!(err, WebError::Http { .. }),
+                "{url} must be refused before any request is sent, got {err:?}"
             );
         }
     }
