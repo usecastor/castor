@@ -1791,17 +1791,13 @@ mod tests {
         // Engine becomes healthy after 2 canary requests; the launch command
         // records its own pid so we can verify the group was killed.
         let (_base, port) = start_mock(vec!["test-model".into()], 2).await;
-        // The launch command writes the SHELL's pid into `engine.pid` (what a
-        // real launcher like the Windows start bat does with its own pid).
-        // Castor's boot records the spawned `sh` wrapper's pid — its process
-        // group leader on Unix — and `stop` must kill the whole group.
+        // The launch command `exec`s `sleep 30`, so the spawned shell IS the
+        // recorded pid (the process group leader on Unix) and `stop` must kill
+        // the whole group. The pidfile is written by the shell BEFORE the exec
+        // so the test observes exactly the pid Castor recorded.
         let mut cfg = test_config(
             &state,
-            Some(&format!(
-                "echo {} > {}; exec sleep 30",
-                "$$",
-                pidfile.display()
-            )),
+            Some(&format!("echo $$ > {}; exec sleep 30", pidfile.display())),
             None,
         );
         cfg.ports.engine = port;
@@ -1818,6 +1814,14 @@ mod tests {
         );
 
         lc.stop().await.unwrap();
+        // Reap the in-process child handle so /proc/{pid} is fully gone (a
+        // killed-but-unreaped child lingers as a zombie in /proc).
+        {
+            let mut guard = lc.child.lock().await;
+            if let Some(c) = guard.as_mut() {
+                let _ = c.wait().await;
+            }
+        }
         assert!(
             !Path::new(&format!("/proc/{pid}")).exists(),
             "group should be dead"
