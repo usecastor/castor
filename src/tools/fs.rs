@@ -2756,7 +2756,7 @@ mod tests {
         // Oversized file: 600 KB of padding (>= the 500 KB skip threshold).
         fs::write(root.join("huge.txt"), "x".repeat(600_000)).unwrap();
         // Non-UTF8 file: invalid byte sequence in a text-ish extension.
-        fs::write(root.join("bad.bin.rs"), [b'\xff', b'\xfe', b'\xfd']).unwrap();
+        fs::write(root.join("bad.bin.rs"), b"\xff\xfe\xfd").unwrap();
 
         let ex = executor(&root);
         let out = ex.search_code("NEEDLE", ".", 25).unwrap();
