@@ -413,7 +413,6 @@ impl EngineLifecycle {
         }
         #[cfg(unix)]
         {
-            use std::os::unix::process::CommandExt;
             c.process_group(0);
         }
         let child = c.spawn()?;

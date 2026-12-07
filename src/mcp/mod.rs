@@ -1964,22 +1964,33 @@ mod tests {
         assert_eq!(resolve_worker_bin_with(&exe, &dir), exe);
 
         // A freshly built canonical release binary NEWER than current_exe
-        // is dogfooded by spawned __worker processes.
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        // is dogfooded by spawned __worker processes. Use explicit mtimes so
+        // coarse-granularity filesystems never tie or spin.
+        let base = std::time::SystemTime::now();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&exe)
+            .unwrap()
+            .set_modified(base)
+            .unwrap();
         std::fs::write(&release, b"fresh release binary").unwrap();
-        let newer = std::fs::metadata(&release).unwrap().modified().unwrap();
-        // Ensure strict ordering on coarse-granularity filesystems.
-        while std::fs::metadata(&exe).unwrap().modified().unwrap() >= newer {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&release)
+            .unwrap()
+            .set_modified(base + std::time::Duration::from_secs(10))
+            .unwrap();
         assert_eq!(resolve_worker_bin_with(&exe, &dir), release);
 
         // An OLDER canonical binary must NOT displace a live current_exe
         // (e.g. a stale target/release after an installed copy upgrade).
         std::fs::write(&exe, b"newer installed binary").unwrap();
-        while std::fs::metadata(&exe).unwrap().modified().unwrap() <= newer {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&exe)
+            .unwrap()
+            .set_modified(base + std::time::Duration::from_secs(20))
+            .unwrap();
         assert_eq!(resolve_worker_bin_with(&exe, &dir), exe);
 
         // A missing current_exe falls back to the EXE_SUFFIX canonical path.
