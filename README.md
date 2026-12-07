@@ -1,5 +1,5 @@
 <p align="center">
-  <a href="https://usecastor.github.io">
+  <a href="https://usecastor.dev">
     <picture>
       <source srcset="docs/assets/logo-dark.svg" media="(prefers-color-scheme: dark)">
       <source srcset="docs/assets/logo-light.svg" media="(prefers-color-scheme: light)">
@@ -21,15 +21,15 @@
 </p>
 
 <p align="center">
-  <a href="https://usecastor.github.io">Website</a> ·
-  <a href="https://usecastor.github.io/proof/">94-Day Proof</a> ·
-  <a href="https://usecastor.github.io/deployments/">Deployment Atlas</a> ·
-  <a href="https://usecastor.github.io/security/">Security</a> ·
+  <a href="https://usecastor.dev">Website</a> ·
+  <a href="https://usecastor.dev/proof/">94-Day Proof</a> ·
+  <a href="https://usecastor.dev/deployments/">Deployment Atlas</a> ·
+  <a href="https://usecastor.dev/security/">Security</a> ·
   <a href="docs/README.md">Docs</a>
 </p>
 
 <p align="center">
-  <a href="https://usecastor.github.io">
+  <a href="https://usecastor.dev">
     <img src="docs/assets/alpine-banner.webp" alt="Castor — Alpine Mineral & Glacial Cobalt" width="100%">
   </a>
 </p>
@@ -172,7 +172,7 @@ Reproduce the ledger check locally (`--live-only` restricts to sessions still on
 castor stats --verify
 ```
 
-Full methodology, tool distribution, and GPU sizing recipes are published at [usecastor.github.io/proof](https://usecastor.github.io/proof/) and [usecastor.github.io/deployments](https://usecastor.github.io/deployments/).
+Full methodology, tool distribution, and GPU sizing recipes are published at [usecastor.dev/proof](https://usecastor.dev/proof/) and [usecastor.dev/deployments](https://usecastor.dev/deployments/).
 
 ---
 
@@ -277,4 +277,4 @@ cargo clippy --all-targets --all-features -- -D warnings
 
 ## Deployment services & license
 
-Castor's open-source engine is licensed under **[AGPL-3.0](LICENSE)**; if your team needs inference sizing/tuning, a managed hybrid rollout, an air-gapped sovereign pilot, or commercial dual-licensing without copyleft obligations, see [usecastor.github.io/pricing](https://usecastor.github.io/pricing/) or contact [`m.abdullah.ali.2523@gmail.com`](mailto:m.abdullah.ali.2523@gmail.com).
+Castor's open-source engine is licensed under **[AGPL-3.0](LICENSE)**; if your team needs inference sizing/tuning, a managed hybrid rollout, an air-gapped sovereign pilot, or commercial dual-licensing without copyleft obligations, see [usecastor.dev/pricing](https://usecastor.dev/pricing/) or contact [`abdullah@usecastor.dev`](mailto:abdullah@usecastor.dev).

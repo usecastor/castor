@@ -51,7 +51,7 @@ Castor itself is backend-agnostic: Strata, Seppia, llama.cpp, vLLM, SGLang, Olla
 3. **Operating Safety**: Raw inference endpoints provide tokens, not a sandbox. Castor wraps local execution in the layered path containment pipeline, lexical shell scanner with detachment refusal, Windows Job Object / POSIX tree kill, the 27-grammar tree-sitter AST gate, and the FIFO TaskGate.
 
 ### Q6: What deployment services do you offer?
-**A**: Alongside the free AGPL-3.0 open-source engine, Castor Technologies offers fixed-scope engagements published at [usecastor.github.io/pricing](https://usecastor.github.io/pricing/):
+**A**: Alongside the free AGPL-3.0 open-source engine, Castor Technologies offers fixed-scope engagements published at [usecastor.dev/pricing](https://usecastor.dev/pricing/):
 - **Deployment Review (Free, 30 min):** Go / no-go assessment on your hardware, stack, and token profile.
 - **Deployment X-ray ($2,500 fixed, 5 business days):** Benchmarks three candidate stacks on your GPU and delivers the winning launch config and report.
 - **Performance Sprint ($8,500 fixed, 10 business days):** Tunes engine, quantization, batching, and prefix caching against your workload (no fee if the agreed metric is not improved).
@@ -62,14 +62,14 @@ Castor itself is backend-agnostic: Strata, Seppia, llama.cpp, vLLM, SGLang, Olla
 **A**:
 - **Open-Source Core**: Free under [AGPL-3.0](../LICENSE).
 - **Team License**: `$29 / seat / month` (minimum 5 seats) for packaged hybrid deployments.
-- **Commercial Dual-License**: Available for proprietary embedding without AGPL copyleft obligations. Contact [`m.abdullah.ali.2523@gmail.com`](mailto:m.abdullah.ali.2523@gmail.com).
+- **Commercial Dual-License**: Available for proprietary embedding without AGPL copyleft obligations. Contact [`abdullah@usecastor.dev`](mailto:abdullah@usecastor.dev).
 
 ---
 
 ## 3. Compliance & Enterprise Security Questions
 
 ### Q8: Does Castor make external network calls?
-**A**: Castor ships zero telemetry beacons, zero auto-updaters, and zero crash reporters, and binds its local status and trace ports strictly to `127.0.0.1` (`:18021`, `:18030`). However, the default open-source build **does** compile in `web_search` and `web_fetch` in the worker tool core; compile-time outbound web-tool exclusion and verifiable egress attestation (`ss` / `netstat` / socket capture) are delivered as part of the Sovereign Pilot. See [usecastor.github.io/security](https://usecastor.github.io/security/).
+**A**: Castor ships zero telemetry beacons, zero auto-updaters, and zero crash reporters, and binds its local status and trace ports strictly to `127.0.0.1` (`:18021`, `:18030`). However, the default open-source build **does** compile in `web_search` and `web_fetch` in the worker tool core; compile-time outbound web-tool exclusion and verifiable egress attestation (`ss` / `netstat` / socket capture) are delivered as part of the Sovereign Pilot. See [usecastor.dev/security](https://usecastor.dev/security/).
 
 ### Q9: How does Castor support regulated audit requirements?
 **A**: Castor ships the layered path sandbox, lexical shell scanner with detachment refusal, Windows Job Object / POSIX process-tree kill, the in-memory 27-grammar tree-sitter AST gate, and an append-only JSONL ledger (`~/.castor/telemetry/`) recording tool verdicts and token timings. Hash-chained audit verification, SSO/SAML, and signed offline bundles are delivered in the Sovereign Pilot. We do not claim SOC 2, ISO 27001, CMMC, or cATO certifications.

@@ -5,7 +5,7 @@ edition = "2024"
 license = "AGPL-3.0-only"
 description = "Castor: Rust MCP toolchain"
 repository = "https://github.com/usecastor/castor"
-homepage = "https://usecastor.github.io"
+homepage = "https://usecastor.dev"
 keywords = ["mcp", "model-context-protocol", "agent-harness", "rust", "pair-programming"]
 categories = ["development-tools", "command-line-utilities", "asynchronous"]
 

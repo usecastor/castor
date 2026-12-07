@@ -114,4 +114,4 @@ Every sovereign pilot includes:
 - **Team License**: `$29 / seat / month` (minimum 5 seats) for packaged hybrid deployments.
 - **Sovereign Pilot**: `$18,000` fixed (4 weeks, up to 10 seats) — air-gapped build, local orchestrator integration, hash-chained audit ledger, SSO/SAML, and egress attestation.
 
-*Inquiries & Pilot Bookings*: [`m.abdullah.ali.2523@gmail.com`](mailto:m.abdullah.ali.2523@gmail.com) | [`https://usecastor.github.io`](https://usecastor.github.io)
+*Inquiries & Pilot Bookings*: [`abdullah@usecastor.dev`](mailto:abdullah@usecastor.dev) | [`https://usecastor.dev`](https://usecastor.dev)

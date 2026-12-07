@@ -249,7 +249,7 @@ jobs:
             npm dist-tag add "mcp-castor@${{ steps.meta.outputs.version }}" latest
           fi
 
-      - name: Notify usecastor.github.io of new release (optional)
+      - name: Notify the usecastor.dev site of new release (optional)
         env:
           WEB_DISPATCH_TOKEN: ${{ secrets.WEB_DISPATCH_TOKEN }}
           TAG: ${{ steps.meta.outputs.tag }}
