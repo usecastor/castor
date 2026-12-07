@@ -355,11 +355,16 @@ fn concurrent_start_does_not_create_two_owners() {
     } else {
         &first
     };
+    // The loser never fails outright: it either succeeds (engine healthy) or
+    // converges by waiting out the concurrent boot (boot timeout, bounded by
+    // CASTOR_BOOT_TIMEOUT_SECS) — a hard "boot lock held" rejection is no
+    // longer a valid outcome for `server start`.
     if !unhealthy.status.success() {
+        let output = text(unhealthy);
         assert!(
-            text(unhealthy).contains("boot lock held"),
+            output.contains("timed out waiting for concurrent engine boot"),
             "{}",
-            text(unhealthy)
+            output
         );
     }
     assert!(bounded_output(&mut fixture.cli("status")).status.success());

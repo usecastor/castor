@@ -320,7 +320,6 @@ impl EngineLifecycle {
         match self.boot().await {
             Ok(()) => Ok(()),
             Err(LifecycleError::AlreadyRunning) => Ok(()),
-            Err(LifecycleError::BootLockHeld { .. }) => self.wait_for_healthy().await,
             Err(e) => Err(e),
         }
     }
@@ -343,13 +342,22 @@ impl EngineLifecycle {
 
     /// Boot the engine if it is not already healthy.
     ///
-    /// Acquires the cross-process boot lock; a live holder fails cleanly.
-    /// If the canary already passes, the engine is left alone. Otherwise the
-    /// configured `launch_command` is spawned in its own process group and the
-    /// canary is polled until healthy or the boot timeout elapses.
+    /// Acquires the cross-process boot lock. When a concurrent booter holds
+    /// the lock, this invocation waits for that boot's canary (bounded by the
+    /// boot timeout) instead of failing outright — every entry point
+    /// (`ensure_running`, CLI `server start`) then converges deterministically
+    /// on "healthy", regardless of scheduling order. If the canary already
+    /// passes, the engine is left alone. Otherwise the configured
+    /// `launch_command` is spawned in its own process group and the canary is
+    /// polled until healthy or the boot timeout elapses.
     pub async fn boot(&self) -> Result<(), LifecycleError> {
         match self.acquire_boot_lock().await? {
-            AcquireResult::HeldBy { pid } => return Err(LifecycleError::BootLockHeld { pid }),
+            // A concurrent booter holds the lock: wait for its canary instead
+            // of failing the invocation outright. `ensure_running` and the CLI
+            // `server start` both go through here, so a start that races
+            // another start always converges on "the engine is (or becomes)
+            // healthy" regardless of which process scheduled first.
+            AcquireResult::HeldBy { pid: _ } => return self.wait_for_healthy().await,
             AcquireResult::Acquired => {}
         }
         let result = self.boot_inner().await;
@@ -1385,6 +1393,29 @@ mod tests {
             err.contains("connection to") || err.contains("no models"),
             "{err}"
         );
+    }
+
+    #[tokio::test]
+    async fn boot_waits_for_concurrent_holder_instead_of_failing() {
+        let (state, _guard) = tmp_state();
+        let (_base, port) = start_mock(vec!["test-model".into()], 0).await;
+        let mut cfg = test_config(&state, Some("sleep 30"), None);
+        cfg.ports.engine = port;
+        cfg.launch_command = Some("sleep 30".into());
+
+        // A foreign live pid holds the boot lock while the engine is already
+        // healthy (this process): `boot` must wait for the holder's canary —
+        // succeeding — instead of surfacing BootLockHeld as a hard failure.
+        let lock_path = state.locks().join("engine_boot.lock");
+        std::fs::create_dir_all(state.locks()).unwrap();
+        std::fs::write(
+            lock_path,
+            json!({"pid": std::process::id(), "held_at": crate::platform::now_epoch_ms(), "ttl": BOOT_LOCK_TTL_MS}).to_string(),
+        )
+        .unwrap();
+
+        let lc = EngineLifecycle::new(&cfg, &state).with_boot_timeout(Duration::from_secs(5));
+        lc.boot().await.expect("contended boot must converge on healthy");
     }
 
     #[tokio::test]
