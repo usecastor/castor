@@ -25,7 +25,7 @@ use serde_json::Value;
 use thiserror::Error;
 use tokio::process::Command;
 #[cfg(unix)]
-use tokio::process::CommandExt as _;
+use std::os::unix::process::CommandExt as _;
 use tokio::sync::Mutex;
 
 use super::backend::{EngineProfile, api_url};
