@@ -224,6 +224,8 @@ Loopback ports: `:18020` serving engine (your engine's port), `:18021` long-poll
 
 ## Runtime & security model
 
+Audit it with [ClawGuard](https://github.com/ApatheticMioz/clawguard): a zero-dependency scanner that reads your agent stack from disk and flags off-machine endpoints, shell channels, and unpinned packages. `npx -y github:ApatheticMioz/clawguard` audits ~/.castor/config.json out of the box.
+
 <p align="center">
   <a href="docs/security.md">
     <img src="docs/assets/security_sandbox.svg" alt="Castor containment pipeline" width="100%">
