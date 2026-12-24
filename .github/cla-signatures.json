@@ -1,3 +1,12 @@
 {
-   "signedContributors": []
+  "signedContributors": [
+    {
+      "name": "plantpalboy",
+      "id": 282307062,
+      "comment_id": 8046531465,
+      "created_at": "2026-12-24T21:13:56Z",
+      "repoId": 1345032420,
+      "pullRequestNo": 48
+    }
+  ]
 }
