@@ -554,9 +554,18 @@ impl EngineClient {
             .model
             .clone()
             .ok_or(EngineError::MissingConfig { field: "model" })?;
-        let http = crate::engine::tls::build(|b| {
-            b.tcp_keepalive(Some(std::time::Duration::from_secs(15)))
-                .connect_timeout(connect_timeout)
+        let loopback = is_loopback_base_url(base_url);
+        let http = crate::engine::tls::build(|mut b| {
+            b = b
+                .tcp_keepalive(Some(std::time::Duration::from_secs(15)))
+                .connect_timeout(connect_timeout);
+            if loopback {
+                // Never reuse stale/half-closed loopback keep-alive sockets
+                // after tool-execution pauses (loopback TCP connect is <0.2ms,
+                // eliminating the transient socket-reset race).
+                b = b.pool_max_idle_per_host(0);
+            }
+            b
         });
         Ok(Self {
             http,

@@ -106,6 +106,19 @@ pub(crate) fn resolve_final_report(content: &str, summary: Option<String>) -> St
     }
 }
 
+/// Resolve the final report for a `finish` tool call: whenever `summary` is
+/// non-empty, combine it only with real `completion.content` so raw
+/// `reasoning_content` never leaks into the final output. Falls back to
+/// [`completion_text`] only when `summary` is absent or whitespace-only.
+pub(crate) fn resolve_finish_output(completion: &Completion, summary: Option<String>) -> String {
+    let s = summary.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    if s.is_some() {
+        resolve_final_report(&completion.content, summary)
+    } else {
+        resolve_final_report(&completion_text(completion), None)
+    }
+}
+
 /// Outcome of validating a completion's tool calls against the OpenAI
 /// `/chat/completions` contract before the assistant message is recorded in
 /// `messages` history.
@@ -331,6 +344,45 @@ mod tests {
         assert_eq!(
             resolve_final_report("detail A", Some("detail B".into())),
             "detail A\n\n---\n\ndetail B"
+        );
+    }
+
+    #[test]
+    fn resolve_finish_output_never_leaks_reasoning_when_summary_present() {
+        // Empty content + internal reasoning + finish summary -> summary only.
+        let empty_content = Completion {
+            content: String::new(),
+            reasoning_content: Some("internal thinking...".into()),
+            tool_calls: Vec::new(),
+            finish_reason: None,
+            metrics: Metrics::default(),
+        };
+        assert_eq!(
+            resolve_finish_output(&empty_content, Some("# Report".into())),
+            "# Report"
+        );
+
+        // Non-empty preamble + internal reasoning + finish summary -> preamble + summary only.
+        let with_preamble = Completion {
+            content: "preamble".into(),
+            reasoning_content: Some("internal thinking...".into()),
+            tool_calls: Vec::new(),
+            finish_reason: None,
+            metrics: Metrics::default(),
+        };
+        assert_eq!(
+            resolve_finish_output(&with_preamble, Some("# Report".into())),
+            "preamble\n\n---\n\n# Report"
+        );
+
+        // Absent/blank summary still falls back to completion_text for compatibility.
+        assert_eq!(
+            resolve_finish_output(&empty_content, None),
+            "internal thinking..."
+        );
+        assert_eq!(
+            resolve_finish_output(&empty_content, Some("   ".into())),
+            "internal thinking..."
         );
     }
 

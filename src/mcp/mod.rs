@@ -1305,13 +1305,17 @@ pub fn format_live_turn_status(
     let ct = cached_tokens
         .map(|n| n.to_string())
         .unwrap_or_else(|| "-".into());
+    let cache_hit = match (prompt_tokens, cached_tokens) {
+        (Some(p), Some(c)) if p > 0 => format!(" cache_hit={:.1}%", (c as f64 / p as f64) * 100.0),
+        _ => String::new(),
+    };
     let ttft = ttft_ms.map(|n| n.to_string()).unwrap_or_else(|| "-".into());
     let tps = tokens_per_sec
         .map(|x| format!("{x:.1}"))
         .unwrap_or_else(|| "-".into());
     let lt = last_tool.unwrap_or_else(|| "-".into());
     Some(format!(
-        "Live: elapsed={elapsed_s}s turn={turn} prompt_tokens={pt} cached_tokens={ct} ttft_ms={ttft} tok_per_s={tps} last_tool={lt}"
+        "Live: elapsed={elapsed_s}s turn={turn} prompt_tokens={pt} cached_tokens={ct}{cache_hit} ttft_ms={ttft} tok_per_s={tps} last_tool={lt}"
     ))
 }
 
@@ -1842,6 +1846,7 @@ mod tests {
         assert!(line.contains("turn=3 "), "line: {line}");
         assert!(line.contains("prompt_tokens=250"), "line: {line}");
         assert!(line.contains("cached_tokens=180"), "line: {line}");
+        assert!(line.contains("cache_hit=72.0%"), "line: {line}");
         assert!(line.contains("ttft_ms=95"), "line: {line}");
         assert!(line.contains("tok_per_s=42.0"), "line: {line}");
         // Latest tool_result name wins.
@@ -2554,6 +2559,7 @@ mod tests {
         assert!(line.contains("turn=2"), "{line}");
         assert!(line.contains("prompt_tokens=-"), "{line}");
         assert!(line.contains("cached_tokens=-"), "{line}");
+        assert!(!line.contains("cache_hit="), "{line}");
         assert!(line.contains("ttft_ms=-"), "{line}");
         assert!(line.contains("tok_per_s=-"), "{line}");
         assert!(line.contains("last_tool=bash"), "{line}");

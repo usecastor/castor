@@ -20,7 +20,7 @@ use crate::runner::loop_detector::{LOOP_THRESHOLD, LOOP_WINDOW, TOOL_ERROR_STREA
 use crate::runner::loop_detector::{LoopDetector, LoopState};
 use crate::runner::messages::{
     completion_text, invalid_tool_arguments_message, metrics_json, msg, normalize_reasoning_trace,
-    resolve_final_report, sanitize_tool_delimiters, strip_reasoning_tags,
+    resolve_finish_output, sanitize_tool_delimiters, strip_reasoning_tags,
 };
 use crate::runner::salvage::{
     extract_finish_summary, is_reasoning_ceiling, run_degenerate_final_salvage,
@@ -842,6 +842,52 @@ async fn chat_turn_with_sse_retry(
                 retry.await.map_err(RunnerError::Engine)
             }
         }
+        Err(crate::engine::EngineError::Connect { url, source }) => {
+            let mut last_err = crate::engine::EngineError::Connect { url, source };
+            for (i, delay_ms) in [250u64, 500u64].into_iter().enumerate() {
+                let attempt = i + 1;
+                tracing::warn!(
+                    "Transient connect error on turn {turns} (retry {attempt}/2 in {delay_ms}ms): {last_err}"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                let chat_options = ChatOptions {
+                    max_tokens,
+                    max_turn_reasoning_tokens: Some(wd_max_reasoning),
+                    stream_chunk_idle_timeout: None,
+                };
+                let retry = engine.chat_with_options(messages, tools, true, effort, chat_options);
+                let result = if wd_timeout > 0 {
+                    match tokio::time::timeout(std::time::Duration::from_secs(wd_timeout), retry)
+                        .await
+                    {
+                        Ok(r) => r,
+                        Err(_elapsed) => {
+                            tracing::warn!(
+                                "Connect retry {attempt}/2 on turn {turns} stalled on wall-clock timeout ({}s)",
+                                wd_timeout
+                            );
+                            return Err(RunnerError::Engine(crate::engine::EngineError::Http {
+                                status: 408,
+                                body: format!("Connect retry timed out after {wd_timeout}s"),
+                            }));
+                        }
+                    }
+                } else {
+                    retry.await
+                };
+                match result {
+                    Ok(c) => return Ok(c),
+                    Err(e @ crate::engine::EngineError::Connect { .. }) => {
+                        last_err = e;
+                    }
+                    Err(e) => return Err(RunnerError::Engine(e)),
+                }
+            }
+            tracing::warn!(
+                "Transient connect error on turn {turns} persisted after 2 retries: {last_err}"
+            );
+            Err(RunnerError::Engine(last_err))
+        }
         Err(err) => Err(RunnerError::Engine(err)),
     }
 }
@@ -1516,7 +1562,7 @@ pub async fn run_session(
                         "output": response,
                     }));
                 }
-                final_text = resolve_final_report(&completion_text(&completion), finish_summary);
+                final_text = resolve_finish_output(&completion, finish_summary);
             } else if is_reasoning_ceiling(&completion) && completion.content.trim().is_empty() {
                 tracing::warn!(
                     session = %session_id,
@@ -1938,13 +1984,13 @@ impasse, state your findings and ask for alignment rather than continuing to re-
 
             // The last `finish` call carries the report; when its `summary`
             // is empty/malformed, fall back to the turn's own synthesis.
-            let resolved_summary = phase4_finish
+            let finish_summary = phase4_finish
                 .last()
-                .and_then(|(_, tc)| extract_finish_summary(&tc.arguments))
-                .or_else(|| {
-                    let ct = completion_text(&completion);
-                    if ct.trim().is_empty() { None } else { Some(ct) }
-                });
+                .and_then(|(_, tc)| extract_finish_summary(&tc.arguments));
+            let resolved_summary = finish_summary.clone().or_else(|| {
+                let ct = completion_text(&completion);
+                if ct.trim().is_empty() { None } else { Some(ct) }
+            });
 
             if unverified_code_edit && !has_bash && !verification_nudge_sent {
                 // One-shot verification intercept: verifiable code changed this
@@ -2007,7 +2053,7 @@ impasse, state your findings and ask for alignment rather than continuing to re-
                 &phase4_finish,
                 "Task completed.",
             );
-            final_text = resolve_final_report(&completion_text(&completion), resolved_summary);
+            final_text = resolve_finish_output(&completion, finish_summary);
             break;
         }
 
@@ -4718,6 +4764,176 @@ mod tests {
             "no nudge event may fire when the guard is disabled: {events:?}"
         );
 
+        let _ = std::fs::remove_dir_all(state.root());
+    }
+
+    async fn synthetic_connect_error() -> crate::engine::EngineError {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let url = format!("http://{addr}/chat/completions");
+        let source = reqwest::Client::new().get(&url).send().await.unwrap_err();
+        crate::engine::EngineError::Connect { url, source }
+    }
+
+    #[tokio::test]
+    async fn finish_with_summary_does_not_leak_reasoning_content() {
+        let (state, _guard) = tmp_state();
+        let logger = EventLogger::new(&state, "sess_fin_no_leak");
+        let mut c = comp(
+            "",
+            vec![tc("f1", FINISH_TOOL_NAME, r##"{"summary":"# Report"}"##)],
+            None,
+        );
+        c.reasoning_content = Some("internal thinking...".into());
+        let engine = Arc::new(RecordingEngine::new(vec![c]));
+        let engine_handle: Arc<dyn ChatEngine> = engine.clone();
+        let executor = MockExecutor {
+            results: tokio::sync::Mutex::new(VecDeque::new()),
+        };
+
+        let res = run_session(
+            &engine_handle,
+            &executor,
+            &logger,
+            "sys",
+            "work",
+            &[tool_schema("bash"), tool_schema(FINISH_TOOL_NAME)],
+            Some(&SessionOptions::with_state(state.clone())),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(res.status, "completed");
+        assert_eq!(res.final_text, "# Report");
+        assert!(!res.final_text.contains("internal thinking"));
+        let _ = std::fs::remove_dir_all(state.root());
+    }
+
+    #[tokio::test]
+    async fn connect_error_retries_and_recovers() {
+        struct FlakyConnectEngine {
+            calls: std::sync::atomic::AtomicUsize,
+        }
+
+        #[async_trait]
+        impl ChatEngine for FlakyConnectEngine {
+            async fn chat(
+                &self,
+                _messages: &[Message],
+                _tools: &[ToolSchema],
+                _stream: bool,
+                _effort: Option<&str>,
+            ) -> Result<Completion, crate::engine::EngineError> {
+                unreachable!("chat_with_options should be used")
+            }
+
+            async fn chat_with_options(
+                &self,
+                _messages: &[Message],
+                _tools: &[ToolSchema],
+                _stream: bool,
+                _effort: Option<&str>,
+                _options: crate::engine::ChatOptions,
+            ) -> Result<Completion, crate::engine::EngineError> {
+                let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n < 2 {
+                    Err(synthetic_connect_error().await)
+                } else {
+                    Ok(comp("recovered after connect retry", vec![], None))
+                }
+            }
+        }
+
+        let (state, _guard) = tmp_state();
+        let logger = EventLogger::new(&state, "sess_conn_recover");
+        let engine = Arc::new(FlakyConnectEngine {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let engine_handle: Arc<dyn ChatEngine> = engine.clone();
+        let executor = MockExecutor {
+            results: tokio::sync::Mutex::new(VecDeque::new()),
+        };
+
+        let res = run_session(
+            &engine_handle,
+            &executor,
+            &logger,
+            "sys",
+            "work",
+            &[],
+            Some(&SessionOptions::with_state(state.clone())),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(res.status, "completed");
+        assert_eq!(res.final_text, "recovered after connect retry");
+        assert_eq!(engine.calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+        let _ = std::fs::remove_dir_all(state.root());
+    }
+
+    #[tokio::test]
+    async fn connect_error_exhausts_after_two_retries() {
+        struct AlwaysConnectFailEngine {
+            calls: std::sync::atomic::AtomicUsize,
+        }
+
+        #[async_trait]
+        impl ChatEngine for AlwaysConnectFailEngine {
+            async fn chat(
+                &self,
+                _messages: &[Message],
+                _tools: &[ToolSchema],
+                _stream: bool,
+                _effort: Option<&str>,
+            ) -> Result<Completion, crate::engine::EngineError> {
+                unreachable!("chat_with_options should be used")
+            }
+
+            async fn chat_with_options(
+                &self,
+                _messages: &[Message],
+                _tools: &[ToolSchema],
+                _stream: bool,
+                _effort: Option<&str>,
+                _options: crate::engine::ChatOptions,
+            ) -> Result<Completion, crate::engine::EngineError> {
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Err(synthetic_connect_error().await)
+            }
+        }
+
+        let (state, _guard) = tmp_state();
+        let logger = EventLogger::new(&state, "sess_conn_exhaust");
+        let engine = Arc::new(AlwaysConnectFailEngine {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let engine_handle: Arc<dyn ChatEngine> = engine.clone();
+        let executor = MockExecutor {
+            results: tokio::sync::Mutex::new(VecDeque::new()),
+        };
+
+        let err = run_session(
+            &engine_handle,
+            &executor,
+            &logger,
+            "sys",
+            "work",
+            &[],
+            Some(&SessionOptions::with_state(state.clone())),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(
+            matches!(
+                err,
+                RunnerError::Engine(crate::engine::EngineError::Connect { .. })
+            ),
+            "expected Connect error, got {err:?}"
+        );
+        assert_eq!(engine.calls.load(std::sync::atomic::Ordering::SeqCst), 3);
         let _ = std::fs::remove_dir_all(state.root());
     }
 }
