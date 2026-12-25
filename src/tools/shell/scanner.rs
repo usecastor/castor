@@ -529,10 +529,22 @@ fn split_segments(cmd: &str) -> Vec<String> {
     let mut cur = String::new();
     let mut paren_depth: usize = 0;
     let mut brace_depth: usize = 0;
-    // Literal spans (single-quoted strings, quoted-heredoc bodies) are copied
-    // through verbatim: their contents never split, delimit, or terminate a
-    // segment. Only scanner-visible text is walked for separators.
+    // Literal spans (single-quoted strings, quoted-heredoc bodies) and
+    // double-quoted spans are copied through verbatim: their contents never
+    // split, delimit, or terminate a segment. Only scanner-visible bare text
+    // is walked for separators.
     for (span, kind) in split_scannable(cmd) {
+        if kind == 1 {
+            // Double-quoted text is argument data, never segment structure:
+            // `|`, `;`, `&`, and newlines inside `"..."` are literal bytes
+            // (e.g. `grep -E "nvcc|cargo|cmd.exe"`). Preserve the span
+            // verbatim (quotes included) so `tokenize` keeps it as one word,
+            // wrapper unwrapping sees the payload intact, and
+            // `analyze_substitutions` still inspects live `$(...)` and
+            // backticks inside it.
+            cur.push_str(&span);
+            continue;
+        }
         if kind == 2 {
             // A quoted literal is argument data, never segment structure:
             // carry it through verbatim (quotes included) so argument-position
@@ -1240,13 +1252,18 @@ fn unwrap_shell(tokens: &[String], start: usize, name: &str) -> WrapperUnwrap {
 }
 
 /// `cmd`-family switch style: `/c` / `/k` introduce the command and every
-/// remaining token is its text.
+/// remaining token is its text. MSYS2 / Git Bash escapes Windows switches
+/// with a doubled leading slash (`//c`, `//k`) to suppress POSIX path
+/// conversion; normalizing `//c` / `//k` to `/c` / `/k` lets the wrapped
+/// command be inspected recursively (dangerous inner commands, empty
+/// payloads, and malformed switches such as `///c` stay blocked).
 fn unwrap_cmd(tokens: &[String], start: usize) -> WrapperUnwrap {
     let mut j = start + 1;
     while j < tokens.len() {
         let tok = &tokens[j];
         let lower = tok.to_ascii_lowercase();
-        if matches!(lower.strip_prefix('/'), Some("c") | Some("k")) && !lower.contains(':') {
+        let switch = lower.strip_prefix("//").or_else(|| lower.strip_prefix('/'));
+        if matches!(switch, Some("c" | "k")) && !lower.contains(':') {
             return if j + 1 < tokens.len() {
                 WrapperUnwrap::Inner(j + 1, tokens.len())
             } else {
@@ -1994,6 +2011,66 @@ mod tests {
         // no `-c` payload keeps failing closed.
         assert!(matches!(
             check("bash script.sh", SandboxLevel::Standard),
+            Err(ShellPolicyError::ProhibitedPattern(_))
+        ));
+    }
+
+    // -- Double-quoted regex pipes and MSYS2 `cmd //c` -----------------------
+
+    #[test]
+    fn double_quoted_pipe_alternation_with_cmd_exe_is_allowed() {
+        let cmd = r#"MSYS_NO_PATHCONV=1 tasklist 2>&1 | grep -i -E "nvcc|cargo|rustc|cmd.exe|cl.exe" | head -n 20; echo done"#;
+        assert!(
+            check(cmd, SandboxLevel::Standard).is_ok(),
+            "quoted grep alternation must not split into a cmd.exe segment"
+        );
+    }
+
+    #[test]
+    fn double_quoted_wrapper_and_substitution_payloads_stay_blocked() {
+        assert!(matches!(
+            check(r#"bash -c "rm -rf /; echo hi""#, SandboxLevel::Standard),
+            Err(ShellPolicyError::ProtectedRoot(_, _))
+        ));
+        assert!(matches!(
+            check(r#"echo "$(echo a | rm -rf /)""#, SandboxLevel::Standard),
+            Err(ShellPolicyError::ProtectedRoot(_, _))
+        ));
+        assert!(matches!(
+            check(r#"sh -c "rm -rf /""#, SandboxLevel::Standard),
+            Err(ShellPolicyError::ProtectedRoot(_, _))
+        ));
+    }
+
+    #[test]
+    fn msys_double_slash_cmd_switch_unwraps_safely() {
+        let ok_cmd = "cmd //c ci_verify.bat cargo check --release --offline > /tmp/release_check.log 2>&1; echo done";
+        assert!(
+            check(ok_cmd, SandboxLevel::Standard).is_ok(),
+            "MSYS2 cmd //c should unwrap and inspect the inner command"
+        );
+        assert!(matches!(
+            check("cmd /c rm -rf /", SandboxLevel::Standard),
+            Err(ShellPolicyError::ProtectedRoot(_, _))
+        ));
+        assert!(matches!(
+            check("cmd //c rm -rf /", SandboxLevel::Standard),
+            Err(ShellPolicyError::ProtectedRoot(_, _))
+        ));
+        assert!(matches!(
+            check(r"cmd //c del /s /q C:\", SandboxLevel::Standard),
+            Err(ShellPolicyError::ProtectedRoot(_, _))
+        ));
+        assert!(matches!(
+            check(r#"cmd //c "del /s /q C:\""#, SandboxLevel::Standard),
+            Err(ShellPolicyError::ProtectedRoot(_, _))
+        ));
+        assert!(matches!(
+            check("cmd //c", SandboxLevel::Standard),
+            Err(ShellPolicyError::ProhibitedPattern(_))
+        ));
+        assert!(matches!(
+            check("cmd ///c echo hi", SandboxLevel::Standard),
             Err(ShellPolicyError::ProhibitedPattern(_))
         ));
     }
