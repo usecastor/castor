@@ -4520,4 +4520,57 @@ fn main() {
 
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn global_skills_dir_allows_read_and_denies_write_edit_and_outside() {
+        let (ws, _ws_guard) = test_root("global_skills_fs_ws");
+        let (home, _home_guard) = test_root("global_skills_fs_home");
+        let (outside, _out_guard) = test_root("global_skills_fs_outside");
+        let skill_dir = home.join(".agents").join("skills").join("icm-architect");
+        fs::create_dir_all(&skill_dir).unwrap();
+        let skill_file = skill_dir.join("SKILL.md");
+        let outside_file = outside.join("secret.txt");
+        fs::write(
+            &skill_file,
+            "---\nname: icm-architect\ndescription: test\n---\nhello skill\n",
+        )
+        .unwrap();
+        fs::write(&outside_file, "secret\n").unwrap();
+
+        let policy = SandboxPolicy::for_workspace_with_config_and_home(
+            &ws,
+            None,
+            &crate::config::SandboxConfig::default(),
+            Some(&home),
+        );
+        let ex = FsExecutor::with_policy(policy);
+        let skill_path = skill_file.to_string_lossy();
+
+        let content = ex.read_file(&skill_path, 1, None).unwrap();
+        assert!(content.contains("hello skill"), "{content}");
+
+        let write_err = ex
+            .write_file(&skill_path, "overwritten\n", true)
+            .unwrap_err();
+        assert!(
+            write_err.to_string().contains("PathEscapeError"),
+            "{write_err}"
+        );
+
+        let edit_err = ex
+            .edit_file(&skill_path, "hello skill", "tampered", false)
+            .unwrap_err();
+        assert!(
+            edit_err.to_string().contains("PathEscapeError"),
+            "{edit_err}"
+        );
+
+        let outside_err = ex
+            .read_file(&outside_file.to_string_lossy(), 1, None)
+            .unwrap_err();
+        assert!(
+            outside_err.to_string().contains("PathEscapeError"),
+            "{outside_err}"
+        );
+    }
 }

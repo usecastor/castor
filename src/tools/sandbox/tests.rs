@@ -1606,3 +1606,68 @@ fn cap_anchored_write_refuses_path_outside_root() {
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     assert!(!outside.exists());
 }
+
+#[test]
+fn policy_global_skills_dir_is_read_only() {
+    let ws_guard = crate::platform::TempDirGuard::new("castor_sandbox_global_skills_ws");
+    let home_guard = crate::platform::TempDirGuard::new("castor_sandbox_global_skills_home");
+    let outside_guard = crate::platform::TempDirGuard::new("castor_sandbox_global_skills_out");
+    let ws = ws_guard.path().to_path_buf();
+    let home = home_guard.path().to_path_buf();
+    let outside = outside_guard.path().to_path_buf();
+    let skill_dir = home.join(".agents").join("skills").join("icm-architect");
+    let other_agents_dir = home.join(".agents").join("other");
+    fs::create_dir_all(&skill_dir).unwrap();
+    fs::create_dir_all(&other_agents_dir).unwrap();
+    let skill_file = skill_dir.join("SKILL.md");
+    let sibling_file = home.join("secret.txt");
+    let other_agents_file = other_agents_dir.join("notes.txt");
+    let outside_file = outside.join("outside.txt");
+    fs::write(&skill_file, "---\nname: icm-architect\n---\n").unwrap();
+    fs::write(&sibling_file, "nope\n").unwrap();
+    fs::write(&other_agents_file, "nope\n").unwrap();
+    fs::write(&outside_file, "nope\n").unwrap();
+
+    let policy = SandboxPolicy::for_workspace_with_config_and_home(
+        &ws,
+        None,
+        &SandboxConfig::default(),
+        Some(&home),
+    );
+    let resolved = policy.resolve(&skill_file.to_string_lossy()).unwrap();
+    assert_eq!(resolved.class, AccessClass::ReadOnly);
+    assert!(resolved.permits_read());
+    assert!(!resolved.permits_write());
+
+    for denied in [&sibling_file, &other_agents_file, &outside_file] {
+        let err = policy.resolve(&denied.to_string_lossy()).unwrap_err();
+        assert!(
+            matches!(err, SandboxError::PathEscape(_)),
+            "expected PathEscape for {}, got {err}",
+            denied.display()
+        );
+    }
+
+    // Strict mode skips ~/.agents/skills, matching state_dir.
+    let strict_cfg = SandboxConfig {
+        level: crate::config::SandboxLevel::Strict,
+        ..SandboxConfig::default()
+    };
+    let strict_policy =
+        SandboxPolicy::for_workspace_with_config_and_home(&ws, None, &strict_cfg, Some(&home));
+    let err = strict_policy
+        .resolve(&skill_file.to_string_lossy())
+        .unwrap_err();
+    assert!(matches!(err, SandboxError::PathEscape(_)), "{err}");
+
+    // When ~/.agents/skills does not exist, policy construction still works.
+    let empty_home_guard =
+        crate::platform::TempDirGuard::new("castor_sandbox_global_skills_missing");
+    let missing_policy = SandboxPolicy::for_workspace_with_config_and_home(
+        &ws,
+        None,
+        &SandboxConfig::default(),
+        Some(empty_home_guard.path()),
+    );
+    assert!(missing_policy.resolve("src").is_ok());
+}

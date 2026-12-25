@@ -241,9 +241,11 @@ impl SandboxPolicy {
     /// - **write roots**: the canonicalized `workspace_root` plus every
     ///   `sandbox_extra_write_paths` entry that exists
     /// - **read roots**: the canonicalized `workspace_root`, the optional
-    ///   `state_dir` (`~/.castor`, absent under `strict`), every existing
-    ///   `sandbox_extra_read_paths` entry, and (Linux only) the system
-    ///   library roots `/usr`, `/bin`, `/lib` (`/etc` is never a read root)
+    ///   `state_dir` (`~/.castor`, absent under `strict`), the global skills
+    ///   directory `~/.agents/skills` when it exists (read-only, absent under
+    ///   `strict`), every existing `sandbox_extra_read_paths` entry, and
+    ///   (Linux only) the system library roots `/usr`, `/bin`, `/lib` (`/etc`
+    ///   is never a read root)
     ///
     /// The global `std::env::temp_dir()` is deliberately NOT a root: tool
     /// and child temp files live under `<workspace>/.scratch/tmp` (see
@@ -270,6 +272,18 @@ impl SandboxPolicy {
         state_dir: Option<&Path>,
         cfg: &SandboxConfig,
     ) -> Self {
+        Self::for_workspace_with_config_and_home(root, state_dir, cfg, path::home_dir().as_deref())
+    }
+
+    /// Testable core of [`Self::for_workspace_with_config`] accepting an
+    /// explicit home directory so tests do not mutate process environment
+    /// variables.
+    pub(crate) fn for_workspace_with_config_and_home(
+        root: &Path,
+        state_dir: Option<&Path>,
+        cfg: &SandboxConfig,
+        home: Option<&Path>,
+    ) -> Self {
         // Single canonical resolution of the workspace root (and, if supplied,
         // the state dir) so every root this policy holds is a true canonical
         // path, never a symlink or differently-cased spelling.
@@ -286,6 +300,16 @@ impl SandboxPolicy {
         // without it entirely.
         if let (Some(sd), false) = (state_dir, cfg.level == crate::config::SandboxLevel::Strict) {
             read_roots.push(path::canonical_or_self(sd));
+        }
+        // Global agentskills directory (`~/.agents/skills`), read-only when it
+        // exists on disk so `read_file` can inspect discovered skills without
+        // granting write access. Skipped under `strict` (matching `state_dir`).
+        if cfg.level != crate::config::SandboxLevel::Strict
+            && let Some(skills_dir) = home
+                .map(|h| h.join(".agents").join("skills"))
+                .filter(|p| p.is_dir())
+        {
+            read_roots.push(path::canonical_or_self(&skills_dir));
         }
         for p in &cfg.extra_read_paths {
             let candidate = PathBuf::from(p);
