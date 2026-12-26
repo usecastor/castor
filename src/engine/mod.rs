@@ -6,7 +6,7 @@ pub mod provider;
 pub mod sanitize;
 pub mod tls;
 
-pub use backend::EngineProfile;
+pub use backend::{EngineHealth, EngineProfile, effective_hard_ceiling, max_slots_from_json};
 pub use lifecycle::{EngineLifecycle, LifecycleError, foreign_command_hint};
 pub use provider::{
     ChatOptions, Completion, EngineClient, EngineError, EngineTiming, Message, Metrics,
@@ -32,6 +32,7 @@ pub(crate) fn test_config() -> crate::config::Config {
         stop_command_linux: None,
         stop_command_macos: None,
         max_context: None,
+        max_slots: None,
         reasoning_effort: "high".to_string(),
         ports: crate::config::Ports::default(),
         max_concurrent_tasks: 1,
@@ -70,6 +71,8 @@ pub(crate) fn test_config() -> crate::config::Config {
         sandbox_extra_write_paths: Vec::new(),
         sandbox_env_passthrough: Vec::new(),
         sandbox_fail_closed: None,
+        active_profile: None,
+        profiles: Default::default(),
         state_dir: std::path::PathBuf::from("/tmp/castor-test"),
     }
 }

@@ -96,6 +96,44 @@ pub(crate) fn session_messages_path(state: &StateDir, session_id: &str) -> PathB
     state.sessions().join(session_id).join("messages.json")
 }
 
+/// Path of the frozen system prompt for a session:
+/// `<state>/sessions/<id>/system_prompt.txt`.
+pub(crate) fn session_system_prompt_path(state: &StateDir, session_id: &str) -> PathBuf {
+    state.sessions().join(session_id).join("system_prompt.txt")
+}
+
+/// Load the frozen system prompt persisted on turn 1 of a new session.
+/// `None` when no prompt was persisted (or it was empty), so callers fall
+/// back to the freshly rendered prompt and persist it.
+pub(crate) fn load_system_prompt(state: &StateDir, session_id: &str) -> Option<String> {
+    let text = fs::read_to_string(session_system_prompt_path(state, session_id)).ok()?;
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+/// Persist the rendered system prompt for a session, writing only when no
+/// frozen prompt exists yet so a warm resume can never overwrite the
+/// turn-1 bytes that anchor the KV prefix. Atomic (temp + rename) via the
+/// shared fs helper, mirroring [`write_persisted`].
+pub(crate) fn save_system_prompt(state: &StateDir, session_id: &str, prompt: &str) {
+    let path = session_system_prompt_path(state, session_id);
+    if path.exists() {
+        return;
+    }
+    if let Some(parent) = path.parent()
+        && let Err(e) = fs::create_dir_all(parent)
+    {
+        warn!(session = %session_id, "failed to create session dir for system prompt: {e}");
+        return;
+    }
+    if let Err(e) = crate::tools::fs::atomic_write(&path, prompt) {
+        warn!(session = %session_id, "failed to persist system prompt: {e}");
+    }
+}
+
 /// Serialize the persistable message history (system messages dropped).
 pub(crate) fn prepare_persisted(messages: &[Message]) -> Vec<PersistedMessage> {
     messages
@@ -729,6 +767,18 @@ mod tests {
             name: name.into(),
             arguments: args.into(),
         }
+    }
+
+    #[test]
+    fn frozen_system_prompt_round_trips_and_is_never_overwritten() {
+        let (state, _guard) = tmp_state();
+        assert_eq!(load_system_prompt(&state, "frozen"), None);
+        save_system_prompt(&state, "frozen", "SYS-V1");
+        assert_eq!(load_system_prompt(&state, "frozen").as_deref(), Some("SYS-V1"));
+        // A later render (directory/skill edits) must never replace the
+        // turn-1 bytes anchoring the KV prefix.
+        save_system_prompt(&state, "frozen", "SYS-V2-CHANGED");
+        assert_eq!(load_system_prompt(&state, "frozen").as_deref(), Some("SYS-V1"));
     }
 
     #[test]

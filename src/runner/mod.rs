@@ -46,6 +46,14 @@ pub trait ToolExecutor: Send + Sync {
     fn active_background_jobs(&self) -> Vec<(String, String)> {
         Vec::new()
     }
+
+    /// Drain exited background jobs that have not yet been proactively
+    /// reported to the model, marking each returned job reported so it is
+    /// delivered exactly once. Executors without background jobs return an
+    /// empty vector.
+    fn take_completed_job_notices(&self) -> Vec<crate::tools::shell::jobs::CompletedJobNotice> {
+        Vec::new()
+    }
 }
 
 /// The result of a tool execution.
@@ -264,6 +272,11 @@ pub struct SessionOptions {
     /// `compaction_watermark * tail_share`; otherwise the compaction
     /// degrades to a fresh full-history checkpoint call.
     pub compaction_tail_share: f32,
+    /// Task-record id for turn telemetry (AIMD / prompt-token recording).
+    /// `None` disables the telemetry hooks (direct `run_session` callers).
+    pub task_id: Option<String>,
+    /// Configured concurrency cap for AIMD adjustment; `0` disables AIMD.
+    pub max_concurrent_tasks: usize,
 }
 
 impl SessionOptions {
@@ -283,6 +296,8 @@ impl SessionOptions {
             bash_bg_finish_nudges: 3,
             compaction_precompute_lead_tokens: 60_000,
             compaction_tail_share: 0.4,
+            task_id: None,
+            max_concurrent_tasks: 0,
         }
     }
 

@@ -75,9 +75,15 @@ Castor exposes exactly three tools over stdio:
 
 | Tool | Role |
 |---|---|
-| `castor_coworker` | Dispatch a bounded slice of work to the local coworker: read, write, edit, search, run commands, run tests. |
-| `castor_task` | Control background tasks with six actions (`status`, `list`, `stats`, `cancel`, `cancel_all`, `kill`). Waiting is HTTP long-poll only (`curl ... /task/{id}/wait?timeout_s=3600`). Every completed task returns a deterministic receipt: git diff, command ledger, and diagnostics. |
-| `castor_server` | Manage the serving engine lifecycle: `status`, `start`, `stop`. |
+| `castor_coworker` | Dispatch one bounded slice, or a batch of 1..=8 slices, to the local coworker: read, write, edit, search, run commands, run tests. Dispatch spawns-and-detaches and returns one HTTP long-poll command (`/task/{id}/wait` for one task, `/tasks/wait` for a batch). |
+| `castor_task` | Control background tasks with six actions (`status`, `list`, `stats`, `cancel`, `cancel_all`, `kill`). There is no wait action — waiting is HTTP long-poll only. Every completed task returns a deterministic receipt: git diff, command ledger, and diagnostics. |
+| `castor_server` | Manage the serving engine lifecycle with seven actions: `status`, `start`, `stop`, `restart`, `profiles`, `switch_profile`, `set_concurrency`. |
+
+Profiles are engine-agnostic data — launch/stop command, model,
+`max_context`, `max_slots`, `base_url`, description — over any
+OpenAI-compatible engine. Discover profiles with `profiles` / `status`;
+never assume a profile, model, or engine name. The CLI mirrors these
+surfaces: `server`, `tasks`, `concurrency`, and `doctor`.
 
 The coworker is a ten-tool agent under OS-native confinement:
 
@@ -105,7 +111,10 @@ Writes from `write_file` and `edit_file` pass an AST syntax gate before they rea
 | `castor status` | status / long-poll HTTP server (singleton) |
 | `castor wait <task-id>` | long-poll a background task to completion |
 | `castor trace` | interactive trace viewer on port 18022 |
-| `castor server <status\|start\|stop>` | engine lifecycle |
+| `castor server <status\|start\|stop\|restart\|profiles\|profile>` | engine lifecycle and profile switching |
+| `castor concurrency [N]` | inspect or update the concurrency cap (config cap, engine slots, AIMD cwnd) |
+| `castor tasks <list\|status\|cancel\|cancel-all\|kill>` | inspect or control background tasks |
+| `castor doctor` | one-shot health check of engine, status server, profile, and state |
 | `castor config [get\|set\|unset]` | print or modify the effective config |
 | `castor install --client <name>` | register with detected MCP clients |
 | `castor contracts --check` | audit the contract registry; fail on drift |
@@ -118,6 +127,8 @@ Config precedence is env > `~/.castor/config.json` > defaults; the file is stric
 
 ## Documentation
 
+- [AGENTS.md](AGENTS.md): engineering invariants and L0 routing.
+- [CONTEXT.md](CONTEXT.md): present-state crate overview.
 - [usecastor.dev](https://usecastor.dev) and the benchmark write-up at [usecastor.dev/proof](https://usecastor.dev/proof/)
 - [SECURITY.md](https://github.com/usecastor/castor/blob/main/SECURITY.md): containment model, sandbox knobs, vulnerability reporting
 - [CONTRIBUTING.md](https://github.com/usecastor/castor/blob/main/CONTRIBUTING.md): development workflow, CLA, and PR requirements

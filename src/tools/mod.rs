@@ -58,6 +58,29 @@ pub fn clamp_bash_timeout_ms(ms: u64) -> u64 {
     ms.clamp(BASH_TIMEOUT_MS_MIN, BASH_TIMEOUT_MS_MAX)
 }
 
+/// Canonicalize a dot-prefixed builtin tool name: when the name contains `.`
+/// and its last segment is a known builtin, return the bare builtin name
+/// (e.g. `bash.bash` / `ns.bash` -> `bash`, `read_file.read_file` ->
+/// `read_file`). Unknown or MCP-extension names (last segment not a builtin)
+/// and bare names pass through untouched.
+pub fn canonicalize_tool_name(name: &str) -> String {
+    if !name.contains('.') {
+        return name.to_string();
+    }
+    let Some(last) = name.rsplit('.').next() else {
+        return name.to_string();
+    };
+    if matches!(
+        last,
+        "read_file" | "write_file" | "edit_file" | "list_dir" | "search_code" | "bash"
+            | "job" | "web" | "execute" | "finish"
+    ) {
+        last.to_string()
+    } else {
+        name.to_string()
+    }
+}
+
 /// The explicit termination tool name.
 ///
 /// `finish` is a *control-flow* tool, not a workspace tool: the session runner
@@ -69,6 +92,36 @@ pub fn clamp_bash_timeout_ms(ms: u64) -> u64 {
 /// [`crate::runner::session`]; this constant is the single source of truth for
 /// its name so the schema, the session loop, and the salvage pass all agree.
 pub const FINISH_TOOL_NAME: &str = "finish";
+
+/// Whether a tool name is permitted under a `read_only` dispatch. The
+/// allowed set is exactly `read_file`, `list_dir`, `search_code`, `web`
+/// (plus its `web_search`/`web_fetch` aliases), `finish`, `execute`, and
+/// `bash` (whose command must additionally classify as read-only).
+pub fn is_read_only_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "read_file" | "list_dir" | "search_code" | "web" | "web_search" | "web_fetch" | FINISH_TOOL_NAME | codemode::TOOL_NAME | "bash"
+    )
+}
+
+/// Typed rejection for a non-read-only tool under a `read_only` dispatch.
+pub fn read_only_tool_error(name: &str) -> ToolError {
+    ToolError::Execute {
+        name: name.to_string(),
+        message: format!(
+            "read_only: tool '{name}' is not permitted in a read-only dispatch; allowed tools are read_file, list_dir, search_code, web, finish, execute, and read-only bash"
+        ),
+    }
+}
+
+/// Typed rejection for a mutating / background `bash` command under a
+/// `read_only` dispatch.
+pub fn read_only_bash_error(command: &str, reason: &str) -> ToolError {
+    ToolError::Execute {
+        name: "bash".to_string(),
+        message: format!("read_only: bash command '{command}' rejected ({reason}); only read-only bash commands are permitted"),
+    }
+}
 
 /// The aggregate tool executor providing all built-in capabilities and extensions.
 pub struct CompositeExecutor {
@@ -99,6 +152,9 @@ pub struct CompositeExecutor {
     /// The sandbox knobs every child spawn (shell, codemode) scrubs its
     /// environment with (config `sandbox_*` keys).
     sandbox_cfg: SandboxConfig,
+    /// Read-only dispatch: restrict to `read_file`, `list_dir`,
+    /// `search_code`, `web`, `finish`, and read-only `bash` commands.
+    read_only: bool,
 }
 
 impl CompositeExecutor {
@@ -164,6 +220,7 @@ impl CompositeExecutor {
             bash_timeout_ms,
             bash_bg_promote_on_timeout,
             sandbox_cfg,
+            read_only: false,
         })
     }
 
@@ -198,6 +255,21 @@ impl CompositeExecutor {
             .unwrap_or_else(|| self.workspace_root.clone())
     }
 
+    /// Enable read-only mode: native dispatch and Code Mode `execute`
+    /// proxies are restricted to read-only tools (see
+    /// [`is_read_only_tool`]); `bash` is limited to commands classified
+    /// read-only by [`shell::readonly::is_read_only_bash_command`].
+    pub fn with_read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
+        self.codemode = self.codemode.with_read_only(read_only);
+        self
+    }
+
+    /// Whether this executor is in read-only mode.
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
     /// Set an explicit WebClient (useful for testing with mock base URLs).
     pub fn with_web_client(mut self, web: WebClient) -> Self {
         self.web = web;
@@ -230,6 +302,9 @@ impl CompositeExecutor {
             .filter(|_| !self.web_search_advertised())
         {
             schemas[i] = web_tool_schema(false);
+        }
+        if self.read_only {
+            schemas.retain(|s| matches!(s.name.as_str(), "read_file" | "list_dir" | "search_code" | "web" | "bash" | codemode::TOOL_NAME | FINISH_TOOL_NAME));
         }
         if let Some(ref ext) = self.extensions {
             let mut ext_schemas = ext.tool_schemas();
@@ -269,6 +344,12 @@ impl CompositeExecutor {
         self.jobs.active_jobs()
     }
 
+    /// Drain exited background jobs not yet proactively reported, marking
+    /// each reported so it is delivered exactly once.
+    pub fn take_completed_job_notices(&self) -> Vec<shell::jobs::CompletedJobNotice> {
+        self.jobs.take_newly_completed()
+    }
+
     /// `job_output`: read a background job's captured stdout/stderr from an
     /// incremental cursor, optionally waiting up to `wait_ms` for exit.
     async fn job_output(&self, args: &Value) -> Result<ToolOutcome, ToolError> {
@@ -279,8 +360,9 @@ impl CompositeExecutor {
         })?;
         let wait_ms = args.get("wait_ms").and_then(|v| v.as_u64()).unwrap_or(0);
         // Clamp the wait to the tool layer's own ceiling: a caller-supplied
-        // duration can never park a tool call beyond one minute.
-        let wait_ms = wait_ms.min(60_000);
+        // duration can never park a tool call beyond 15 seconds (the
+        // event-driven `Notify` wakeup returns as soon as the job exits).
+        let wait_ms = wait_ms.min(15_000);
         if wait_ms > 0 {
             job.wait_exit(Duration::from_millis(wait_ms)).await;
         }
@@ -593,12 +675,13 @@ pub fn builtin_tool_schemas() -> Vec<ToolSchema> {
                     "replace_all": { "type": "boolean", "description": "Replace all occurrences if true (default: false)" },
                     "edits": {
                         "type": "array",
-                        "description": "Optional batch form: an array of {old_string, new_string} objects applied atomically (all targets must match uniquely; no write happens unless every edit applies). Takes precedence over the single-edit old_string/new_string form when present. Each item must carry an explicit new_string (\"\" is an intentional deletion); unknown keys are rejected.",
+                        "description": "Optional batch form: an array of {old_string, new_string, replace_all?} objects applied atomically (targets must match uniquely unless an item sets replace_all: true; no write happens unless every edit applies). Takes precedence over the single-edit old_string/new_string form when present. Each item must carry an explicit new_string (\"\" is an intentional deletion); unknown keys are rejected.",
                         "items": {
                             "type": "object",
                             "properties": {
                                 "old_string": { "type": "string" },
-                                "new_string": { "type": "string" }
+                                "new_string": { "type": "string" },
+                                "replace_all": { "type": "boolean", "description": "Replace all occurrences of this item's old_string if true (default: false)" }
                             },
                             "required": ["old_string", "new_string"]
                         }
@@ -655,7 +738,7 @@ pub fn builtin_tool_schemas() -> Vec<ToolSchema> {
                 "properties": {
                     "job_id": { "type": "string", "description": "Job id returned by bash (run_in_background or timeout promotion). Omit to list live jobs." },
                     "kill": { "type": "boolean", "description": "With job_id: terminate the job's entire process tree instead of reading output (default: false)" },
-                    "wait_ms": { "type": "integer", "description": "Wait up to this many milliseconds for the job to exit before reading (default: 0; clamped to 60000)" },
+                    "wait_ms": { "type": "integer", "description": "Wait up to this many milliseconds for the job to exit before reading (default: 0; clamped to 15000)" },
                     "tail_lines": { "type": "integer", "description": "Keep only the last N lines per stream (default: 80; 0 omits stream bodies)" }
                 }
             }),
@@ -692,11 +775,37 @@ impl ToolExecutor for CompositeExecutor {
         self.jobs.active_jobs()
     }
 
+    fn take_completed_job_notices(&self) -> Vec<shell::jobs::CompletedJobNotice> {
+        self.jobs.take_newly_completed()
+    }
+
     async fn execute(&self, name: &str, args_json: &str) -> Result<ToolOutcome, ToolError> {
+        // Defensive canonicalization at the dispatch entry: a dot-prefixed
+        // builtin (`bash.bash`, `tools.read_file`) routes to the bare builtin.
+        let canonical_name = canonicalize_tool_name(name);
+        let name = canonical_name.as_str();
         let args: Value = serde_json::from_str(args_json).map_err(|e| ToolError::Execute {
             name: name.to_string(),
             message: format!("invalid JSON args: {e}"),
         })?;
+
+        if self.read_only {
+            match name {
+                "bash" => {
+                    let Some(cmd) = args.get("command").and_then(Value::as_str) else {
+                        return Err(read_only_tool_error(name));
+                    };
+                    if args.get("run_in_background").and_then(Value::as_bool).unwrap_or(false) {
+                        return Err(read_only_bash_error(cmd, "run_in_background is not read-only"));
+                    }
+                    if !shell::readonly::is_read_only_bash_command(cmd) {
+                        return Err(read_only_bash_error(cmd, "command is not classified read-only"));
+                    }
+                }
+                _ if !is_read_only_tool(name) => return Err(read_only_tool_error(name)),
+                _ => {}
+            }
+        }
 
         match name {
             // Filesystem tools
@@ -994,6 +1103,104 @@ mod tests {
     fn temp_workspace() -> (PathBuf, crate::platform::TempDirGuard) {
         let guard = crate::platform::TempDirGuard::new("castor_tools_test");
         (guard.path().to_path_buf(), guard)
+    }
+
+    #[test]
+    fn canonicalize_tool_name_maps_dotted_builtins_only() {
+        assert_eq!(canonicalize_tool_name("bash.bash"), "bash");
+        assert_eq!(canonicalize_tool_name("read_file.read_file"), "read_file");
+        assert_eq!(canonicalize_tool_name("ns.bash"), "bash");
+        assert_eq!(canonicalize_tool_name("tools.bash"), "bash");
+        assert_eq!(canonicalize_tool_name("a.b.c.finish"), "finish");
+        assert_eq!(canonicalize_tool_name("bash"), "bash");
+        // Unknown / MCP-extension names pass through untouched.
+        assert_eq!(canonicalize_tool_name("ns.custom_tool"), "ns.custom_tool");
+        assert_eq!(canonicalize_tool_name("mcp.other.bash_alias"), "mcp.other.bash_alias");
+    }
+
+    #[tokio::test]
+    async fn dotted_builtin_names_dispatch_to_bare_builtin() {
+        let (ws, _guard) = temp_workspace();
+        std::fs::write(ws.join("a.txt"), "dotted-ok").unwrap();
+        let exec = CompositeExecutor::new(&ws, None).unwrap();
+        let out = exec
+            .execute(
+                "read_file.read_file",
+                &json!({"path": ws.join("a.txt").to_string_lossy()}).to_string(),
+            )
+            .await
+            .unwrap();
+        assert!(out.text.contains("dotted-ok"), "{}", out.text);
+        let out = exec
+            .execute("bash.bash", &json!({"command": "echo dotted-bash"}).to_string())
+            .await
+            .unwrap();
+        assert!(out.text.contains("dotted-bash"), "{}", out.text);
+    }
+
+    #[tokio::test]
+    async fn job_wait_ms_clamps_to_15000() {
+        let (ws, _guard) = temp_workspace();
+        let exec = CompositeExecutor::new(&ws, None).unwrap();
+        let job = shell::jobs::spawn_background(
+            &exec.jobs,
+            "sleep 300",
+            &ws,
+            &crate::config::SandboxConfig::default(),
+        )
+        .await
+        .unwrap();
+        let started = std::time::Instant::now();
+        let out = exec
+            .execute(
+                "job",
+                &json!({"job_id": job.id(), "wait_ms": 60_000}).to_string(),
+            )
+            .await
+            .unwrap();
+        // wait_ms clamps to 15s (not 60s); a 300s sleeper is still running.
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "clamped wait must not park for a minute: {:?}",
+            started.elapsed()
+        );
+        assert!(out.text.contains("running"), "{}", out.text);
+        job.kill();
+    }
+
+    #[test]
+    fn read_only_tool_allowlist_is_exact() {
+        for ok in ["read_file", "list_dir", "search_code", "web", "web_search", "web_fetch", "finish", "execute", "bash"] {
+            assert!(is_read_only_tool(ok), "{ok} must be read-only allowed");
+        }
+        for bad in ["write_file", "edit_file", "job", "job_kill", "ast_search", "ast_replace", "unknown_tool"] {
+            assert!(!is_read_only_tool(bad), "{bad} must be rejected in read_only mode");
+        }
+    }
+
+    #[tokio::test]
+    async fn read_only_executor_rejects_writes_and_mutating_bash() {
+        let (ws, _guard) = temp_workspace();
+        std::fs::write(ws.join("a.txt"), "hello").unwrap();
+        let exec = CompositeExecutor::new(&ws, None).unwrap().with_read_only(true);
+        assert!(exec.is_read_only());
+        let names: Vec<_> = exec.tool_schemas().iter().map(|s| s.name.clone()).collect();
+        assert!(names.contains(&"read_file".to_string()));
+        assert!(!names.contains(&"write_file".to_string()));
+        assert!(!names.contains(&"job".to_string()));
+        let ok = exec.execute("read_file", &json!({"path": ws.join("a.txt").to_string_lossy()}).to_string()).await.unwrap();
+        assert!(ok.text.contains("hello"), "{:?}", ok.text);
+        let err = exec.execute("write_file", &json!({"path": "new.txt", "content": "x"}).to_string()).await.unwrap_err();
+        assert!(err.to_string().contains("read_only"), "{err}");
+        let err = exec.execute("bash", &json!({"command": "echo hi > out.txt"}).to_string()).await.unwrap_err();
+        assert!(err.to_string().contains("read_only"), "{err}");
+        let err = exec.execute("bash", &json!({"command": "ls", "run_in_background": true}).to_string()).await.unwrap_err();
+        assert!(err.to_string().contains("read_only"), "{err}");
+        let err = exec.execute("job", &json!({}).to_string()).await.unwrap_err();
+        assert!(err.to_string().contains("read_only"), "{err}");
+        // Read-only bash passes the classifier.
+        let out = exec.execute("bash", &json!({"command": "ls"}).to_string()).await.unwrap();
+        assert!(out.text.contains("a.txt"), "{:?}", out.text);
     }
 
     /// The `bash` tool schema must carry the boundary clause: the shell is for

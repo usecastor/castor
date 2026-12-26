@@ -34,10 +34,15 @@ pub enum Command {
         #[arg(long)]
         port: Option<u16>,
     },
-    /// Wait for a background task to complete (long-poll HTTP with disk fallback)
+    /// Wait for background tasks to complete (long-poll HTTP with disk fallback)
     Wait {
-        /// Task ID to wait for
-        task_id: String,
+        /// Task IDs to wait for (one or more)
+        #[arg(required = true, num_args = 1..)]
+        ids: Vec<String>,
+        /// Wait mode: "all" (default) waits for every task; "any" wakes
+        /// as soon as one task is terminal
+        #[arg(long, default_value = "all", value_parser = ["all", "any"])]
+        mode: String,
         /// Maximum wait time in seconds (default: 3600)
         #[arg(long, default_value = "3600")]
         timeout_s: u64,
@@ -57,13 +62,10 @@ pub enum Command {
         #[arg(long)]
         port: Option<u16>,
     },
-    /// Manage the engine (status | start | stop)
+    /// Manage the engine (status | start | stop | restart | profiles | profile)
     Server {
-        /// Action: status, start, or stop
-        action: String,
-        /// Stop even when a task is actively executing
-        #[arg(long)]
-        force: bool,
+        #[command(subcommand)]
+        action: ServerAction,
     },
     /// Inspect or modify configuration
     Config(ConfigArgs),
@@ -129,6 +131,31 @@ pub enum Command {
         /// Re-derive with the cache disabled and fail on any drift
         #[arg(long)]
         verify: bool,
+    },
+    /// Inspect or update the concurrency cap (config cap, engine slots, cwnd)
+    Concurrency {
+        /// New `max_concurrent_tasks` cap (>= 1); omit to inspect only
+        n: Option<u32>,
+        /// Print machine-readable JSON
+        #[arg(long)]
+        json: bool,
+        /// Override the state dir root
+        #[arg(long)]
+        state_dir: Option<String>,
+    },
+    /// Inspect or control tasks
+    Tasks {
+        #[command(subcommand)]
+        action: TasksAction,
+    },
+    /// One-shot health check of engine, status server, profile, and state
+    Doctor {
+        /// Print machine-readable JSON
+        #[arg(long)]
+        json: bool,
+        /// Override the state dir root
+        #[arg(long)]
+        state_dir: Option<String>,
     },
     /// (test helper) hold a task slot for a few seconds
     #[command(name = "__sem_child", hide = true)]
@@ -205,6 +232,151 @@ pub enum ConfigAction {
     Set { key: String, value: String },
     /// Remove one key from <state_dir>/config.json
     Unset { key: String },
+}
+
+#[derive(Debug, clap::Subcommand)]
+#[allow(clippy::large_enum_variant)]
+pub enum ServerAction {
+    /// Engine health, active model, slots, and AIMD snapshot
+    Status {
+        /// Print machine-readable JSON
+        #[arg(long)]
+        json: bool,
+        /// Override the state dir root
+        #[arg(long)]
+        state_dir: Option<String>,
+    },
+    /// Boot the engine (already-healthy is a success)
+    Start {
+        /// Override the state dir root
+        #[arg(long)]
+        state_dir: Option<String>,
+    },
+    /// Stop the engine, refusing while tasks are active unless --force
+    Stop {
+        /// Stop even when a task is queued or executing
+        #[arg(long)]
+        force: bool,
+        /// Override the state dir root
+        #[arg(long)]
+        state_dir: Option<String>,
+    },
+    /// Stop cleanly, then boot and wait for health
+    Restart {
+        /// Stop even when a task is queued or executing
+        #[arg(long)]
+        force: bool,
+        /// Override the state dir root
+        #[arg(long)]
+        state_dir: Option<String>,
+    },
+    /// List all configured profiles
+    Profiles {
+        /// Print machine-readable JSON
+        #[arg(long)]
+        json: bool,
+        /// Override the state dir root
+        #[arg(long)]
+        state_dir: Option<String>,
+    },
+    /// Switch to a named profile, or `set` / `remove` one
+    Profile {
+        /// Profile name to switch to (omitted when using set/remove)
+        name: Option<String>,
+        /// Switch even when a task is queued or executing
+        #[arg(long)]
+        force: bool,
+        /// Override the state dir root
+        #[arg(long)]
+        state_dir: Option<String>,
+        #[command(subcommand)]
+        action: Option<ProfileAction>,
+    },
+}
+
+#[derive(Debug, clap::Subcommand)]
+pub enum ProfileAction {
+    /// Create or update a profile from the given fields
+    Set {
+        name: String,
+        /// Launch command for this profile
+        #[arg(long)]
+        launch: Option<String>,
+        /// Stop command for this profile
+        #[arg(long)]
+        stop: Option<String>,
+        /// Model id for this profile
+        #[arg(long)]
+        model: Option<String>,
+        /// Context window for this profile
+        #[arg(long)]
+        max_context: Option<u64>,
+        /// Slot capacity for this profile
+        #[arg(long)]
+        max_slots: Option<usize>,
+        /// Base URL for this profile
+        #[arg(long)]
+        base_url: Option<String>,
+        /// Human-readable description
+        #[arg(long)]
+        description: Option<String>,
+        /// Override the state dir root
+        #[arg(long)]
+        state_dir: Option<String>,
+    },
+    /// Delete a profile (clears `active_profile` when it named this one)
+    Remove {
+        name: String,
+        /// Override the state dir root
+        #[arg(long)]
+        state_dir: Option<String>,
+    },
+}
+
+#[derive(Debug, clap::Subcommand)]
+pub enum TasksAction {
+    /// List tasks, newest first (terminal window bounded by --limit)
+    List {
+        /// Maximum terminal tasks to show (default 10)
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+        /// Print machine-readable JSON
+        #[arg(long)]
+        json: bool,
+        /// Override the state dir root
+        #[arg(long)]
+        state_dir: Option<String>,
+    },
+    /// Show one task by id
+    Status {
+        id: String,
+        /// Print machine-readable JSON
+        #[arg(long)]
+        json: bool,
+        /// Override the state dir root
+        #[arg(long)]
+        state_dir: Option<String>,
+    },
+    /// Cancel one task by id
+    Cancel {
+        id: String,
+        /// Override the state dir root
+        #[arg(long)]
+        state_dir: Option<String>,
+    },
+    /// Cancel every queued or executing task
+    CancelAll {
+        /// Override the state dir root
+        #[arg(long)]
+        state_dir: Option<String>,
+    },
+    /// Kill a task's worker tree and cancel it
+    Kill {
+        id: String,
+        /// Override the state dir root
+        #[arg(long)]
+        state_dir: Option<String>,
+    },
 }
 
 /// Current wall-clock time as epoch milliseconds.
@@ -423,6 +595,7 @@ async fn build_run_spec(args: &RunArgs) -> Result<(state::StateDir, mcp::worker:
         skills: None,
         test_command: None,
         timeout_ms: args.timeout_secs.map(|s| s.saturating_mul(1000)),
+        read_only: false,
         overrides,
     };
     Ok((state, spec))
@@ -680,6 +853,32 @@ fn run_config(args: &ConfigArgs) -> Result<(), String> {
 /// worker's engine mid-dispatch. Returns the line to print plus whether the
 /// action succeeded (drives the exit code). Errors are returned as a typed
 /// message string.
+/// Ids of queued or executing tasks (the set that blocks stop/restart).
+async fn active_task_ids(state: &state::StateDir) -> Vec<String> {
+    task::registry::TaskRegistry::new(state)
+        .list()
+        .await
+        .into_iter()
+        .filter(|t| {
+            t.status == task::registry::TaskStatus::Executing
+                || t.status == task::registry::TaskStatus::Queued
+        })
+        .map(|t| t.id)
+        .collect()
+}
+
+/// Refuse a stop/restart while active tasks exist, unless forced.
+fn refuse_active_tasks(active: &[String], force: bool, verb: &str) -> Result<(), String> {
+    if force || active.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "server: refusing to {verb} while {} task(s) are active ({}); re-run with --force to {verb} anyway",
+        active.len(),
+        active.join(", ")
+    ))
+}
+
 pub async fn run_server(
     action: &str,
     config: &config::Config,
@@ -744,38 +943,493 @@ pub async fn run_server(
             Err(e) => Err(format!("server: {e}")),
         },
         "stop" => {
-            // Refuse to kill the engine under an active task unless the
-            // caller forces it: the worker's in-flight session would lose its
-            // engine mid-dispatch.
-            if !force {
-                let registry = task::registry::TaskRegistry::new(state);
-                let active: Vec<String> = registry
-                    .list()
-                    .await
-                    .into_iter()
-                    .filter(|t| {
-                        t.status == task::registry::TaskStatus::Executing
-                            || t.status == task::registry::TaskStatus::Queued
-                    })
-                    .map(|t| t.id)
-                    .collect();
-                if !active.is_empty() {
-                    return Err(format!(
-                        "server: refusing to stop while {} task(s) are active ({}); re-run with --force to stop anyway",
-                        active.len(),
-                        active.join(", ")
-                    ));
-                }
-            }
+            refuse_active_tasks(&active_task_ids(state).await, force, "stop")?;
             match lc.stop().await {
                 Ok(()) => Ok(("engine stopped".to_string(), true)),
                 Err(e) => Err(format!("server: {e}")),
             }
         }
+        "restart" => {
+            refuse_active_tasks(&active_task_ids(state).await, force, "restart")?;
+            if config.base_url.is_some() && config.effective_launch_command().is_none() {
+                return Err("server: a configured base_url names an external engine; `server restart` manages only locally-launched engines".to_string());
+            }
+            // Stop cleanly; an unowned engine is already down, so a
+            // "not owned" stop is not a restart failure.
+            match lc.stop().await {
+                Ok(()) => {}
+                Err(e) if e.to_string().contains("engine not owned by castor") => {}
+                Err(e) => return Err(format!("server: {e}")),
+            }
+            match lc.boot().await {
+                Ok(()) | Err(engine::LifecycleError::AlreadyRunning) => {
+                    // Boot already waited for health; confirm once more.
+                    if lc.canary().await {
+                        Ok(("engine restarted".to_string(), true))
+                    } else {
+                        Err("server: engine booted but did not become healthy".to_string())
+                    }
+                }
+                Err(e) => Err(format!("server: {e}")),
+            }
+        }
         other => Err(format!(
-            "server: unknown action '{other}' (expected status, start, or stop)"
+            "server: unknown action '{other}' (expected status, start, stop, or restart)"
         )),
     }
+}
+
+/// Load the config for an explicit state dir, pinning `CASTOR_STATE_DIR`
+/// to it and reading every other `CASTOR_*` variable from the real env.
+pub fn load_for_state(state: &state::StateDir) -> Result<config::LoadedConfig, config::ConfigError> {
+    let pinned = state.root().display().to_string();
+    config::load_with(move |k| {
+        if k == "CASTOR_STATE_DIR" {
+            Some(pinned.clone())
+        } else {
+            std::env::var(k).ok()
+        }
+    })
+}
+
+fn acquire_config_write_lock(state: &state::StateDir) -> Result<state::Locks, String> {
+    let locks = state::Locks::from_state(state);
+    match locks.acquire("config-write", 10_000) {
+        Ok(state::AcquireResult::Acquired) => Ok(locks),
+        Ok(state::AcquireResult::HeldBy { pid }) => Err(format!(
+            "another config write is in progress (pid {pid})"
+        )),
+        Err(e) => Err(format!("cannot acquire the config write lock: {e}")),
+    }
+}
+
+/// One `server status` report, shared by the CLI and (next slice) MCP.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ServerStatusReport {
+    pub healthy: bool,
+    pub model: Option<String>,
+    pub max_ctx: Option<u32>,
+    pub max_slots: Option<usize>,
+    pub active_seqs: Option<u64>,
+    pub vram_free_gb: Option<f64>,
+    pub active_profile: Option<String>,
+    pub profiles: Vec<String>,
+    pub max_concurrent_tasks: u32,
+    pub cwnd: usize,
+    pub active_kv_tokens: u64,
+    pub hard_cap: usize,
+    pub effective_cap: usize,
+    pub engine_slots: Option<usize>,
+    pub base_url: Option<String>,
+}
+
+/// Probe engine health, discovered model/slots, and the live AIMD window.
+pub async fn server_status_report(
+    config: &config::Config,
+    state: &state::StateDir,
+) -> ServerStatusReport {
+    let lc = engine::EngineLifecycle::new(config, state);
+    let healthy = lc.canary().await;
+    let model = if healthy { lc.canary_model().await } else { None };
+    let health = lc.probe_health().await;
+    let reported_ctx = lc.effective_max_context().await;
+    let max_ctx = health
+        .as_ref()
+        .and_then(|h| h.max_ctx)
+        .or(config.max_context)
+        .or(reported_ctx);
+    let engine_slots = config.effective_max_slots(health.as_ref().and_then(|h| h.max_slots));
+    let snapshot = task::semaphore::aimd_snapshot(
+        state,
+        config.max_concurrent_tasks as usize,
+        engine_slots,
+        max_ctx,
+    );
+    ServerStatusReport {
+        healthy,
+        model,
+        max_ctx,
+        max_slots: engine_slots,
+        active_seqs: health.as_ref().and_then(|h| h.active_seqs),
+        vram_free_gb: health.as_ref().and_then(|h| h.vram_free_gb),
+        active_profile: config.active_profile.clone(),
+        profiles: config.profiles.keys().cloned().collect(),
+        max_concurrent_tasks: config.max_concurrent_tasks,
+        cwnd: snapshot.cwnd,
+        active_kv_tokens: snapshot.active_kv_tokens,
+        hard_cap: snapshot.hard_cap,
+        effective_cap: snapshot.effective_cap,
+        engine_slots,
+        base_url: config.base_url.clone(),
+    }
+}
+
+pub fn render_server_status_report(report: &ServerStatusReport) -> String {
+    let mut out = String::new();
+    let first_line = if report.healthy {
+        match &report.model {
+            Some(m) => format!("healthy: model {m} listed"),
+            None => "healthy (model endpoint unavailable)".to_string(),
+        }
+    } else {
+        "unhealthy: engine not responding".to_string()
+    };
+    out.push_str(&first_line);
+    let show = |v: Option<String>| v.unwrap_or_else(|| "unknown".into());
+    out.push_str(&format!("\nmax_ctx: {}", show(report.max_ctx.map(|v| v.to_string()))));
+    out.push_str(&format!("\nmax_slots: {}", show(report.max_slots.map(|v| v.to_string()))));
+    out.push_str(&format!("\nactive_seqs: {}", show(report.active_seqs.map(|v| v.to_string()))));
+    out.push_str(&format!("\nvram_free_gb: {}", show(report.vram_free_gb.map(|v| v.to_string()))));
+    out.push_str(&format!("\nactive_profile: {}", report.active_profile.as_deref().unwrap_or("<none>")));
+    out.push_str(&format!("\nprofiles: {}", report.profiles.join(", ")));
+    out.push_str(&format!("\nmax_concurrent_tasks: {}", report.max_concurrent_tasks));
+    out.push_str(&format!("\ncwnd: {}", report.cwnd));
+    out.push_str(&format!("\nactive_kv_tokens: {}", report.active_kv_tokens));
+    out
+}
+
+/// One profile row for `server profiles`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ProfileReport {
+    pub name: String,
+    pub active: bool,
+    pub model: Option<String>,
+    pub max_context: Option<u64>,
+    pub max_slots: Option<usize>,
+    pub description: Option<String>,
+    pub launch_command: Option<String>,
+}
+
+pub fn profiles_report(config: &config::Config) -> Vec<ProfileReport> {
+    config
+        .profiles
+        .iter()
+        .map(|(name, p)| ProfileReport {
+            name: name.clone(),
+            active: config.active_profile.as_deref() == Some(name.as_str()),
+            model: p.model.clone(),
+            max_context: p.max_context,
+            max_slots: p.max_slots,
+            description: p.description.clone(),
+            launch_command: p.launch_command.clone(),
+        })
+        .collect()
+}
+
+/// Switch the active profile and restart the engine on it. Validates the
+/// profile exists, refuses active tasks unless `force`, stops a running
+/// engine (already-down is fine), activates under the `config-write` lock,
+/// then boots and waits for health. Shared by CLI and MCP.
+pub async fn switch_profile_and_restart(
+    name: &str,
+    config: &config::Config,
+    state: &state::StateDir,
+    force: bool,
+) -> Result<String, String> {
+    if !config.profiles.contains_key(name) {
+        return Err(format!("server: no such profile: {name}"));
+    }
+    refuse_active_tasks(&active_task_ids(state).await, force, "switch profile")?;
+    let lc = engine::EngineLifecycle::new(config, state);
+    if lc.canary().await {
+        lc.stop().await.map_err(|e| format!("server: {e}"))?;
+    }
+    {
+        let locks = acquire_config_write_lock(state)?;
+        let res = config::activate_profile_in_dir(state.root(), name);
+        let _ = locks.release("config-write");
+        res.map_err(|e| e.to_string())?;
+    }
+    let loaded = load_for_state(state).map_err(|e| format!("config: {e}"))?;
+    if loaded.config.base_url.is_some() && loaded.config.effective_launch_command().is_none() {
+        return Err("server: a configured base_url names an external engine; `server profile` manages only locally-launched engines".to_string());
+    }
+    let new_lc = engine::EngineLifecycle::new(&loaded.config, state);
+    match new_lc.boot().await {
+        Ok(()) | Err(engine::LifecycleError::AlreadyRunning) => {}
+        Err(e) => return Err(format!("server: {e}")),
+    }
+    let report = server_status_report(&loaded.config, state).await;
+    if report.healthy {
+        Ok(format!(
+            "profile {name} active; engine restarted: {}",
+            report.model.as_deref().unwrap_or("<model unavailable>")
+        ))
+    } else {
+        Err(format!(
+            "server: profile {name} activated but engine did not become healthy"
+        ))
+    }
+}
+
+/// Concurrency snapshot for `concurrency` (inspection and update paths).
+pub async fn concurrency_report(
+    config: &config::Config,
+    state: &state::StateDir,
+) -> task::semaphore::AimdSnapshot {
+    let engine_slots = engine::EngineLifecycle::new(config, state)
+        .probe_health()
+        .await
+        .and_then(|h| h.max_slots);
+    let slots = config.effective_max_slots(engine_slots);
+    task::semaphore::aimd_snapshot(
+        state,
+        config.max_concurrent_tasks as usize,
+        slots,
+        config.max_context,
+    )
+}
+
+/// Persist a new `max_concurrent_tasks` and reset the AIMD ceiling live.
+pub async fn set_concurrency_live(
+    n: u32,
+    _config: &config::Config,
+    state: &state::StateDir,
+) -> Result<task::semaphore::AimdSnapshot, String> {
+    if n == 0 {
+        return Err("concurrency: cap must be >= 1".to_string());
+    }
+    {
+        let locks = acquire_config_write_lock(state)?;
+        let res = config::set_max_concurrent_tasks_in_dir(state.root(), n);
+        let _ = locks.release("config-write");
+        res.map_err(|e| e.to_string())?;
+    }
+    let loaded = load_for_state(state).map_err(|e| format!("config: {e}"))?;
+    let engine_slots = engine::EngineLifecycle::new(&loaded.config, state)
+        .probe_health()
+        .await
+        .and_then(|h| h.max_slots);
+    let slots = loaded.config.effective_max_slots(engine_slots);
+    let hard_cap = engine::effective_hard_ceiling(n, slots);
+    task::semaphore::reset_aimd(state, hard_cap);
+    Ok(concurrency_report(&loaded.config, state).await)
+}
+
+pub fn render_concurrency_snapshot(s: &task::semaphore::AimdSnapshot) -> String {
+    format!(
+        "max_concurrent_tasks: {}\ncwnd: {}\nhard_cap: {}\neffective_cap: {}\nengine_slots: {}\nactive_kv_tokens: {}\nactive_tasks: {}",
+        s.config_cap,
+        s.cwnd,
+        s.hard_cap,
+        s.effective_cap,
+        s.engine_slots.map_or("unknown".into(), |v| v.to_string()),
+        s.active_kv_tokens,
+        s.active_tasks
+    )
+}
+
+fn clamp_task_limit(limit: usize) -> usize {
+    limit.clamp(1, 100)
+}
+
+/// `tasks list`: newest first; active tasks always included, terminal
+/// window bounded by `limit`.
+pub async fn task_list(state: &state::StateDir, limit: usize) -> Vec<task::registry::TaskRecord> {
+    let limit = clamp_task_limit(limit);
+    let mut tasks = task::registry::TaskRegistry::new(state).list().await;
+    tasks.sort_by_key(|t| std::cmp::Reverse(t.created_at));
+    let mut out = Vec::new();
+    let mut terminal_seen = 0usize;
+    for t in tasks {
+        if t.status.is_terminal() {
+            if terminal_seen >= limit {
+                continue;
+            }
+            terminal_seen += 1;
+        }
+        out.push(t);
+    }
+    out
+}
+
+pub async fn task_status(
+    state: &state::StateDir,
+    id: &str,
+) -> Result<task::registry::TaskRecord, String> {
+    task::registry::TaskRegistry::new(state)
+        .get(id)
+        .await
+        .ok_or_else(|| format!("tasks: task '{id}' not found"))
+}
+
+fn append_tombstone(state: &state::StateDir, rec: &task::registry::TaskRecord) {
+    #[cfg(feature = "mcp")]
+    crate::mcp::append_cancelled_tombstone(state, &rec.id, &rec.session_id);
+    #[cfg(not(feature = "mcp"))]
+    let _ = (state, rec);
+}
+
+pub async fn task_cancel(
+    state: &state::StateDir,
+    id: &str,
+) -> Result<task::registry::TaskRecord, String> {
+    let rec = task::registry::TaskRegistry::new(state)
+        .cancel(id, Some("Cancelled by request.".into()))
+        .await
+        .map_err(|e| e.to_string())?;
+    append_tombstone(state, &rec);
+    Ok(rec)
+}
+
+pub async fn task_kill(
+    state: &state::StateDir,
+    id: &str,
+) -> Result<task::registry::TaskRecord, String> {
+    let rec = task_status(state, id).await?;
+    if let Some(pid) = rec.pid
+        && pid != std::process::id()
+        && crate::platform::pid_scope_is_local(rec.pid_scope.as_deref())
+    {
+        crate::platform::kill_process_tree(pid);
+    }
+    let rec = task::registry::TaskRegistry::new(state)
+        .cancel(id, Some("Cancelled by request.".into()))
+        .await
+        .map_err(|e| e.to_string())?;
+    append_tombstone(state, &rec);
+    Ok(rec)
+}
+
+pub async fn task_cancel_all(state: &state::StateDir) -> Result<usize, String> {
+    let registry = task::registry::TaskRegistry::new(state);
+    let mut count = 0usize;
+    for t in registry.list().await {
+        if !t.status.is_terminal()
+            && let Ok(rec) = registry
+                .cancel(&t.id, Some("Cancelled by request.".into()))
+                .await
+        {
+            append_tombstone(state, &rec);
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+/// One doctor check.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct DoctorCheck {
+    pub name: String,
+    pub ok: bool,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct DoctorReport {
+    pub version: String,
+    pub binary_path: Option<String>,
+    pub config_valid: bool,
+    pub engine_healthy: bool,
+    pub status_server_up: bool,
+    pub status_port: u16,
+    pub active_profile: Option<String>,
+    pub profiles: Vec<String>,
+    pub launch_command: Option<String>,
+    pub stop_command: Option<String>,
+    pub active_slots: usize,
+    pub stale_slots: usize,
+    pub active_session_locks: usize,
+    pub stale_session_locks: usize,
+    pub checks: Vec<DoctorCheck>,
+}
+
+fn count_session_locks(state: &state::StateDir) -> (usize, usize) {
+    let mut active = 0usize;
+    let mut stale = 0usize;
+    if let Ok(entries) = std::fs::read_dir(state.locks()) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.starts_with("session_") || !name.ends_with(".lock") {
+                continue;
+            }
+            let is_stale = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age.as_millis() > 600_000);
+            if is_stale {
+                stale += 1;
+            } else {
+                active += 1;
+            }
+        }
+    }
+    (active, stale)
+}
+
+fn count_slots(state: &state::StateDir) -> (usize, usize) {
+    let mut active = 0usize;
+    let mut stale = 0usize;
+    if let Ok(entries) = std::fs::read_dir(state.task_slots()) {
+        for entry in entries.flatten() {
+            if entry.path().extension().is_some_and(|e| e == "json")
+                && let Ok(raw) = std::fs::read_to_string(entry.path())
+                && let Ok(slot) = serde_json::from_str::<task::semaphore::Slot>(&raw)
+            {
+                if crate::platform::pid_scope_is_local(slot.pid_scope.as_deref())
+                    && crate::platform::pid_alive(slot.tenant)
+                {
+                    active += 1;
+                } else {
+                    stale += 1;
+                }
+            }
+        }
+    }
+    (active, stale)
+}
+
+pub async fn doctor_report(
+    config: &config::Config,
+    state: &state::StateDir,
+) -> DoctorReport {
+    let engine_healthy = engine::EngineLifecycle::new(config, state).canary().await;
+    let status_port = config.ports.status;
+    let status_server_up = task::wait::probe_status_port_for_state(state, status_port).await;
+    let (active_slots, stale_slots) = count_slots(state);
+    let (active_session_locks, stale_session_locks) = count_session_locks(state);
+    let binary_path = std::env::current_exe().ok().map(|p| p.display().to_string());
+    let mut checks = Vec::new();
+    let mut push = |name: &str, ok: bool, detail: String| {
+        checks.push(DoctorCheck { name: name.to_string(), ok, detail });
+    };
+    push("config", true, "config.json parsed".to_string());
+    push("engine", engine_healthy, if engine_healthy { "healthy".into() } else { "not responding".into() });
+    push("status_server", status_server_up, format!("port {status_port}"));
+    push("active_profile", config.active_profile.is_some(), config.active_profile.clone().unwrap_or_else(|| "<none>".into()));
+    push("launch_command", config.effective_launch_command().is_some(), config.effective_launch_command().unwrap_or("<unset>").to_string());
+    push("stop_command", config.effective_stop_command().is_some(), config.effective_stop_command().unwrap_or("<unset>").to_string());
+    push("slot_locks", stale_slots == 0, format!("{active_slots} active, {stale_slots} stale"));
+    push("session_locks", stale_session_locks == 0, format!("{active_session_locks} active, {stale_session_locks} stale"));
+    push("binary", binary_path.is_some(), binary_path.clone().unwrap_or_else(|| "<unknown>".into()));
+    DoctorReport {
+        version: crate::CASTOR_VERSION.to_string(),
+        binary_path,
+        config_valid: true,
+        engine_healthy,
+        status_server_up,
+        status_port,
+        active_profile: config.active_profile.clone(),
+        profiles: config.profiles.keys().cloned().collect(),
+        launch_command: config.effective_launch_command().map(str::to_string),
+        stop_command: config.effective_stop_command().map(str::to_string),
+        active_slots,
+        stale_slots,
+        active_session_locks,
+        stale_session_locks,
+        checks,
+    }
+}
+
+pub fn render_doctor_report(r: &DoctorReport) -> String {
+    let mut out = String::new();
+    for c in &r.checks {
+        out.push_str(&format!("{}: {} ({})\n", c.name, if c.ok { "ok" } else { "warn" }, c.detail));
+    }
+    out.push_str(&format!("version: {}\nbinary: {}", r.version, r.binary_path.as_deref().unwrap_or("<unknown>")));
+    out
 }
 
 /// Default config file location for a client (mirrors the JS reference:
@@ -999,6 +1653,302 @@ fn run_contracts(
 }
 
 /// Run the CLI application from command-line arguments.
+/// Load the config and state dir for a `--state-dir` override (or the
+/// ambient config when absent), ensuring the state layout exists.
+async fn load_state(
+    override_dir: &Option<String>,
+) -> Result<(config::LoadedConfig, state::StateDir), String> {
+    match override_dir {
+        Some(dir) => {
+            let state = state::StateDir::new(crate::platform::to_host_path(dir));
+            state
+                .ensure()
+                .map_err(|e| format!("state dir {}: {e}", state.root().display()))?;
+            let loaded = load_for_state(&state).map_err(|e| format!("config: {e}"))?;
+            Ok((loaded, state))
+        }
+        None => {
+            let loaded = config::load().map_err(|e| format!("config: {e}"))?;
+            let state = state::StateDir::from_config(&loaded.config);
+            state
+                .ensure()
+                .map_err(|e| format!("state dir {}: {e}", state.root().display()))?;
+            Ok((loaded, state))
+        }
+    }
+}
+
+fn exit_err<T>(msg: String) -> T {
+    eprintln!("castor: {msg}");
+    std::process::exit(1);
+}
+
+async fn dispatch_server(action: ServerAction) -> Result<(), Box<dyn std::error::Error>> {
+    match action {
+        ServerAction::Status { json, state_dir } => {
+            let (loaded, state) = load_state(&state_dir).await?;
+            let report = server_status_report(&loaded.config, &state).await;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!("{}", render_server_status_report(&report));
+            }
+            if !report.healthy {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
+        ServerAction::Start { state_dir } => {
+            let (loaded, state) = load_state(&state_dir).await?;
+            match run_server("start", &loaded.config, &state, false).await {
+                Ok((text, _)) => {
+                    println!("{text}");
+                    Ok(())
+                }
+                Err(msg) => exit_err(msg),
+            }
+        }
+        ServerAction::Stop { force, state_dir } => {
+            let (loaded, state) = load_state(&state_dir).await?;
+            match run_server("stop", &loaded.config, &state, force).await {
+                Ok((text, _)) => {
+                    println!("{text}");
+                    Ok(())
+                }
+                Err(msg) => exit_err(msg),
+            }
+        }
+        ServerAction::Restart { force, state_dir } => {
+            let (loaded, state) = load_state(&state_dir).await?;
+            match run_server("restart", &loaded.config, &state, force).await {
+                Ok((text, _)) => {
+                    println!("{text}");
+                    Ok(())
+                }
+                Err(msg) => exit_err(msg),
+            }
+        }
+        ServerAction::Profiles { json, state_dir } => {
+            let (loaded, _state) = load_state(&state_dir).await?;
+            let profiles = profiles_report(&loaded.config);
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&profiles).map_err(|e| e.to_string())?
+                );
+            } else if profiles.is_empty() {
+                println!("no profiles configured");
+            } else {
+                for p in &profiles {
+                    println!(
+                        "{} {} model={} max_context={} max_slots={} description={} launch={}",
+                        p.name,
+                        if p.active { "(active)" } else { "" },
+                        p.model.as_deref().unwrap_or("<unset>"),
+                        p.max_context.map_or("<unset>".to_string(), |v| v.to_string()),
+                        p.max_slots.map_or("<unset>".to_string(), |v| v.to_string()),
+                        p.description.as_deref().unwrap_or("<unset>"),
+                        p.launch_command.as_deref().unwrap_or("<unset>")
+                    );
+                }
+            }
+            Ok(())
+        }
+        ServerAction::Profile { name, force, state_dir, action } => {
+            match action {
+                Some(ProfileAction::Set {
+                    name: pname,
+                    launch,
+                    stop,
+                    model,
+                    max_context,
+                    max_slots,
+                    base_url,
+                    description,
+                    state_dir: set_dir,
+                }) => {
+                    let (_loaded, state) = load_state(&set_dir).await?;
+                    let mut profile = config::EngineProfileConfig::default();
+                    if let Ok(existing) = load_for_state(&state)
+                        && let Some(prev) = existing.config.profiles.get(&pname)
+                    {
+                        profile = prev.clone();
+                    }
+                    if let Some(v) = launch {
+                        profile.launch_command = Some(v);
+                    }
+                    if let Some(v) = stop {
+                        profile.stop_command = Some(v);
+                    }
+                    if let Some(v) = model {
+                        profile.model = Some(v);
+                    }
+                    if let Some(v) = max_context {
+                        profile.max_context = Some(v);
+                    }
+                    if let Some(v) = max_slots {
+                        profile.max_slots = Some(v);
+                    }
+                    if let Some(v) = base_url {
+                        profile.base_url = Some(v);
+                    }
+                    if let Some(v) = description {
+                        profile.description = Some(v);
+                    }
+                    let locks = acquire_config_write_lock(&state)?;
+                    let res = config::set_profile_in_dir(state.root(), &pname, profile);
+                    let _ = locks.release("config-write");
+                    res.map_err(|e| e.to_string())?;
+                    println!("profile {pname} set");
+                    Ok(())
+                }
+                Some(ProfileAction::Remove { name: pname, state_dir: rm_dir }) => {
+                    let (_loaded, state) = load_state(&rm_dir).await?;
+                    let locks = acquire_config_write_lock(&state)?;
+                    let res = config::remove_profile_in_dir(state.root(), &pname);
+                    let _ = locks.release("config-write");
+                    let removed = res.map_err(|e| e.to_string())?;
+                    if removed {
+                        println!("profile {pname} removed");
+                    } else {
+                        println!("profile {pname} was not present");
+                    }
+                    Ok(())
+                }
+                None => {
+                    let Some(pname) = name else {
+                        return exit_err(
+                            "server profile: expected a profile name, `set <name>`, or `remove <name>`"
+                                .to_string(),
+                        );
+                    };
+                    let (loaded, state) = load_state(&state_dir).await?;
+                    match switch_profile_and_restart(&pname, &loaded.config, &state, force).await {
+                        Ok(text) => {
+                            println!("{text}");
+                            Ok(())
+                        }
+                        Err(msg) => exit_err(msg),
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn dispatch_concurrency(
+    n: Option<u32>,
+    json: bool,
+    state_dir: &Option<String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (loaded, state) = load_state(state_dir).await?;
+    let snapshot = match n {
+        Some(value) => match set_concurrency_live(value, &loaded.config, &state).await {
+            Ok(s) => s,
+            Err(msg) => return exit_err(msg),
+        },
+        None => concurrency_report(&loaded.config, &state).await,
+    };
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&snapshot).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!("{}", render_concurrency_snapshot(&snapshot));
+    }
+    Ok(())
+}
+
+async fn dispatch_tasks(action: TasksAction) -> Result<(), Box<dyn std::error::Error>> {
+    match action {
+        TasksAction::List { limit, json, state_dir } => {
+            let (_loaded, state) = load_state(&state_dir).await?;
+            let tasks = task_list(&state, limit).await;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&tasks).map_err(|e| e.to_string())?
+                );
+            } else if tasks.is_empty() {
+                println!("no tasks");
+            } else {
+                for t in &tasks {
+                    println!("{} {} {}", t.id, t.status, t.prompt);
+                }
+            }
+            Ok(())
+        }
+        TasksAction::Status { id, json, state_dir } => {
+            let (_loaded, state) = load_state(&state_dir).await?;
+            match task_status(&state, &id).await {
+                Ok(rec) => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&rec).map_err(|e| e.to_string())?
+                        );
+                    } else {
+                        println!("{} {}", rec.id, rec.status);
+                        if let Some(output) = &rec.output {
+                            println!("{output}");
+                        }
+                    }
+                    Ok(())
+                }
+                Err(msg) => exit_err(msg),
+            }
+        }
+        TasksAction::Cancel { id, state_dir } => {
+            let (_loaded, state) = load_state(&state_dir).await?;
+            match task_cancel(&state, &id).await {
+                Ok(rec) => {
+                    println!("Task '{}' cancelled.", rec.id);
+                    Ok(())
+                }
+                Err(msg) => exit_err(msg),
+            }
+        }
+        TasksAction::CancelAll { state_dir } => {
+            let (_loaded, state) = load_state(&state_dir).await?;
+            match task_cancel_all(&state).await {
+                Ok(count) => {
+                    println!("Cancelled {count} active/queued task(s).");
+                    Ok(())
+                }
+                Err(msg) => exit_err(msg),
+            }
+        }
+        TasksAction::Kill { id, state_dir } => {
+            let (_loaded, state) = load_state(&state_dir).await?;
+            match task_kill(&state, &id).await {
+                Ok(rec) => {
+                    println!("Task '{}' killed and cancelled.", rec.id);
+                    Ok(())
+                }
+                Err(msg) => exit_err(msg),
+            }
+        }
+    }
+}
+
+async fn dispatch_doctor(json: bool, state_dir: &Option<String>) -> Result<(), Box<dyn std::error::Error>> {
+    let (loaded, state) = load_state(state_dir).await?;
+    let report = doctor_report(&loaded.config, &state).await;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!("{}", render_doctor_report(&report));
+    }
+    Ok(())
+}
+
 pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     run_with(cli).await
@@ -1089,7 +2039,8 @@ pub async fn run_with(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             res?;
         }
         Command::Wait {
-            task_id,
+            ids,
+            mode,
             timeout_s,
             state_dir,
             port,
@@ -1104,13 +2055,16 @@ pub async fn run_with(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 .map_err(|e| format!("state dir {}: {e}", state.root().display()))?;
             // The wait CLI anchors its candidate walk on the
             // operator-configured status port (overridable via `--port`).
-            let body = task::wait::run_wait_cli(
-                &state,
-                &task_id,
-                timeout_s,
-                Some(port.unwrap_or(loaded.config.ports.status)),
-            )
-            .await
+            // One id uses the single-task long-poll; multiple ids use the
+            // batch endpoint.
+            let port = Some(port.unwrap_or(loaded.config.ports.status));
+            let body = if ids.len() == 1 {
+                task::wait::run_wait_cli(&state, &ids[0], timeout_s, port)
+                    .await
+            } else {
+                task::wait::run_wait_cli_multi(&state, &ids, timeout_s, port, &mode)
+                    .await
+            }
             .map_err(|e| format!("wait: {e}"))?;
             println!("{body}");
         }
@@ -1126,25 +2080,7 @@ pub async fn run_with(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let port = port.unwrap_or(TRACE_PORT);
             task::trace::serve_trace(&state, port).await?;
         }
-        Command::Server { action, force } => {
-            let loaded = config::load().map_err(|e| format!("config: {e}"))?;
-            let state = state::StateDir::from_config(&loaded.config);
-            state
-                .ensure()
-                .map_err(|e| format!("state dir {}: {e}", state.root().display()))?;
-            match run_server(&action, &loaded.config, &state, force).await {
-                Ok((text, ok)) => {
-                    println!("{text}");
-                    if !ok {
-                        std::process::exit(1);
-                    }
-                }
-                Err(msg) => {
-                    eprintln!("castor: {msg}");
-                    std::process::exit(1);
-                }
-            }
-        }
+        Command::Server { action } => dispatch_server(action).await?,
         Command::Config(args) => {
             if let Err(e) = run_config(&args) {
                 eprintln!("castor: {e}");
@@ -1286,6 +2222,11 @@ pub async fn run_with(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
         }
+        Command::Concurrency { n, json, state_dir } => {
+            dispatch_concurrency(n, json, &state_dir).await?
+        }
+        Command::Tasks { action } => dispatch_tasks(action).await?,
+        Command::Doctor { json, state_dir } => dispatch_doctor(json, &state_dir).await?,
         Command::__SemChild {
             state_dir,
             task_id,
@@ -1331,10 +2272,14 @@ mod tests {
             "stats",
             "gc",
             "contracts",
+            "concurrency",
+            "tasks",
+            "doctor",
         ] {
             let args: Vec<&str> = match name {
                 "server" => vec!["castor", "server", "status"],
                 "wait" => vec!["castor", "wait", "some-task-id"],
+                "tasks" => vec!["castor", "tasks", "list"],
                 "gc" => vec!["castor", "gc", "--days", "3", "--level", "12", "--dry-run"],
                 _ => vec!["castor", name],
             };
@@ -1349,9 +2294,105 @@ mod tests {
         assert!(matches!(
             cli.command,
             Some(Command::Server {
-                action,
-                force: false,
-            }) if action == "start"
+                action: ServerAction::Start { state_dir: None }
+            })
+        ));
+        let cli = Cli::parse_from(["castor", "server", "stop", "--force"]);
+        assert!(matches!(
+            cli.command,
+            Some(Command::Server {
+                action: ServerAction::Stop { force: true, .. }
+            })
+        ));
+        let cli = Cli::parse_from(["castor", "server", "restart"]);
+        assert!(matches!(
+            cli.command,
+            Some(Command::Server {
+                action: ServerAction::Restart { .. }
+            })
+        ));
+        let cli = Cli::parse_from(["castor", "server", "profiles", "--json"]);
+        assert!(matches!(
+            cli.command,
+            Some(Command::Server {
+                action: ServerAction::Profiles { json: true, .. }
+            })
+        ));
+        let cli = Cli::parse_from(["castor", "server", "profile", "alpha"]);
+        assert!(matches!(
+            cli.command,
+            Some(Command::Server {
+                action: ServerAction::Profile { name: Some(n), force: false, action: None, .. }
+            }) if n == "alpha"
+        ));
+        let cli = Cli::parse_from([
+            "castor", "server", "profile", "set", "alpha", "--model", "m1", "--max-context", "4096",
+            "--max-slots", "3", "--launch", "go", "--stop", "stop", "--base-url", "http://x/v1",
+            "--description", "d",
+        ]);
+        match cli.command {
+            Some(Command::Server {
+                action: ServerAction::Profile { action: Some(ProfileAction::Set { name, model, max_context, max_slots, .. }), .. },
+            }) => {
+                assert_eq!(name, "alpha");
+                assert_eq!(model.as_deref(), Some("m1"));
+                assert_eq!(max_context, Some(4096));
+                assert_eq!(max_slots, Some(3));
+            }
+            other => panic!("expected profile set, got {other:?}"),
+        }
+        let cli = Cli::parse_from(["castor", "server", "profile", "remove", "alpha"]);
+        assert!(matches!(
+            cli.command,
+            Some(Command::Server {
+                action: ServerAction::Profile { action: Some(ProfileAction::Remove { name, .. }), .. }
+            }) if name == "alpha"
+        ));
+        let cli = Cli::parse_from(["castor", "server", "status", "--json"]);
+        assert!(matches!(
+            cli.command,
+            Some(Command::Server {
+                action: ServerAction::Status { json: true, .. }
+            })
+        ));
+    }
+
+    #[test]
+    fn tasks_and_doctor_parse() {
+        let cli = Cli::parse_from(["castor", "tasks", "list", "--limit", "5", "--json"]);
+        assert!(matches!(
+            cli.command,
+            Some(Command::Tasks { action: TasksAction::List { limit: 5, json: true, .. } })
+        ));
+        let cli = Cli::parse_from(["castor", "tasks", "status", "t1", "--json"]);
+        assert!(matches!(
+            cli.command,
+            Some(Command::Tasks { action: TasksAction::Status { id, json: true, .. } }) if id == "t1"
+        ));
+        let cli = Cli::parse_from(["castor", "tasks", "cancel", "t1"]);
+        assert!(matches!(
+            cli.command,
+            Some(Command::Tasks { action: TasksAction::Cancel { id, .. } }) if id == "t1"
+        ));
+        assert!(matches!(
+            Cli::parse_from(["castor", "tasks", "cancel-all"]).command,
+            Some(Command::Tasks { action: TasksAction::CancelAll { .. } })
+        ));
+        assert!(matches!(
+            Cli::parse_from(["castor", "tasks", "kill", "t2"]).command,
+            Some(Command::Tasks { action: TasksAction::Kill { id, .. } }) if id == "t2"
+        ));
+        assert!(matches!(
+            Cli::parse_from(["castor", "doctor", "--json"]).command,
+            Some(Command::Doctor { json: true, .. })
+        ));
+        assert!(matches!(
+            Cli::parse_from(["castor", "concurrency", "4", "--json"]).command,
+            Some(Command::Concurrency { n: Some(4), json: true, .. })
+        ));
+        assert!(matches!(
+            Cli::parse_from(["castor", "concurrency"]).command,
+            Some(Command::Concurrency { n: None, json: false, .. })
         ));
     }
 
@@ -1606,6 +2647,9 @@ mod tests {
             pid: None,
             pid_scope: None,
             heartbeat: 0,
+            last_prompt_tokens: None,
+            queue_reason: None,
+            read_only: false,
             created_at: 0,
             started_at: None,
             ended_at: None,
@@ -1714,6 +2758,7 @@ mod tests {
             stop_command_linux: None,
             stop_command_macos: None,
             max_context: None,
+            max_slots: None,
             reasoning_effort: "high".to_string(),
             ports: config::Ports {
                 engine: port,
@@ -1755,6 +2800,8 @@ mod tests {
             sandbox_extra_write_paths: Vec::new(),
             sandbox_env_passthrough: Vec::new(),
             sandbox_fail_closed: None,
+            active_profile: None,
+            profiles: Default::default(),
             state_dir: state.root().to_path_buf(),
         }
     }
@@ -2242,6 +3289,9 @@ mod tests {
             pid: None,
             pid_scope: None,
             heartbeat: now,
+            last_prompt_tokens: None,
+            queue_reason: None,
+            read_only: false,
             created_at: now,
             started_at: Some(now),
             ended_at: Some(now),
@@ -2291,6 +3341,39 @@ mod tests {
             }
             assert!(res.is_ok(), "config must render from defaults: {res:?}");
         }
+    }
+
+    #[test]
+    fn concurrency_parses() {
+        let cli = Cli::parse_from(["castor", "concurrency"]);
+        assert!(matches!(cli.command, Some(Command::Concurrency { .. })));
+    }
+
+    #[test]
+    fn wait_parses_multi_id_and_mode() {
+        let cli = Cli::parse_from(["castor", "wait", "task_a", "task_b", "task_c", "--mode", "any"]);
+        match cli.command {
+            Some(Command::Wait { ids, mode, timeout_s, .. }) => {
+                assert_eq!(ids, vec!["task_a", "task_b", "task_c"]);
+                assert_eq!(mode, "any");
+                assert_eq!(timeout_s, 3600, "timeout_s must default to 3600");
+            }
+            other => panic!("expected multi-id wait, got {other:?}"),
+        }
+
+        // Single id with the default mode.
+        let cli = Cli::parse_from(["castor", "wait", "task_only"]);
+        match cli.command {
+            Some(Command::Wait { ids, mode, .. }) => {
+                assert_eq!(ids, vec!["task_only"]);
+                assert_eq!(mode, "all", "mode must default to all");
+            }
+            other => panic!("expected single-id wait, got {other:?}"),
+        }
+
+        // Invalid mode and missing ids are rejected by clap.
+        assert!(Cli::try_parse_from(["castor", "wait", "task_a", "--mode", "bogus"]).is_err());
+        assert!(Cli::try_parse_from(["castor", "wait"]).is_err());
     }
 
     #[tokio::test]
@@ -2610,6 +3693,9 @@ mod tests {
             pid: None,
             pid_scope: None,
             heartbeat: now,
+            last_prompt_tokens: None,
+            queue_reason: None,
+            read_only: false,
             created_at: now,
             started_at: Some(now),
             ended_at: Some(now),
@@ -2700,5 +3786,172 @@ mod tests {
             ),
             "closed duplex half must yield ConnectionClosed, got: {err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn server_status_report_and_profiles_report() {
+        let (state_dir, _guard) = clean_tmp_dir();
+        let state = state::StateDir::new(state_dir);
+        let _ = state.ensure();
+        let port = start_models_mock(vec!["test-model".into()]).await;
+        let mut cfg = server_test_config(&state, port);
+        cfg.max_concurrent_tasks = 8;
+        cfg.profiles.insert(
+            "alpha".into(),
+            config::EngineProfileConfig {
+                model: Some("alpha-model".into()),
+                max_context: Some(65_536),
+                max_slots: Some(4),
+                description: Some("alpha".into()),
+                ..Default::default()
+            },
+        );
+        cfg.active_profile = Some("alpha".into());
+        let report = server_status_report(&cfg, &state).await;
+        assert!(report.healthy, "report: {report:?}");
+        assert_eq!(report.model.as_deref(), Some("test-model"));
+        assert_eq!(report.active_profile.as_deref(), Some("alpha"));
+        assert_eq!(report.profiles, vec!["alpha".to_string()]);
+        assert_eq!(report.max_concurrent_tasks, 8);
+        // No health endpoint on the mock: slots fall back to the profile.
+        assert_eq!(report.max_slots, Some(4));
+        let rows = profiles_report(&cfg);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].active);
+        assert_eq!(rows[0].model.as_deref(), Some("alpha-model"));
+        assert_eq!(rows[0].max_context, Some(65_536));
+        assert_eq!(rows[0].max_slots, Some(4));
+        let text = render_server_status_report(&report);
+        assert!(text.contains("healthy: model test-model listed"), "{text}");
+        assert!(text.contains("active_profile: alpha"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn run_server_restart_refuses_active_and_reports_unowned_boot() {
+        let (state_dir, _guard) = clean_tmp_dir();
+        let state = state::StateDir::new(state_dir);
+        let cfg = server_test_config(&state, 1);
+        let registry = task::registry::TaskRegistry::new(&state);
+        let id = registry.create("restart gate", "cwd", "sess_restart").await.unwrap();
+        let _ = registry
+            .update(&id, |t| t.status = task::registry::TaskStatus::Executing)
+            .await;
+        let err = run_server("restart", &cfg, &state, false).await.unwrap_err();
+        assert!(err.contains("refusing to restart") && err.contains(&id), "{err}");
+        // Forced: stop is tolerated as unowned, then boot fails honestly.
+        let err = run_server("restart", &cfg, &state, true).await.unwrap_err();
+        assert!(err.contains("server:") && err.to_lowercase().contains("launch"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn switch_profile_validates_and_refuses_active_tasks() {
+        let (state_dir, _guard) = clean_tmp_dir();
+        let state = state::StateDir::new(state_dir);
+        let _ = state.ensure();
+        let mut cfg = server_test_config(&state, 1);
+        cfg.profiles.insert("alpha".into(), config::EngineProfileConfig::default());
+        let err = switch_profile_and_restart("ghost", &cfg, &state, false).await.unwrap_err();
+        assert!(err.contains("no such profile"), "{err}");
+        let registry = task::registry::TaskRegistry::new(&state);
+        let id = registry.create("switch gate", "cwd", "sess_switch").await.unwrap();
+        let _ = registry
+            .update(&id, |t| t.status = task::registry::TaskStatus::Queued)
+            .await;
+        let err = switch_profile_and_restart("alpha", &cfg, &state, false).await.unwrap_err();
+        assert!(err.contains("refusing") && err.contains(&id), "{err}");
+    }
+
+    #[tokio::test]
+    async fn profile_set_then_remove_via_run_with() {
+        let (dir, _guard) = clean_tmp_dir();
+        let dir_s = dir.display().to_string();
+        let res = run_with(Cli::parse_from([
+            "castor", "server", "profile", "set", "alpha", "--model", "m1", "--max-slots", "3",
+            "--description", "d", "--state-dir", &dir_s,
+        ]))
+        .await;
+        assert!(res.is_ok(), "{res:?}");
+        let loaded = load_for_state(&state::StateDir::new(dir.clone())).unwrap();
+        assert_eq!(loaded.config.profiles["alpha"].model.as_deref(), Some("m1"));
+        assert_eq!(loaded.config.profiles["alpha"].max_slots, Some(3));
+        let res = run_with(Cli::parse_from([
+            "castor", "server", "profile", "remove", "alpha", "--state-dir", &dir_s,
+        ]))
+        .await;
+        assert!(res.is_ok(), "{res:?}");
+        assert!(load_for_state(&state::StateDir::new(dir.clone()))
+            .unwrap()
+            .config
+            .profiles
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn concurrency_live_set_resets_aimd_and_rejects_zero() {
+        let (state_dir, _guard) = clean_tmp_dir();
+        let state = state::StateDir::new(state_dir);
+        let _ = state.ensure();
+        // Pin the reload target to a dead engine port so the test never
+        // probes a real engine on the default port.
+        std::fs::write(
+            state.root().join("config.json"),
+            r#"{"ports":{"engine":1,"status":1}}"#,
+        )
+        .unwrap();
+        let cfg = server_test_config(&state, 1);
+        assert!(set_concurrency_live(0, &cfg, &state).await.is_err());
+        let snap = set_concurrency_live(5, &cfg, &state).await.unwrap();
+        assert_eq!(snap.config_cap, 5);
+        // Unknown engine slots fail safe to a hard cap of 1.
+        assert_eq!(snap.hard_cap, 1);
+        assert_eq!(
+            load_for_state(&state).unwrap().config.max_concurrent_tasks,
+            5
+        );
+        let report = concurrency_report(&server_test_config(&state, 1), &state).await;
+        assert!(render_concurrency_snapshot(&report).contains("max_concurrent_tasks: 1"));
+    }
+
+    #[tokio::test]
+    async fn tasks_shared_functions_list_status_cancel_kill_and_cancel_all() {
+        let (state_dir, _guard) = clean_tmp_dir();
+        let state = state::StateDir::new(state_dir);
+        let _ = state.ensure();
+        let registry = task::registry::TaskRegistry::new(&state);
+        let a = registry.create("first", "cwd", "sess_tasks").await.unwrap();
+        let b = registry.create("second", "cwd", "sess_tasks").await.unwrap();
+        assert_eq!(task_list(&state, 10).await.len(), 2);
+        assert_eq!(task_list(&state, 0).await.len(), 2, "limit clamps to >= 1 terminal");
+        assert_eq!(task_status(&state, &a).await.unwrap().id, a);
+        assert!(task_status(&state, "missing").await.is_err());
+        let cancelled = task_cancel(&state, &a).await.unwrap();
+        assert_eq!(cancelled.status, task::registry::TaskStatus::Cancelled);
+        let killed = task_kill(&state, &b).await.unwrap();
+        assert_eq!(killed.status, task::registry::TaskStatus::Cancelled);
+        let c = registry.create("third", "cwd", "sess_tasks").await.unwrap();
+        assert_eq!(task_cancel_all(&state).await.unwrap(), 1);
+        assert_eq!(task_status(&state, &c).await.unwrap().status, task::registry::TaskStatus::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn doctor_report_on_empty_state_is_honest() {
+        let (state_dir, _guard) = clean_tmp_dir();
+        let state = state::StateDir::new(state_dir);
+        let _ = state.ensure();
+        let cfg = server_test_config(&state, 1);
+        let report = doctor_report(&cfg, &state).await;
+        assert_eq!(report.version, crate::CASTOR_VERSION);
+        assert!(report.binary_path.is_some());
+        assert!(report.config_valid);
+        assert!(!report.engine_healthy, "nothing listens on the engine port");
+        assert_eq!(report.status_port, 0);
+        assert!(report.checks.iter().any(|c| c.name == "engine"));
+        assert!(report.checks.iter().any(|c| c.name == "status_server"));
+        assert!(report.checks.iter().any(|c| c.name == "slot_locks"));
+        assert!(report.checks.iter().any(|c| c.name == "session_locks"));
+        assert!(report.checks.iter().any(|c| c.name == "binary"));
+        let text = render_doctor_report(&report);
+        assert!(text.contains("engine:"), "{text}");
+        assert!(text.contains("version:"), "{text}");
     }
 }

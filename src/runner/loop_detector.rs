@@ -73,6 +73,40 @@ pub enum LoopState {
     LoopDetected,
 }
 
+/// Breaker decision for a mutating file-tool error streak.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileErrorDecision {
+    /// No breaker action yet.
+    Ok,
+    /// First [`TOOL_ERROR_STREAK`] hit: inject a recovery advisory and
+    /// continue the session (the streak was reset).
+    Advisory,
+    /// A second consecutive [`TOOL_ERROR_STREAK`] without recovery: the
+    /// session must stop with an `AntiThrashBreak`.
+    Break,
+}
+
+/// Outcome of [`LoopDetector::record_file_error_outcome`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileErrorOutcome {
+    /// Consecutive error count reported by this call (the pre-reset streak
+    /// on an advisory hit; `0` for untracked tools / successes).
+    pub streak: usize,
+    pub decision: FileErrorDecision,
+}
+
+impl FileErrorOutcome {
+    fn ok(streak: usize) -> Self {
+        Self {
+            streak,
+            decision: FileErrorDecision::Ok,
+        }
+    }
+    fn new(streak: usize, decision: FileErrorDecision) -> Self {
+        Self { streak, decision }
+    }
+}
+
 /// Sliding-window detector for repeated identical actions.
 #[derive(Debug)]
 pub struct LoopDetector {
@@ -86,8 +120,13 @@ pub struct LoopDetector {
     repeat_advisory_injected: bool,
     /// Whether the periodic-cycle advisory has been injected once.
     cycle_advisory_injected: bool,
-    /// Consecutive error counts keyed by `(tool_name, path)`.
+    /// Consecutive error counts keyed by `(tool_name, path)` (mutating file
+    /// tools only: `edit_file` / `write_file`).
     error_streaks: HashMap<(String, String), usize>,
+    /// Per-key latch: the recovery advisory for a first [`TOOL_ERROR_STREAK`]
+    /// hit has been injected and the streak reset, so a second consecutive
+    /// streak (without an intervening success) hard-breaks the session.
+    file_error_advisory_given: std::collections::HashSet<(String, String)>,
     /// Consecutive count of failing mutating/shell calls whose arguments are
     /// near-identical to the previous failing call's arguments.
     fuzzy_error_streak: usize,
@@ -107,6 +146,7 @@ impl LoopDetector {
             repeat_advisory_injected: false,
             cycle_advisory_injected: false,
             error_streaks: HashMap::new(),
+            file_error_advisory_given: std::collections::HashSet::new(),
             fuzzy_error_streak: 0,
             fuzzy_error_grams: None,
         }
@@ -154,24 +194,79 @@ impl LoopDetector {
         LoopState::Ok
     }
 
+    /// Whether an error is self-correcting: the tool named the fix (an
+    /// ambiguous target to disambiguate, a target not found to re-read, or
+    /// an unknown parameter to drop). Such errors never count toward the
+    /// file-error breaker — the model repairs them on the next call.
+    pub fn is_self_correcting_file_error(error_text: Option<&str>) -> bool {
+        let Some(text) = error_text else {
+            return false;
+        };
+        text.contains("AmbiguousTargetError")
+            || text.contains("TargetNotFound")
+            || text.contains("Target content not found")
+            || text.contains("Unknown parameter")
+    }
+
     /// Record one tool outcome against the per-file consecutive-error circuit
-    /// breaker, keyed by `(tool_name, path)`. Returns the consecutive error
-    /// count for that key (`0` on success, which resets the streak). `Some`
-    /// only when the call carries a `path` argument; other calls never touch
-    /// the breaker.
+    /// breaker, keyed by `(tool_name, path)`. Only mutating file tools
+    /// (`edit_file`, `write_file`) are tracked — reads (`read_file`,
+    /// `list_dir`) never touch the breaker. Self-correcting edit errors
+    /// (see [`Self::is_self_correcting_file_error`]) do not count. Returns
+    /// the consecutive error count for that key (`0` on success, which
+    /// resets the streak). Calls without a `path` argument never touch the
+    /// breaker.
     pub fn record_file_error(&mut self, tool_name: &str, args: &str, is_error: bool) -> usize {
+        self.record_file_error_outcome(tool_name, args, is_error, None).streak
+    }
+
+    /// Like [`Self::record_file_error`] but carries the error text (so
+    /// self-correcting errors can be excluded) and reports the breaker
+    /// decision: the first [`TOOL_ERROR_STREAK`] hit yields
+    /// [`FileErrorDecision::Advisory`] (inject a recovery advisory, reset
+    /// the streak, keep the session alive); a second consecutive streak
+    /// without an intervening success yields [`FileErrorDecision::Break`].
+    pub fn record_file_error_outcome(
+        &mut self,
+        tool_name: &str,
+        args: &str,
+        is_error: bool,
+        error_text: Option<&str>,
+    ) -> FileErrorOutcome {
+        if !matches!(tool_name, "edit_file" | "write_file") {
+            return FileErrorOutcome::ok(0);
+        }
         let Some(path) = extract_path(args) else {
-            return 0;
+            return FileErrorOutcome::ok(0);
         };
         let key = (tool_name.to_string(), path);
-        if is_error {
-            let streak = self.error_streaks.entry(key).or_insert(0);
-            *streak += 1;
-            *streak
-        } else {
+        if !is_error {
+            // Recovery: reset the streak and the advisory latch.
             self.error_streaks.remove(&key);
-            0
+            self.file_error_advisory_given.remove(&key);
+            return FileErrorOutcome::ok(0);
         }
+        if Self::is_self_correcting_file_error(error_text) {
+            return FileErrorOutcome::ok(
+                self.error_streaks.get(&key).copied().unwrap_or(0),
+            );
+        }
+        let streak = {
+            let slot = self.error_streaks.entry(key.clone()).or_insert(0);
+            *slot += 1;
+            *slot
+        };
+        if streak < TOOL_ERROR_STREAK {
+            return FileErrorOutcome::ok(streak);
+        }
+        if self.file_error_advisory_given.contains(&key) {
+            return FileErrorOutcome::new(streak, FileErrorDecision::Break);
+        }
+        // First streak: advisory only, and reset the streak so a hard break
+        // requires a second full consecutive streak.
+        self.file_error_advisory_given.insert(key.clone());
+        self.error_streaks.remove(&key);
+        FileErrorOutcome::new(streak, FileErrorDecision::Advisory)
     }
 
     /// Record one mutating/shell tool outcome (`edit_file`, `write_file`,
@@ -536,17 +631,88 @@ mod tests {
 
     // ---- Per-file consecutive-error circuit breaker ----
 
-    /// Four consecutive errors on the same `(tool, path)` key trip the
-    /// breaker; the streak count is reported back.
+    /// The first four consecutive errors on the same `(tool, path)` key
+    /// report an advisory (streak reset), a second consecutive streak of
+    /// four hard-breaks.
     #[test]
-    fn same_file_error_streak_trips_breaker() {
+    fn same_file_error_streak_advisory_then_break() {
         let mut d = LoopDetector::new(6, 3);
         let args = r#"{"path":"src/broken.py","content":"x"}"#;
-        assert_eq!(d.record_file_error("edit_file", args, true), 1);
-        assert_eq!(d.record_file_error("edit_file", args, true), 2);
-        assert_eq!(d.record_file_error("edit_file", args, true), 3);
-        assert_eq!(d.record_file_error("edit_file", args, true), 4);
-        assert!(d.record_file_error("edit_file", args, true) >= TOOL_ERROR_STREAK);
+        for expected in 1..=3 {
+            assert_eq!(d.record_file_error("edit_file", args, true), expected);
+        }
+        let first = d.record_file_error_outcome("edit_file", args, true, None);
+        assert_eq!(first.streak, TOOL_ERROR_STREAK);
+        assert_eq!(first.decision, FileErrorDecision::Advisory);
+        for expected in 1..=3 {
+            assert_eq!(d.record_file_error("edit_file", args, true), expected);
+        }
+        let second = d.record_file_error_outcome("edit_file", args, true, None);
+        assert_eq!(second.decision, FileErrorDecision::Break);
+    }
+
+    /// Reads / listings never count, even when they error.
+    #[test]
+    fn reads_never_count_toward_file_error_breaker() {
+        let mut d = LoopDetector::new(6, 3);
+        for _ in 0..(TOOL_ERROR_STREAK + 2) {
+            assert_eq!(
+                d.record_file_error("read_file", r#"{"path":"a.rs"}"#, true),
+                0
+            );
+            assert_eq!(
+                d.record_file_error("list_dir", r#"{"path":"a"}"#, true),
+                0
+            );
+        }
+        assert!(d.error_streaks.is_empty());
+    }
+
+    /// Self-correcting edit errors never count toward the breaker.
+    #[test]
+    fn self_correcting_edit_errors_are_excluded() {
+        let mut d = LoopDetector::new(6, 3);
+        let args = r#"{"path":"src/a.py","old_string":"x","new_string":"y"}"#;
+        for text in [
+            "AmbiguousTargetError: old_string found 2 times",
+            "TargetNotFound: target not present",
+            "Target content not found in file: src/a.py",
+            "Unknown parameter 'new_text' for edit_file",
+        ] {
+            for _ in 0..(TOOL_ERROR_STREAK + 1) {
+                let outcome =
+                    d.record_file_error_outcome("edit_file", args, true, Some(text));
+                assert_eq!(outcome.decision, FileErrorDecision::Ok, "{text}");
+                assert_eq!(outcome.streak, 0, "{text}");
+            }
+        }
+        assert!(d.error_streaks.is_empty());
+        // A non-self-correcting error still counts.
+        assert_eq!(
+            d.record_file_error_outcome("edit_file", args, true, Some("Error: disk full"))
+                .streak,
+            1
+        );
+    }
+
+    /// A success between streaks clears the advisory latch: the next
+    /// streak advises again instead of breaking.
+    #[test]
+    fn success_between_streaks_re_arms_advisory() {
+        let mut d = LoopDetector::new(6, 3);
+        let args = r#"{"path":"src/flaky.py"}"#;
+        for _ in 0..TOOL_ERROR_STREAK {
+            d.record_file_error_outcome("edit_file", args, true, None);
+        }
+        assert_eq!(
+            d.record_file_error_outcome("edit_file", args, false, None).decision,
+            FileErrorDecision::Ok
+        );
+        let mut decision = FileErrorDecision::Ok;
+        for _ in 0..TOOL_ERROR_STREAK {
+            decision = d.record_file_error_outcome("edit_file", args, true, None).decision;
+        }
+        assert_eq!(decision, FileErrorDecision::Advisory);
     }
 
     /// A success on the same file resets its streak to zero.

@@ -486,6 +486,228 @@ impl SlotGuard {
     }
 }
 
+
+// ---------------------------------------------------------------------------
+// AIMD KV-pressure controller
+//
+// `TaskGate` stays count-only. This controller shares one congestion window
+// across processes via a tiny atomic state file at `tasks/aimd.json`:
+// multiplicative decrease on KV pressure, additive increase on clean turns
+// with a healthy cache ratio. It never kills or steals a task — at worst it
+// shrinks admission (`cwnd`) or asks a worker to yield between turns.
+// ---------------------------------------------------------------------------
+
+/// Queue-reason values recorded on queued task records.
+pub const QUEUE_REASON_SESSION_LEASE: &str = "session_lease";
+pub const QUEUE_REASON_AIMD_KV_PRESSURE: &str = "aimd_kv_pressure";
+pub const QUEUE_REASON_SLOT_CAP: &str = "slot_cap";
+
+const AIMD_MD_RATIO: f64 = 0.82;
+const AIMD_AI_RATIO: f64 = 0.68;
+const AIMD_SOFT_PAUSE_RATIO: f64 = 0.92;
+const AIMD_WARM_PROMPT_TOKENS: u64 = 32_768;
+const AIMD_AI_COOLDOWN_MS: u64 = 5_000;
+
+/// Persisted AIMD state at `<state>/tasks/aimd.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AimdState {
+    pub cwnd: usize,
+    pub max_cap: usize,
+    pub last_update_ms: u64,
+    pub last_reason: String,
+}
+
+impl AimdState {
+    fn clamped(&mut self, max_cap: usize) {
+        self.max_cap = max_cap.max(1);
+        self.cwnd = self.cwnd.clamp(1, self.max_cap);
+    }
+}
+
+/// Read-only concurrency snapshot for `castor_server status` / `castor concurrency`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AimdSnapshot {
+    pub cwnd: usize,
+    pub max_cap: usize,
+    pub hard_cap: usize,
+    pub effective_cap: usize,
+    pub config_cap: usize,
+    pub engine_slots: Option<usize>,
+    pub active_kv_tokens: u64,
+    pub active_tasks: usize,
+    pub effective_max_ctx: Option<u32>,
+    pub soft_pause: bool,
+    pub last_update_ms: u64,
+    pub last_reason: String,
+}
+
+pub fn aimd_path(state: &StateDir) -> PathBuf {
+    state.tasks().join("aimd.json")
+}
+
+/// Load AIMD state, initializing `cwnd` to `max_cap` when absent/corrupt and
+/// always clamping `cwnd` into `1..=max_cap` against the caller's cap. When
+/// the persisted file is absent and `max_cap > 0`, the initial state is
+/// atomically persisted (`cwnd = max_cap`, `last_reason = "init"`) so
+/// readers such as `wait::slot_capacity` immediately see the live capacity
+/// on a fresh state dir, before any AIMD mutation. Persistence is
+/// best-effort: a write failure still returns the initialized state.
+pub fn read_aimd(state: &StateDir, max_cap: usize) -> AimdState {
+    let requested_max_cap = max_cap;
+    let max_cap = max_cap.max(1);
+    let path = aimd_path(state);
+    let mut loaded = fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<AimdState>(&raw).ok())
+        .unwrap_or_else(|| AimdState {
+            cwnd: max_cap,
+            max_cap,
+            last_update_ms: now_ms(),
+            last_reason: "init".to_string(),
+        });
+    loaded.clamped(max_cap);
+    if !path.exists() && requested_max_cap > 0 {
+        let _ = write_aimd(state, &loaded);
+    }
+    loaded
+}
+
+fn write_aimd(state: &StateDir, aimd: &AimdState) -> io::Result<()> {
+    let _ = fs::create_dir_all(state.tasks());
+    let json = serde_json::to_string(aimd)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    crate::tools::fs::atomic_write(&aimd_path(state), &json)
+        .map_err(|e| io::Error::other(e.to_string()))
+}
+
+fn apply_aimd(state: &StateDir, max_cap: usize, new_cwnd: usize, reason: &str) -> AimdState {
+    let mut aimd = read_aimd(state, max_cap);
+    aimd.cwnd = new_cwnd.clamp(1, aimd.max_cap);
+    aimd.last_update_ms = now_ms();
+    aimd.last_reason = reason.to_string();
+    let _ = write_aimd(state, &aimd);
+    aimd
+}
+
+fn ratio_exceeded(kv: u64, ctx: u32, ratio: f64) -> bool {
+    (kv as f64) > ratio * (ctx as f64)
+}
+
+fn aimd_adjust(
+    state: &StateDir,
+    max_cap: usize,
+    effective_max_ctx: Option<u32>,
+    prompt_tokens: Option<u64>,
+    cached_ratio: Option<f64>,
+) -> AimdState {
+    let max_cap = max_cap.max(1);
+    let (active_kv, active_tasks) = crate::task::registry::scan_active_kv(state);
+    if let Some(ctx) = effective_max_ctx
+        && ratio_exceeded(active_kv, ctx, AIMD_MD_RATIO)
+    {
+        let current = read_aimd(state, max_cap).cwnd;
+        return apply_aimd(state, max_cap, (current / 2).max(1), "kv_pressure_gt_82pct");
+    }
+    if let (Some(prompt), Some(ratio)) = (prompt_tokens, cached_ratio)
+        && prompt >= AIMD_WARM_PROMPT_TOKENS
+        && ratio < 0.50
+        && active_tasks >= 2
+    {
+        let current = read_aimd(state, max_cap).cwnd;
+        return apply_aimd(state, max_cap, (current / 2).max(1), "warm_cache_miss");
+    }
+    if let Some(ratio) = cached_ratio
+        && ratio >= 0.85
+        && let Some(ctx) = effective_max_ctx
+        && (active_kv as f64) < AIMD_AI_RATIO * (ctx as f64)
+    {
+        let current = read_aimd(state, max_cap);
+        if now_ms().saturating_sub(current.last_update_ms) >= AIMD_AI_COOLDOWN_MS {
+            return apply_aimd(
+                state,
+                max_cap,
+                (current.cwnd + 1).min(max_cap),
+                "clean_turn_low_pressure",
+            );
+        }
+    }
+    read_aimd(state, max_cap)
+}
+
+/// AIMD hook for runner turn telemetry. Multiplicative decrease on KV
+/// pressure (`> 0.82 * effective_max_ctx`) or on a warm-turn cache miss
+/// (`prompt >= 32768`, cached ratio `< 0.50`, `active_tasks >= 2`);
+/// additive increase on a clean, cache-hot turn under pressure.
+pub fn aimd_on_turn(
+    state: &StateDir,
+    max_cap: usize,
+    effective_max_ctx: Option<u32>,
+    prompt_tokens: u64,
+    cached_tokens: Option<u64>,
+) -> AimdState {
+    let cached_ratio = cached_tokens
+        .filter(|_| prompt_tokens > 0)
+        .map(|c| c as f64 / prompt_tokens as f64);
+    aimd_adjust(state, max_cap, effective_max_ctx, Some(prompt_tokens), cached_ratio)
+}
+
+/// AIMD hook for clean task completion. Additive increase when KV pressure
+/// is low (`< 0.68 * effective_max_ctx`) and the cached ratio is `>= 0.85`,
+/// subject to the cooldown; still multiplicative-decreases under pressure.
+pub fn aimd_on_clean_completion(
+    state: &StateDir,
+    max_cap: usize,
+    effective_max_ctx: Option<u32>,
+    cached_ratio: Option<f64>,
+) -> AimdState {
+    aimd_adjust(state, max_cap, effective_max_ctx, None, cached_ratio)
+}
+
+/// True when newer workers should briefly yield between turns: KV pressure
+/// above `0.92 * effective_max_ctx` with at least two active tasks. Pressure
+/// must fall below `0.82` before resuming; tasks are never killed.
+pub fn should_soft_pause_turn(state: &StateDir, effective_max_ctx: Option<u32>) -> bool {
+    let Some(ctx) = effective_max_ctx else {
+        return false;
+    };
+    let (active_kv, active_tasks) = crate::task::registry::scan_active_kv(state);
+    active_tasks >= 2 && ratio_exceeded(active_kv, ctx, AIMD_SOFT_PAUSE_RATIO)
+}
+
+/// Reset the persisted AIMD window to `max_cap` (the new ceiling): called
+/// when `max_concurrent_tasks` changes so admission follows the new cap
+/// immediately instead of clamping a stale window down.
+pub fn reset_aimd(state: &StateDir, max_cap: usize) -> AimdState {
+    apply_aimd(state, max_cap.max(1), max_cap.max(1), "concurrency_reset")
+}
+
+/// Read-only snapshot: `config_cap` hard-clamped by engine slots (unknown
+/// slots fail safe to `1`), then by the persisted AIMD `cwnd`.
+pub fn aimd_snapshot(
+    state: &StateDir,
+    config_cap: usize,
+    engine_slots: Option<usize>,
+    effective_max_ctx: Option<u32>,
+) -> AimdSnapshot {
+    let hard_cap = config_cap.max(1).min(engine_slots.unwrap_or(1)).max(1);
+    let aimd = read_aimd(state, hard_cap);
+    let (active_kv, active_tasks) = crate::task::registry::scan_active_kv(state);
+    AimdSnapshot {
+        cwnd: aimd.cwnd,
+        max_cap: hard_cap,
+        hard_cap,
+        effective_cap: aimd.cwnd.min(hard_cap),
+        config_cap,
+        engine_slots,
+        active_kv_tokens: active_kv,
+        active_tasks,
+        effective_max_ctx,
+        soft_pause: should_soft_pause_turn(state, effective_max_ctx),
+        last_update_ms: aimd.last_update_ms,
+        last_reason: aimd.last_reason,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -633,6 +855,9 @@ mod tests {
             session_id: "s".into(),
             pid: None,
             heartbeat: now_ms(),
+            last_prompt_tokens: None,
+            queue_reason: None,
+            read_only: false,
             pid_scope: None,
             created_at: now_ms(),
             started_at: None,
@@ -742,5 +967,217 @@ mod tests {
             "dead-lease slot must be unlinked on release"
         );
         let _ = fs::remove_dir_all(state.root());
+    }
+
+    fn write_executing(state: &StateDir, id: &str, prompt_tokens: Option<u64>) {
+        let rec = serde_json::json!({
+            "id": id, "status": "executing", "prompt": "p", "cwd": "/tmp",
+            "session_id": "s", "heartbeat": now_ms(), "created_at": now_ms(),
+            "last_prompt_tokens": prompt_tokens,
+        });
+        fs::write(state.tasks().join(format!("{id}.json")), rec.to_string()).unwrap();
+    }
+
+    #[test]
+    fn aimd_initializes_to_max_cap_and_clamps() {
+        let (state, _guard) = tmp_state("aimd_init");
+        assert_eq!(read_aimd(&state, 4).cwnd, 4);
+        fs::write(aimd_path(&state), r#"{"cwnd":99,"max_cap":4,"last_update_ms":1,"last_reason":"x"}"#).unwrap();
+        assert_eq!(read_aimd(&state, 4).cwnd, 4, "cwnd clamps to max_cap");
+        fs::write(aimd_path(&state), "garbage").unwrap();
+        assert_eq!(read_aimd(&state, 3).cwnd, 3, "corrupt state re-initializes");
+    }
+
+    #[test]
+    fn read_aimd_persists_initial_state_on_fresh_dir_and_wait_reads_it() {
+        let (state, _guard) = tmp_state("aimd_fresh_persist");
+        assert!(!aimd_path(&state).exists(), "fresh state dir has no aimd.json");
+        let initial = read_aimd(&state, 4);
+        assert_eq!(initial.cwnd, 4);
+        assert_eq!(initial.last_reason, "init");
+        let persisted: AimdState =
+            serde_json::from_str(&fs::read_to_string(aimd_path(&state)).expect("aimd.json persisted"))
+                .expect("persisted aimd.json parses");
+        assert_eq!(persisted.cwnd, 4);
+        assert_eq!(persisted.max_cap, 4);
+        assert_eq!(persisted.last_reason, "init");
+        // `wait::slot_capacity` reads the persisted file, so a fresh dir
+        // reports the real live capacity instead of failing safe to 1.
+        assert_eq!(
+            crate::task::wait::slot_capacity(&state),
+            4,
+            "slot_capacity reads the persisted initial aimd.json"
+        );
+    }
+
+    #[test]
+    fn aimd_md_on_kv_pressure_above_82pct() {
+        let (state, _guard) = tmp_state("aimd_md_kv");
+        write_executing(&state, "task_a", Some(90_000));
+        let aimd = aimd_on_turn(&state, 4, Some(100_000), 90_000, Some(90_000));
+        assert_eq!(aimd.cwnd, 2, "4 -> max(1, 4/2)");
+        assert_eq!(aimd.last_reason, "kv_pressure_gt_82pct");
+        // Already at floor: second decrease stays at 1 after repeated hits.
+        let aimd = aimd_on_turn(&state, 4, Some(100_000), 90_000, Some(90_000));
+        assert_eq!(aimd.cwnd, 1);
+    }
+
+    #[test]
+    fn aimd_md_on_warm_cache_miss_with_two_active() {
+        let (state, _guard) = tmp_state("aimd_md_warm");
+        write_executing(&state, "task_a", Some(1_000));
+        write_executing(&state, "task_b", Some(1_000));
+        let aimd = aimd_on_turn(&state, 4, Some(100_000), 40_000, Some(10_000));
+        assert_eq!(aimd.cwnd, 2);
+        assert_eq!(aimd.last_reason, "warm_cache_miss");
+    }
+
+    #[test]
+    fn aimd_ai_recovers_on_clean_hot_turn_with_cooldown() {
+        let (state, _guard) = tmp_state("aimd_ai");
+        write_executing(&state, "task_a", Some(1_000));
+        // Seed a decremented, aged window so the cooldown has elapsed.
+        fs::write(aimd_path(&state), serde_json::json!({
+            "cwnd": 2, "max_cap": 4, "last_update_ms": now_ms() - 10_000, "last_reason": "kv_pressure_gt_82pct"
+        }).to_string()).unwrap();
+        let aimd = aimd_on_clean_completion(&state, 4, Some(100_000), Some(0.90));
+        assert_eq!(aimd.cwnd, 3);
+        // Immediate re-increase is suppressed by the 5s cooldown.
+        let aimd = aimd_on_clean_completion(&state, 4, Some(100_000), Some(0.90));
+        assert_eq!(aimd.cwnd, 3, "cooldown blocks a second ramp");
+        // Cold cache never increases.
+        let aimd = aimd_on_clean_completion(&state, 4, Some(100_000), Some(0.40));
+        assert_eq!(aimd.cwnd, 3);
+    }
+
+    #[test]
+    fn aimd_soft_pause_predicate() {
+        let (state, _guard) = tmp_state("aimd_pause");
+        write_executing(&state, "task_a", Some(50_000));
+        write_executing(&state, "task_b", Some(45_000));
+        assert!(should_soft_pause_turn(&state, Some(100_000)), "95% KV, 2 active");
+        write_executing(&state, "task_b", Some(35_000));
+        assert!(!should_soft_pause_turn(&state, Some(100_000)), "85% KV is below 92%");
+        write_executing(&state, "task_b", Some(50_000));
+        fs::remove_file(state.tasks().join("task_a.json")).unwrap();
+        assert!(!should_soft_pause_turn(&state, Some(100_000)), "single active never pauses");
+    }
+
+    #[test]
+    fn aimd_snapshot_hard_cap_and_effective_cap() {
+        let (state, _guard) = tmp_state("aimd_snap");
+        let snap = aimd_snapshot(&state, 8, Some(4), Some(100_000));
+        assert_eq!(snap.hard_cap, 4);
+        assert_eq!(snap.cwnd, 4);
+        assert_eq!(snap.effective_cap, 4);
+        let snap = aimd_snapshot(&state, 8, None, Some(100_000));
+        assert_eq!(snap.hard_cap, 1, "unknown slots fail safe to 1");
+        assert_eq!(snap.effective_cap, 1);
+    }
+
+    /// Cross-process holder: when `CASTOR_SEM_CHILD_*` env vars are set, this
+    /// test process acts as a `__sem_child` worker (acquire, print HELD,
+    /// hold, release). Without them it is a no-op so the suite stays green.
+    #[tokio::test]
+    async fn __sem_child_holder() {
+        let Ok(state_root) = std::env::var("CASTOR_SEM_CHILD_STATE") else {
+            return;
+        };
+        let task_id = std::env::var("CASTOR_SEM_CHILD_TASK").unwrap_or_default();
+        let max_slots: usize = std::env::var("CASTOR_SEM_CHILD_MAX_SLOTS")
+            .ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+        let hold_secs: u64 = std::env::var("CASTOR_SEM_CHILD_HOLD_SECS")
+            .ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+        let state = StateDir::new(state_root);
+        let _ = state.ensure();
+        let gate = TaskGate::with_poll_interval(&state, max_slots, 50);
+        let guard = gate.acquire(&task_id).await.expect("holder acquires");
+        println!("HELD {task_id}");
+        use std::io::Write as _;
+        let _ = std::io::stdout().flush();
+        tokio::time::sleep(Duration::from_secs(hold_secs)).await;
+        guard.release();
+    }
+
+    #[test]
+    fn cross_process_four_slots_concurrent_and_cap_enforced() {
+        let (state, _guard) = tmp_state("xproc");
+        let exe = std::env::current_exe().unwrap();
+        let spawn = |task: &str| {
+            std::process::Command::new(&exe)
+                .args(["--exact", "task::semaphore::tests::__sem_child_holder", "--nocapture", "--test-threads=1"])
+                .env("CASTOR_SEM_CHILD_STATE", state.root())
+                .env("CASTOR_SEM_CHILD_TASK", task)
+                .env("CASTOR_SEM_CHILD_MAX_SLOTS", "4")
+                .env("CASTOR_SEM_CHILD_HOLD_SECS", "3")
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn __sem_child_holder")
+        };
+        let mut children = Vec::new();
+        let mut held_rx = Vec::new();
+        for i in 0..4 {
+            let mut child = spawn(&format!("task_x{i}"));
+            let (tx, rx) = std::sync::mpsc::channel::<String>();
+            let stdout = child.stdout.take().unwrap();
+            std::thread::spawn(move || {
+                use std::io::{BufRead, BufReader};
+                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                    let _ = tx.send(line);
+                }
+            });
+            children.push(child);
+            held_rx.push(rx);
+        }
+        // All four must print HELD while holding concurrently (cap is 4).
+        // Harness chatter precedes HELD, so scan until the marker.
+        fn wait_held(rx: &std::sync::mpsc::Receiver<String>, secs: u64) -> String {
+            let deadline = std::time::Instant::now() + Duration::from_secs(secs);
+            loop {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                assert!(!remaining.is_zero(), "no HELD line before deadline");
+                match rx.recv_timeout(remaining) {
+                    Ok(line) if line.contains("HELD") => return line,
+                    Ok(_) => continue,
+                    Err(e) => panic!("no HELD line before deadline: {e}"),
+                }
+            }
+        }
+        for (i, rx) in held_rx.iter().enumerate() {
+            let line = wait_held(rx, 10);
+            assert!(line.contains("HELD"), "holder {i} line: {line}");
+        }
+        // A fifth claimant with max_slots=4 must NOT print HELD while four hold.
+        let mut fifth = spawn("task_x5");
+        let (tx5, rx5) = std::sync::mpsc::channel::<String>();
+        let stdout5 = fifth.stdout.take().unwrap();
+        std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader};
+            for line in BufReader::new(stdout5).lines().map_while(Result::ok) {
+                let _ = tx5.send(line);
+            }
+        });
+        let deadline = std::time::Instant::now() + Duration::from_millis(800);
+        while std::time::Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            match rx5.recv_timeout(remaining) {
+                Ok(line) => assert!(!line.contains("HELD"), "fifth claimant broke the 4-slot cap: {line}"),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
+                Err(e) => panic!("fifth claimant channel closed early: {e}"),
+            }
+        }
+        // After holders release (~3s), the fifth acquires.
+        let line = wait_held(&rx5, 10);
+        assert!(line.contains("HELD"), "fifth line: {line}");
+        for mut c in children.into_iter().chain([fifth]) {
+            let status = c.wait().unwrap();
+            assert!(status.success(), "child must exit cleanly: {status}");
+        }
+        assert_eq!(gate_reap(&state), 0, "no leftover slot files");
+    }
+
+    fn gate_reap(state: &StateDir) -> usize {
+        TaskGate::new(state, 4).reap_slots()
     }
 }

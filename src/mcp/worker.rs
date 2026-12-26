@@ -17,10 +17,11 @@
 //!
 //! The worker:
 //! 1. Takes a [`JobSpec`] directly (no intermediate serialization).
-//! 2. Runs the DGI gatekeeper classification; a rejected dispatch fails
-//!    fast before any lease is held.
-//! 3. Acquires an execution slot from the FIFO [`TaskGate`] (a queued task
-//!    whose record turns terminal — e.g. cancelled — aborts without claiming).
+//! 2. Acquires a [`SessionLease`] and then an execution slot from the FIFO
+//!    [`TaskGate`] (sized to the live AIMD `cwnd`), recording `queue_reason`
+//!    while waiting — before any DGI or engine-canary probe.
+//! 3. Runs the DGI gatekeeper classification (bypassed for `read_only`
+//!    dispatches); a rejected dispatch fails fast with the slot released.
 //! 4. Transitions the task status to `Executing` in [`TaskRegistry`] and records its PID.
 //! 5. Sets up the session [`EventLogger`], indexes relevant skills, and prepares [`CompositeExecutor`].
 //! 6. Drives [`crate::runner::run_session`].
@@ -39,7 +40,13 @@ use crate::runner::{self, ChatEngine};
 use crate::skills;
 use crate::state::StateDir;
 use crate::task::registry::{TaskRegistry, TaskStatus};
-use crate::task::semaphore::{GateError, TaskGate};
+use crate::task::semaphore::{
+    GateError, QUEUE_REASON_AIMD_KV_PRESSURE, QUEUE_REASON_SESSION_LEASE, QUEUE_REASON_SLOT_CAP,
+    SlotGuard, TaskGate, aimd_on_clean_completion, read_aimd,
+};
+use crate::task::session_lease::{
+    SessionLease, SessionLeaseError, acquire_session_lease,
+};
 use crate::tools::CompositeExecutor;
 use crate::tools::extensions::ExtensionBridge;
 
@@ -58,6 +65,9 @@ pub struct JobSpec {
     pub skills: Option<Vec<String>>,
     pub test_command: Option<String>,
     pub timeout_ms: Option<u64>,
+    /// Read-only dispatch: native tools and Code Mode `execute` are
+    /// restricted to read-only operations and DGI is bypassed.
+    pub read_only: bool,
     /// In-memory-only config overrides applied on top of the loaded config
     /// for this dispatch (never written back to user config). `None` fields
     /// keep the loaded value.
@@ -187,6 +197,93 @@ pub fn resolve_deadline(spec: &JobSpec) -> Option<std::time::Duration> {
     spec.timeout_ms
         .filter(|ms| *ms > 0)
         .map(std::time::Duration::from_millis)
+}
+
+/// A held session lease + execution-slot guard acquired before any DGI or
+/// engine-canary probe, so queued workers never stampede the engine.
+pub struct AcquiredSlot {
+    pub lease: SessionLease,
+    pub guard: SlotGuard,
+    pub gate: TaskGate,
+    pub slot_wait_ms: u64,
+}
+
+/// Queue reason for a gate wait: AIMD pressure when the live `cwnd` is
+/// below the configured cap, otherwise the plain slot cap.
+pub fn queue_reason_for_wait(cap: usize, cwnd: usize, active: usize) -> Option<&'static str> {
+    if active < cwnd {
+        None
+    } else if cwnd < cap.max(1) {
+        Some(QUEUE_REASON_AIMD_KV_PRESSURE)
+    } else {
+        Some(QUEUE_REASON_SLOT_CAP)
+    }
+}
+
+/// Acquire the per-session lease, then a FIFO gate slot sized to the live
+/// AIMD `cwnd`, recording `queue_reason` on the task record while waiting.
+/// Cancel-aware on both waits: a terminal record aborts without holding.
+pub async fn acquire_slot(
+    state: &StateDir,
+    spec: &JobSpec,
+    cap: usize,
+) -> Result<AcquiredSlot, String> {
+    let registry = TaskRegistry::new(state);
+    let cancel = {
+        let state = state.clone();
+        let task_id = spec.task_id.clone();
+        move || {
+            std::fs::read_to_string(state.tasks().join(format!("{task_id}.json")))
+                .ok()
+                .and_then(|raw| serde_json::from_str::<crate::task::registry::TaskRecord>(&raw).ok())
+                .is_some_and(|rec| rec.status.is_terminal())
+        }
+    };
+    let lease = match SessionLease::try_acquire(state, &spec.session_id) {
+        Ok(Some(lease)) => lease,
+        Ok(None) => {
+            let _ = registry
+                .update(&spec.task_id, |r| {
+                    r.queue_reason = Some(QUEUE_REASON_SESSION_LEASE.to_string());
+                })
+                .await;
+            match acquire_session_lease(state, &spec.session_id, Some(&cancel)).await {
+                Ok(lease) => lease,
+                Err(SessionLeaseError::Cancelled) => {
+                    return Err(format!(
+                        "Task '{}' was cancelled while waiting for the session lease.",
+                        spec.task_id
+                    ));
+                }
+                Err(e) => return Err(format!("session lease for '{}': {e}", spec.session_id)),
+            }
+        }
+        Err(e) => return Err(format!("session lease for '{}': {e}", spec.session_id)),
+    };
+    let cap = cap.max(1);
+    let cwnd = read_aimd(state, cap).cwnd.max(1);
+    let (_, active) = crate::task::registry::scan_active_kv(state);
+    if let Some(reason) = queue_reason_for_wait(cap, cwnd, active) {
+        let _ = registry
+            .update(&spec.task_id, |r| r.queue_reason = Some(reason.to_string()))
+            .await;
+    }
+    let gate = TaskGate::new(state, cwnd);
+    let slot_start = std::time::Instant::now();
+    let guard = match gate.acquire(&spec.task_id).await {
+        Ok(guard) => guard,
+        Err(GateError::TaskTerminal { task_id }) => {
+            return Err(format!(
+                "Task '{task_id}' was cancelled while waiting for an execution slot."
+            ));
+        }
+    };
+    Ok(AcquiredSlot {
+        lease,
+        guard,
+        gate,
+        slot_wait_ms: slot_start.elapsed().as_millis() as u64,
+    })
 }
 
 /// Probe the repository containing `cwd`'s HEAD commit and dirty state
@@ -508,6 +605,19 @@ pub async fn run_job(spec: &JobSpec, baseline: &receipt::Baseline) -> Result<Str
     let boot_logger = EventLogger::new(&state, &spec.session_id);
     let mut boot = BootTimings::default();
 
+    // Acquire the session lease + AIMD-sized slot BEFORE any engine-canary
+    // probe, so queued workers never stampede the engine. The guard is held
+    // through the DGI and session phases by the core runner below.
+    let acquired = match acquire_slot(&state, spec, config.max_concurrent_tasks as usize).await {
+        Ok(acquired) => acquired,
+        Err(e) => {
+            let _ = registry
+                .transition(&spec.task_id, TaskStatus::Failed, Some(e.clone()))
+                .await;
+            return Err(e);
+        }
+    };
+
     let lc = crate::engine::EngineLifecycle::new(&config, &state);
     if let Err(e) = lc.ensure_running().await {
         boot.canary_ms = job_start.elapsed().as_millis() as u64;
@@ -575,13 +685,14 @@ pub async fn run_job(spec: &JobSpec, baseline: &receipt::Baseline) -> Result<Str
             return Err(err_msg);
         }
     };
-    run_job_with_engine(
+    run_job_with_engine_core(
         spec,
         &state,
         &effective_config,
         &engine,
         Some(boot),
         baseline,
+        acquired,
     )
     .await
 }
@@ -651,21 +762,62 @@ pub async fn run_job_with_engine(
     boot: Option<BootTimings>,
     baseline: &receipt::Baseline,
 ) -> Result<String, String> {
+    // Direct engine-injection entry: acquire the lease + AIMD-sized slot
+    // first (the `run_job` path acquired it before the canary instead), then
+    // run the core. The terminal guard only guards the acquisition itself;
+    // the core installs its own guard for the session phases.
+    let _guard = TerminalTransitionGuard::new(
+        TaskRegistry::new(state),
+        spec.task_id.clone(),
+    );
+    let acquired = match acquire_slot(state, spec, config.max_concurrent_tasks as usize).await {
+        Ok(acquired) => acquired,
+        Err(e) => return Err(e),
+    };
+    run_job_with_engine_core(
+        spec,
+        state,
+        config,
+        engine,
+        boot,
+        baseline,
+        acquired,
+    )
+    .await
+}
+
+/// Core runner with the slot already acquired. Steps: DGI (bypassed for
+/// `read_only`), prompt build, Executing stamp, executor, session.
+pub async fn run_job_with_engine_core(
+    spec: &JobSpec,
+    state: &StateDir,
+    config: &Config,
+    engine: &Arc<dyn ChatEngine>,
+    boot: Option<BootTimings>,
+    baseline: &receipt::Baseline,
+    acquired: AcquiredSlot,
+) -> Result<String, String> {
     let registry = TaskRegistry::new(state);
     let mut terminal_guard = TerminalTransitionGuard::new(registry.clone(), spec.task_id.clone());
+    let AcquiredSlot {
+        lease: _session_lease,
+        guard,
+        gate,
+        slot_wait_ms,
+    } = acquired;
     let max_slots = config.max_concurrent_tasks as usize;
     let max_ctx = config.max_context.unwrap_or(0);
     // Engine phases already elapsed before this call (canary/heal), folded
     // into the single `dispatch_boot` ledger event.
     let mut boot = boot.unwrap_or_default();
-    boot.total_boot_ms += boot.canary_ms + boot.heal_ms;
+    boot.total_boot_ms += boot.canary_ms + boot.heal_ms + slot_wait_ms;
+    boot.slot_wait_ms = slot_wait_ms;
 
-    // 1. DGI gatekeeper: classify the dispatch BEFORE committing to a slot
-    //    lease. The gate is strictly binary (ADMIT / REJECT): a rejected or
-    //    failed probe never holds a lease and fails fast with the
-    //    unadulterated error (no heuristic fallback), and an admitted dispatch
-    //    proceeds with the raw prompt — the DGI injects no advisory text into
-    //    the worker prompt.
+    // 1. DGI gatekeeper. The gate is strictly binary (ADMIT / REJECT): a
+    //    rejected or failed probe fails fast with the unadulterated error
+    //    (no heuristic fallback), and an admitted dispatch proceeds with the
+    //    raw prompt — the DGI injects no advisory text into the worker
+    //    prompt. `read_only` dispatches bypass DGI deterministically.
     //    The EventLogger is created BEFORE the gate so rejected dispatches
     //    and probe errors also land a `dgi` event in the session ledger —
     //    the ledger must explain every terminal state, including gate
@@ -673,7 +825,7 @@ pub async fn run_job_with_engine(
     let logger = EventLogger::new(state, &spec.session_id);
     let mut dgi_telemetry: Option<crate::mcp::dgi::DgiEvaluation> = None;
     let dgi_start = std::time::Instant::now();
-    if config.dgi_enabled && config.base_url.is_some() {
+    if !spec.read_only && config.dgi_enabled && config.base_url.is_some() {
         // The DGI cache key, warm-bypass check, and probe all pin the
         // *effective* serving model: the pinned config model when set, else
         // the live engine profile's model id.
@@ -859,12 +1011,23 @@ pub async fn run_job_with_engine(
     } else {
         String::new()
     };
-    let system_prompt = build_worker_system_prompt(
+    let built_system_prompt = build_worker_system_prompt(
         &workspace_root,
         config.workspace_skeleton_prefix,
         &skeleton,
         &skills_index,
     );
+    // Frozen per-session system prompt: reuse the turn-1 bytes persisted for
+    // this session on a warm resume (top-level directory / skill edits
+    // between dispatches must never invalidate the KV prefix); persist the
+    // freshly built prompt only for a new session.
+    let system_prompt = match crate::runner::context::load_system_prompt(state, &spec.session_id) {
+        Some(frozen) => frozen,
+        None => {
+            crate::runner::context::save_system_prompt(state, &spec.session_id, &built_system_prompt);
+            built_system_prompt
+        }
+    };
 
     // Build the variable Turn-1 augmentation (the required-verification-command
     // block). The full-repo CPG/PPR retrieval is NOT part of the default
@@ -897,22 +1060,9 @@ pub async fn run_job_with_engine(
         s
     };
 
-    // 3. Acquire an execution slot from the FIFO gate. If the task reaches a
-    //    terminal state (e.g. cancelled) while queued, the wait aborts here
-    //    and no slot is ever claimed.
+    // Slot + session lease were acquired before DGI (see `acquire_slot`);
+    // fold the prompt-build phase into the boot ledger and stamp Executing.
     boot.cpg_ms = dgi_start.elapsed().as_millis() as u64 - boot.dgi_ms;
-    let slot_start = std::time::Instant::now();
-    let gate = TaskGate::new(state, max_slots);
-    let guard = match gate.acquire(&spec.task_id).await {
-        Ok(guard) => guard,
-        Err(GateError::TaskTerminal { task_id }) => {
-            return Err(format!(
-                "Task '{task_id}' was cancelled while waiting for an execution slot."
-            ));
-        }
-    };
-    boot.slot_wait_ms = slot_start.elapsed().as_millis() as u64;
-    boot.total_boot_ms += boot.slot_wait_ms;
     let _ = logger.append(dispatch_boot_event(&boot, &spec.session_id, &spec.task_id));
 
     // 4. Transition status to Executing and stamp worker PID — but never
@@ -930,6 +1080,8 @@ pub async fn run_job_with_engine(
                     r.pid_scope = Some(crate::platform::host_scope().to_string());
                     r.started_at = Some(now);
                     r.heartbeat = now;
+                    r.queue_reason = None;
+                    r.read_only = spec.read_only;
                 }
             })
             .await
@@ -1032,6 +1184,7 @@ pub async fn run_job_with_engine(
             // is a no-op relative to the prior behavior.
             exec.with_cwd(host_raw_path.clone())
                 .with_web_search_timeout(config.web_search_timeout_secs)
+                .with_read_only(spec.read_only)
         }
         Err(e) => {
             let err_msg = format!("failed to initialize executor: {e}");
@@ -1068,6 +1221,8 @@ pub async fn run_job_with_engine(
         )
         .with_turn_watchdog(config.turn_timeout_secs, config.max_turn_reasoning_tokens);
     options.workspace = Some(workspace_root.clone());
+    options.task_id = Some(spec.task_id.clone());
+    options.max_concurrent_tasks = max_slots;
     // Effective tier: dispatch override > configured session tier (default
     // `high`); an explicit `none` (or empty) tier disables the override.
     options.reasoning_effort = effective_effort;
@@ -1195,6 +1350,16 @@ pub async fn run_job_with_engine(
             let _ = registry
                 .transition_with_output(&spec.task_id, terminal_status, Some(reason), output)
                 .await;
+            // AIMD completion hook: clean completions may additively
+            // increase `cwnd` when KV pressure is low (cached ratio is not
+            // available at this layer, so only pressure-driven decrease
+            // can fire here; turn-level hooks carry the cache signal).
+            let _ = aimd_on_clean_completion(
+                state,
+                max_slots,
+                config.max_context,
+                None,
+            );
             terminal_guard.write();
             // The RAII guard releases the slot on scope exit; sweep any
             // other stale slot this worker left behind.
@@ -1484,6 +1649,7 @@ mod tests {
             skills: None,
             test_command: None,
             timeout_ms: None,
+            read_only: false,
             overrides: Default::default(),
         };
 
@@ -1568,6 +1734,7 @@ mod tests {
             skills: None,
             test_command: None,
             timeout_ms: None,
+            read_only: false,
             overrides: Default::default(),
         };
 
@@ -1628,6 +1795,7 @@ mod tests {
             skills: None,
             test_command: None,
             timeout_ms: None,
+            read_only: false,
             overrides: Default::default(),
         };
 
@@ -1689,6 +1857,7 @@ mod tests {
             skills: None,
             test_command: None,
             timeout_ms: None,
+            read_only: false,
             overrides: Default::default(),
         };
 
@@ -1747,6 +1916,7 @@ mod tests {
             skills: None,
             test_command: None,
             timeout_ms: None,
+            read_only: false,
             overrides: Default::default(),
         };
 
@@ -1856,6 +2026,7 @@ mod tests {
             skills: None,
             test_command: None,
             timeout_ms: None,
+            read_only: false,
             overrides: Default::default(),
         };
 
@@ -1961,6 +2132,7 @@ mod tests {
             skills: None,
             test_command: None,
             timeout_ms: Some(10_000),
+            read_only: false,
             overrides: Default::default(),
         };
 
@@ -2026,6 +2198,7 @@ mod tests {
             skills: None,
             test_command: None,
             timeout_ms: Some(10_000),
+            read_only: false,
             overrides: Default::default(),
         };
 
@@ -2226,6 +2399,7 @@ mod tests {
             skills: None,
             test_command: None,
             timeout_ms: None,
+            read_only: false,
             overrides: Default::default(),
         };
 
@@ -2307,6 +2481,7 @@ mod tests {
             skills: None,
             test_command: None,
             timeout_ms: None,
+            read_only: false,
             overrides: Default::default(),
         };
 
@@ -2369,6 +2544,7 @@ mod tests {
             skills: None,
             test_command: None,
             timeout_ms: None,
+            read_only: false,
             overrides: Default::default(),
         };
 
@@ -2473,6 +2649,7 @@ mod tests {
             skills: None,
             test_command: None,
             timeout_ms: None,
+            read_only: false,
             overrides: Default::default(),
         };
 
@@ -2534,6 +2711,7 @@ mod tests {
             skills: None,
             test_command: None,
             timeout_ms: None,
+            read_only: false,
             overrides: Default::default(),
         };
 
@@ -2576,6 +2754,60 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A `read_only` dispatch bypasses DGI deterministically: even with
+    /// `dgi_enabled=true` and a dead base_url, the mock engine runs and the
+    /// record carries `read_only=true`.
+    #[tokio::test]
+    async fn read_only_dispatch_bypasses_dgi() {
+        let (state, dir, _guard) = tmp_state();
+        let registry = TaskRegistry::new(&state);
+        let task_id = registry
+            .create("read only inspect", dir.to_str().unwrap(), "sess_ro")
+            .await
+            .unwrap();
+        let spec = JobSpec {
+            task_id: task_id.clone(),
+            prompt: "inspect the code".to_string(),
+            cwd: dir.to_str().unwrap().to_string(),
+            session_id: "sess_ro".to_string(),
+            reasoning_effort: None,
+            extensions: None,
+            skills: None,
+            test_command: None,
+            timeout_ms: None,
+            read_only: true,
+            overrides: Default::default(),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let mut config = hermetic_non_dgi_config(&dir);
+        config.base_url = Some(format!("http://127.0.0.1:{closed_port}/v1"));
+        config.model = Some("test-model".to_string());
+        config.dgi_enabled = true;
+        config.dgi_fail_open = false;
+        let engine = ScriptedEngine {
+            responses: tokio::sync::Mutex::new(VecDeque::from(vec![finish_completion(
+                "inspected read-only",
+            )])),
+        };
+        let res = run_job_with_engine(
+            &spec,
+            &state,
+            &config,
+            &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>),
+            None,
+            &receipt::Baseline::default(),
+        )
+        .await
+        .expect("read_only must bypass DGI even when enabled");
+        assert_eq!(res, "inspected read-only");
+        let rec = registry.get(&task_id).await.unwrap();
+        assert!(rec.read_only, "record must stamp read_only");
+        assert_eq!(rec.status, TaskStatus::Completed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// With no serving model resolvable (`model = None` and the engine
     /// profile unreachable) and `dgi_fail_open = true`, the gate logs the
     /// `PROBE_ERROR` event but ADMITS the dispatch: the mock engine runs and
@@ -2600,6 +2832,7 @@ mod tests {
             skills: None,
             test_command: None,
             timeout_ms: None,
+            read_only: false,
             overrides: Default::default(),
         };
 
@@ -2665,6 +2898,7 @@ mod tests {
             skills: None,
             test_command: None,
             timeout_ms: None,
+            read_only: false,
             overrides: Default::default(),
         };
 
@@ -2926,6 +3160,14 @@ mod tests {
         );
     }
 
+    #[test]
+    fn queue_reason_classifies_session_and_gate_waits() {
+        assert_eq!(queue_reason_for_wait(4, 4, 3), None);
+        assert_eq!(queue_reason_for_wait(4, 4, 4), Some(QUEUE_REASON_SLOT_CAP));
+        assert_eq!(queue_reason_for_wait(4, 2, 2), Some(QUEUE_REASON_AIMD_KV_PRESSURE));
+        assert_eq!(queue_reason_for_wait(4, 2, 1), None);
+    }
+
     /// `resolve_deadline` maps a configured `timeout_ms` to a wall-clock
     /// duration and treats `None` / `0` as "no ceiling".
     #[test]
@@ -2940,6 +3182,7 @@ mod tests {
             skills: None,
             test_command: None,
             timeout_ms: None,
+            read_only: false,
             overrides: Default::default(),
         };
         assert_eq!(resolve_deadline(&spec), None);
@@ -2978,6 +3221,7 @@ mod tests {
             // value verbatim into the failure reason, which the assertion
             // below pins exactly.
             timeout_ms: Some(200),
+            read_only: false,
             overrides: Default::default(),
         };
 

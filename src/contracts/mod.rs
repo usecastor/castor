@@ -273,6 +273,8 @@ mod tests {
                     "mcp::TIMEOUT_MS_MIN" => crate::mcp::TIMEOUT_MS_MIN,
                     #[cfg(feature = "mcp")]
                     "mcp::TIMEOUT_MS_MAX" => crate::mcp::TIMEOUT_MS_MAX,
+                    #[cfg(feature = "mcp")]
+                    "mcp::BATCH_MAX_TASKS" => crate::mcp::BATCH_MAX_TASKS as u64,
                     "shell::BASH_TEST_TIMEOUT_CEILING_MS" => {
                         crate::contracts::local::BASH_TEST_TIMEOUT_CEILING_MS
                     }
@@ -308,6 +310,44 @@ mod tests {
             }
         }
         assert!(checked > 0, "no bound constants registered at all");
+    }
+
+    /// Engine-/model-/profile-agnosticism gate: no contract body may
+    /// hardcode a model name, an engine name, or a concrete profile name.
+    /// Profiles are discovered from `castor_server profiles` and chosen by
+    /// described purpose only. The needle list is built from fragments so
+    /// this gate's own body never trips a body scan.
+    #[test]
+    fn all_bodies_are_engine_model_and_profile_agnostic() {
+        let banned: Vec<String> = [
+            "qwen", "llama", "mistral", "deepseek", "gemini", "claude", "gemma",
+            "vllm", "ollama", "sglang", "lmstudio", "text-generation-webui",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .chain(
+            ["gpt", "phi", "llama"].iter().map(|s| format!("{s}-")),
+        )
+        .collect();
+        for e in all_contracts() {
+            let lower = e.body.to_lowercase();
+            for needle in &banned {
+                assert!(
+                    !lower.contains(needle.as_str()),
+                    "contract '{}' hardcodes engine/model name '{needle}'",
+                    e.id
+                );
+            }
+            // No concrete profile literal (e.g. `fast` / `dev` / `prod` as
+            // a profile name); profiles are described by purpose only.
+            for literal in ["`fast`", "`dev`", "`prod`", "`large`", "`small`"] {
+                assert!(
+                    !e.body.contains(literal),
+                    "contract '{}' hardcodes a profile name '{literal}'",
+                    e.id
+                );
+            }
+        }
     }
 
     #[test]

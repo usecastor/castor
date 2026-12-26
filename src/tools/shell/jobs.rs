@@ -20,6 +20,54 @@ use tokio::sync::{Mutex as AsyncMutex, Notify};
 /// further output is counted as dropped and the stream flags truncation.
 pub const JOB_STREAM_CAP_BYTES: usize = 256 * 1024;
 
+/// Maximum number of tail lines carried by a [`CompletedJobNotice`].
+pub const COMPLETED_TAIL_MAX_LINES: usize = 20;
+
+/// Maximum number of bytes carried by a [`CompletedJobNotice`] tail preview
+/// (2 KiB).
+pub const COMPLETED_TAIL_MAX_BYTES: usize = 2048;
+
+/// One exited background job, ready for proactive delivery to the model.
+/// Produced by [`BackgroundJobRegistry::take_newly_completed`]; each exit is
+/// reported exactly once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletedJobNotice {
+    pub job_id: String,
+    pub exit_code: i32,
+    pub elapsed_ms: u64,
+    /// Compact tail preview: the last [`COMPLETED_TAIL_MAX_LINES`] lines of
+    /// the combined stdout/stderr, truncated to at most
+    /// [`COMPLETED_TAIL_MAX_BYTES`] bytes (keeping the tail end).
+    pub tail: String,
+}
+
+/// Build the bounded tail preview for a completed job: combine stdout and
+/// stderr (marking the stderr section when both are present), keep only the
+/// last [`COMPLETED_TAIL_MAX_LINES`] lines, then cap at
+/// [`COMPLETED_TAIL_MAX_BYTES`] bytes on a char boundary, keeping the tail.
+fn completed_tail_preview(stdout: &str, stderr: &str) -> String {
+    let mut combined = stdout.trim_end().to_string();
+    if !stderr.trim().is_empty() {
+        if !combined.is_empty() {
+            combined.push_str("\n--- stderr ---\n");
+        }
+        combined.push_str(stderr.trim_end());
+    }
+    let lines: Vec<&str> = combined.lines().collect();
+    let start = lines.len().saturating_sub(COMPLETED_TAIL_MAX_LINES);
+    let mut tail = lines[start..].join("\n");
+    if tail.len() > COMPLETED_TAIL_MAX_BYTES {
+        // Keep the tail end: drop leading bytes up to the first char
+        // boundary at or after the cut point.
+        let mut cut = tail.len() - COMPLETED_TAIL_MAX_BYTES;
+        while cut < tail.len() && !tail.is_char_boundary(cut) {
+            cut += 1;
+        }
+        tail = tail[cut..].to_string();
+    }
+    tail
+}
+
 /// State shared between a background job, its pipe-reader tasks, and the
 /// registry.
 struct JobState {
@@ -53,6 +101,9 @@ struct JobState {
     pid: u32,
     /// Wall-clock start instant, used for the registry's `active_jobs` ages.
     started: Instant,
+    /// Set once [`BackgroundJobRegistry::take_newly_completed`] has reported
+    /// this job's exit, so each exit is delivered exactly once.
+    notified: AtomicBool,
 }
 
 impl JobState {
@@ -303,6 +354,7 @@ impl BackgroundJobRegistry {
             job,
             pid,
             started: Instant::now(),
+            notified: AtomicBool::new(false),
         });
 
         if let Some(stdout) = stdout {
@@ -374,6 +426,7 @@ impl BackgroundJobRegistry {
             job,
             pid,
             started: Instant::now(),
+            notified: AtomicBool::new(false),
         });
 
         {
@@ -405,6 +458,59 @@ impl BackgroundJobRegistry {
             .push(id);
         evict_excess_exited(&self.inner);
         job_handle
+    }
+
+    /// Drain every exited job that has not yet been reported, in registration
+    /// order, marking each reported so a later call returns it no second
+    /// time. Running jobs are skipped and stay unreported. Each notice
+    /// carries a compact tail preview of the combined stdout/stderr, bounded
+    /// by [`COMPLETED_TAIL_MAX_LINES`] lines and
+    /// [`COMPLETED_TAIL_MAX_BYTES`] bytes.
+    pub fn take_newly_completed(&self) -> Vec<CompletedJobNotice> {
+        let order = self
+            .inner
+            .order
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let jobs = self
+            .inner
+            .jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut notices = Vec::new();
+        for id in &order {
+            let Some(state) = jobs.get(id).cloned() else {
+                continue;
+            };
+            let Some(exit_code) = *state
+                .exit_code
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+            else {
+                continue;
+            };
+            // Claim the single delivery first: a concurrent drain must not
+            // report the same exit twice.
+            if state.notified.swap(true, Ordering::SeqCst) {
+                continue;
+            }
+            let stdout = {
+                let guard = state.stdout.lock().unwrap_or_else(|e| e.into_inner());
+                String::from_utf8_lossy(&guard).replace("\r\n", "\n")
+            };
+            let stderr = {
+                let guard = state.stderr.lock().unwrap_or_else(|e| e.into_inner());
+                String::from_utf8_lossy(&guard).replace("\r\n", "\n")
+            };
+            notices.push(CompletedJobNotice {
+                job_id: id.clone(),
+                exit_code,
+                elapsed_ms: state.started.elapsed().as_millis() as u64,
+                tail: completed_tail_preview(&stdout, &stderr),
+            });
+        }
+        notices
     }
 
     /// `(job_id, command)` for every live (not yet exited) job, insertion order.
@@ -832,6 +938,62 @@ mod tests {
             !crate::platform::pid_alive(pid),
             "dropping the registry must kill its children: {pid}"
         );
+    }
+
+    #[tokio::test]
+    async fn take_newly_completed_reports_each_exit_once_with_bounded_tail() {
+        let (dir, _guard) = temp_dir("castor_jobs_completed");
+        let registry = BackgroundJobRegistry::new();
+        let mut command = (1..=25)
+            .map(|i| format!("echo line-{i}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        command.push_str("; echo stderr-tail >&2");
+        let job = spawn_background(&registry, &command, &dir, &crate::config::SandboxConfig::default())
+            .await
+            .unwrap();
+        // Running jobs are never reported.
+        assert!(registry.take_newly_completed().is_empty());
+        job.wait_exit(Duration::from_secs(10)).await;
+        assert_eq!(job.exit_code(), Some(0));
+        let notices = registry.take_newly_completed();
+        assert_eq!(notices.len(), 1, "one exited job reported: {notices:?}");
+        let notice = &notices[0];
+        assert_eq!(notice.job_id, job.id());
+        assert_eq!(notice.exit_code, 0);
+        assert!(notice.tail.contains("line-25"), "tail: {}", notice.tail);
+        assert!(
+            !notice.tail.contains("line-1\n"),
+            "tail must be bounded to ~20 lines: {}",
+            notice.tail
+        );
+        assert!(
+            notice.tail.lines().count() <= COMPLETED_TAIL_MAX_LINES,
+            "tail lines: {}",
+            notice.tail.lines().count()
+        );
+        assert!(
+            notice.tail.len() <= COMPLETED_TAIL_MAX_BYTES,
+            "tail bytes: {}",
+            notice.tail.len()
+        );
+        // Single delivery: a second drain reports nothing.
+        assert!(
+            registry.take_newly_completed().is_empty(),
+            "each exit must be reported exactly once"
+        );
+    }
+
+    #[test]
+    fn completed_tail_preview_keeps_last_lines_and_byte_cap() {
+        let stdout: String = (1..=30).map(|i| format!("line-{i}\\n")).collect();
+        let tail = completed_tail_preview(&stdout, "err-tail");
+        assert!(tail.contains("err-tail"));
+        assert!(tail.lines().count() <= COMPLETED_TAIL_MAX_LINES);
+        assert!(tail.len() <= COMPLETED_TAIL_MAX_BYTES);
+        let long = "x".repeat(3000);
+        let tail = completed_tail_preview(&long, "");
+        assert_eq!(tail.len(), COMPLETED_TAIL_MAX_BYTES);
     }
 
     /// Retained exited jobs are capped: a long session that spawns many

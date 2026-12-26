@@ -38,6 +38,7 @@ fn live_config() -> Option<Config> {
         stop_command_linux: None,
         stop_command_macos: None,
         max_context: None,
+        max_slots: None,
         reasoning_effort: "high".to_string(),
         ports: castor::config::Ports::default(),
         max_concurrent_tasks: 1,
@@ -76,6 +77,8 @@ fn live_config() -> Option<Config> {
         sandbox_extra_write_paths: Vec::new(),
         sandbox_env_passthrough: Vec::new(),
         sandbox_fail_closed: None,
+        active_profile: None,
+        profiles: Default::default(),
         state_dir: std::env::temp_dir(),
     })
 }

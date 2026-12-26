@@ -28,7 +28,10 @@ use thiserror::Error;
 use tokio::process::Command;
 use tokio::sync::Mutex;
 
-use super::backend::{EngineProfile, effective_context_window, entry_context_window};
+use super::backend::{
+    EngineHealth, EngineProfile, effective_context_window, effective_hard_ceiling,
+    entry_context_window, health_from_json, max_slots_from_json,
+};
 use crate::config::Config;
 use crate::state::{AcquireResult, Locks, StateDir, WedgeCounter};
 
@@ -414,6 +417,68 @@ impl EngineLifecycle {
         EngineProfile::discover(&self.config, &self.client)
             .await
             .map_err(LifecycleError::Readiness)
+    }
+
+    /// Opportunistic runtime health telemetry: `/health` first, then
+    /// `/props`, then a top-level `/v1/models` `max_slots`. `None` when no
+    /// probe yields any field — callers must treat that as unknown, never
+    /// as zero. Never gates readiness.
+    pub async fn probe_health(&self) -> Option<EngineHealth> {
+        async fn fetch_first(lc: &EngineLifecycle, urls: &[String]) -> Option<Value> {
+            for url in urls {
+                let mut request = lc.client.get(url);
+                if let Some(key) = &lc.config.api_key {
+                    request = request.bearer_auth(key);
+                }
+                if let Ok(response) = request.send().await
+                    && response.status().is_success()
+                    && let Ok(json) = response.json::<Value>().await
+                {
+                    return Some(json);
+                }
+            }
+            None
+        }
+        if let Some(json) = fetch_first(self, &super::backend::health_candidates(&self.config)).await
+        {
+            let parsed = health_from_json(&json);
+            if parsed.max_slots.is_some()
+                || parsed.active_seqs.is_some()
+                || parsed.vram_free_gb.is_some()
+                || parsed.max_ctx.is_some()
+            {
+                return Some(parsed);
+            }
+        }
+        // `/props` and `/v1/models` carry slot capacity only.
+        if let Some(json) = fetch_first(self, &super::backend::props_candidates(&self.config)).await
+            && let Some(slots) = max_slots_from_json(&json)
+        {
+            return Some(EngineHealth {
+                max_slots: Some(slots),
+                active_seqs: None,
+                vram_free_gb: None,
+                max_ctx: None,
+            });
+        }
+        if let Some(url) = super::backend::models_url(&self.config)
+            && let Some(json) = fetch_first(self, &[url]).await
+            && let Some(slots) = max_slots_from_json(&json)
+        {
+            return Some(EngineHealth {
+                max_slots: Some(slots),
+                active_seqs: None,
+                vram_free_gb: None,
+                max_ctx: None,
+            });
+        }
+        None
+    }
+
+    /// Hard concurrency ceiling for the configured cap against discovered
+    /// (or configured) slot capacity; fail-safe to `1` when unknown.
+    pub fn effective_hard_ceiling(&self, slots: Option<usize>) -> usize {
+        effective_hard_ceiling(self.config.max_concurrent_tasks, slots)
     }
 
     /// The effective context window: the configured `max_context` capped by
@@ -2066,6 +2131,37 @@ mod tests {
         assert!(!profile.is_managed, "no launch_command configured");
 
         assert_eq!(lc.effective_max_context().await, Some(150000));
+    }
+
+    #[tokio::test]
+    async fn probe_health_reads_health_then_props_fallback() {
+        let (state, _guard) = tmp_state();
+        let app = Router::new()
+            .route(
+                "/health",
+                get(|| async {
+                    Json(json!({
+                        "status": "ok", "slots_total": 5, "active_seqs": 2,
+                        "vram_free_gb": 4.0, "max_ctx": 65536
+                    }))
+                }),
+            )
+            .route("/props", get(|| async { Json(json!({"total_slots": 99})) }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let root = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let mut cfg = test_config(&state, None, None);
+        cfg.base_url = Some(format!("{root}/v1"));
+        cfg.max_concurrent_tasks = 8;
+        let lc = EngineLifecycle::new(&cfg, &state);
+        let health = lc.probe_health().await.expect("health probe must parse");
+        assert_eq!(health.max_slots, Some(5), "/health wins over /props");
+        assert_eq!(health.active_seqs, Some(2));
+        assert_eq!(health.max_ctx, Some(65536));
+        assert_eq!(lc.effective_hard_ceiling(health.max_slots), 5);
+        assert_eq!(lc.effective_hard_ceiling(None), 1, "unknown fails safe");
     }
 
     #[tokio::test]

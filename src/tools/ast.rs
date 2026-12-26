@@ -260,7 +260,7 @@ fn infer_lang_ext_only(ext: &str) -> Option<SupportLang> {
         "tsx" => Some(SupportLang::Tsx),
         "go" => Some(SupportLang::Go),
         "c" => Some(SupportLang::C),
-        "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" => Some(SupportLang::Cpp),
+        "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "cu" | "cuh" => Some(SupportLang::Cpp),
         "java" => Some(SupportLang::Java),
         "cs" => Some(SupportLang::CSharp),
         "lua" => Some(SupportLang::Lua),
@@ -867,6 +867,11 @@ pub struct SyntaxErrorDetail {
     pub kind: String,
     /// Byte range `[start, end)` of the error node in the source.
     pub byte_range: (usize, usize),
+    /// Whether the node is a tree-sitter `is_missing` recovery artifact (a
+    /// synthesized expected token, e.g. a `;` or `)` the parser inserted).
+    /// Its `kind` is the expected token, not `"MISSING"`, so the gate must
+    /// consult this flag to recognise MISSING-only increments.
+    pub is_missing: bool,
 }
 
 /// Whether a tree-sitter node is an error-recovery artifact: the
@@ -965,6 +970,7 @@ fn collect_syntax_errors<'a>(
                 snippet,
                 kind: current.kind().to_string(),
                 byte_range: (range.start, range.end),
+                is_missing: current.is_missing(),
             });
             if errors.len() >= limit {
                 break;
@@ -1129,6 +1135,151 @@ pub fn count_syntax_errors_in_windows(
             })
             .count(),
     )
+}
+
+/// Whether `path` is a CUDA source/header (`.cu` / `.cuh`).
+///
+/// Upstream `ast-grep-language` parses CUDA as C++ with false baseline
+/// error nodes (e.g. `__global__` / `threadIdx`), so `edit_file` must
+/// never hard-reject a CUDA edit on that parse alone; callers downgrade
+/// it to a non-blocking warning, like `write_file` does.
+pub fn is_cuda_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cu") || ext.eq_ignore_ascii_case("cuh"))
+}
+
+/// One edited region, paired across the edit: `pre` is the byte range in
+/// the original text, `post` is the byte range of the replacement in the
+/// updated text, and `pure_deletion` marks a `new_string.is_empty()` edit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EditedByteSpan {
+    pub pre: (usize, usize),
+    pub post: (usize, usize),
+    pub pure_deletion: bool,
+}
+
+/// Byte-range intersection that also counts empty ranges: a zero-length
+/// error point inside (or at the boundary of) a span intersects it, and a
+/// zero-length post span (a pure deletion) intersects an error whose range
+/// contains the deletion point. Non-empty ranges intersect on strict
+/// overlap only.
+fn ranges_intersect(a: (usize, usize), b: (usize, usize)) -> bool {
+    if a.0 < b.1 && b.0 < a.1 {
+        return true;
+    }
+    if a.0 == a.1 && a.0 >= b.0 && a.0 <= b.1 {
+        return true;
+    }
+    if b.0 == b.1 && b.0 >= a.0 && b.0 <= a.1 {
+        return true;
+    }
+    false
+}
+
+/// Parse `content` as the language resolved for `path` and collect its
+/// syntax errors. Returns `None` when gating must not apply: empty or
+/// whitespace content, an unresolvable extension, or Markdown prose.
+fn collect_errors_for(path: &Path, content: &str) -> Option<Vec<SyntaxErrorDetail>> {
+    if content.trim().is_empty() {
+        return None;
+    }
+    let lang = infer_lang_by_extension(path)?;
+    if lang == SupportLang::Markdown {
+        return None;
+    }
+    let source = if lang == SupportLang::Html {
+        html_validation_text(content)
+    } else {
+        content.to_string()
+    };
+    let doc = lang.ast_grep(&source);
+    let mut errors = Vec::new();
+    collect_syntax_errors(&doc.root(), &source, &mut errors, 256);
+    Some(errors)
+}
+
+/// Byte-range-scoped worsening test for an `edit_file` (single or batch):
+/// `true` only when a post-edit error node's byte range intersects an
+/// edited (post) span and did not already exist at the matching pre-edit
+/// span for that same edit. Errors outside every edited span never veto,
+/// and MISSING-only errors intersecting a pure-deletion span are ignored
+/// (a deletion can synthesize a MISSING expected token without breaking
+/// the file). A MISSING point one token past a span (`let(` expecting a
+/// `)` after the next token) is caught through the span's line range
+/// only — never a ±line window. Returns `None` when either text is
+/// ungated, so the caller commits without gating; CUDA paths are also
+/// `None` here — the caller emits a non-blocking warning instead.
+pub fn syntax_errors_worsen_in_edited_spans(
+    path: &Path,
+    original: &str,
+    updated: &str,
+    spans: &[EditedByteSpan],
+) -> Option<bool> {
+    if is_cuda_path(path) || spans.is_empty() {
+        return None;
+    }
+    let before = collect_errors_for(path, original)?;
+    let after = collect_errors_for(path, updated)?;
+    for err in &after {
+        let mut intersecting: Vec<&EditedByteSpan> = spans
+            .iter()
+            .filter(|span| ranges_intersect(err.byte_range, span.post))
+            .collect();
+        let mut line_scoped = false;
+        if intersecting.is_empty() && (err.is_missing || err.kind == "MISSING") {
+            // MISSING nodes are zero-length points the parser inserts at
+            // the first token the edit made unparsable, which can sit
+            // just past the replaced bytes on the same line. Fall back
+            // to the span's line range for MISSING only; ERROR/UNDEFINED
+            // nodes stay strictly byte-intersecting.
+            line_scoped = true;
+            intersecting = spans
+                .iter()
+                .filter(|span| {
+                    ranges_intersect(err.byte_range, line_expand(updated, span.post))
+                })
+                .collect();
+        }
+        if intersecting.is_empty() {
+            continue;
+        }
+        if (err.is_missing || err.kind == "MISSING")
+            && intersecting
+                .iter()
+                .all(|span| span.pure_deletion)
+        {
+            continue;
+        }
+        let has_new = intersecting.iter().any(|span| {
+            !before.iter().any(|pre| {
+                if line_scoped {
+                    ranges_intersect(pre.byte_range, line_expand(original, span.pre))
+                } else {
+                    ranges_intersect(pre.byte_range, span.pre)
+                }
+            })
+        });
+        if has_new {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+/// Expand a byte range to the full line(s) it touches: from the start of
+/// the line containing `range.0` to the end of the line containing
+/// `range.1` (excluding the trailing newline). Used only for MISSING
+/// point errors; see [`syntax_errors_worsen_in_edited_spans`].
+fn line_expand(text: &str, range: (usize, usize)) -> (usize, usize) {
+    let start = text[..range.0.min(text.len())]
+        .rfind('\n')
+        .map_or(0, |idx| idx + 1);
+    let end = text
+        .get(range.1.min(text.len())..)
+        .and_then(|tail| tail.find('\n'))
+        .map_or(text.len(), |idx| range.1.min(text.len()) + idx);
+    (start, end)
 }
 
 fn walk_for_errors<'a>(
@@ -2442,6 +2593,62 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn syntax_worsen_ignores_missing_only_pure_deletion_and_unrelated_errors() {
+        // Deleting `;` synthesizes only a MISSING token: not a worsening.
+        let original = "fn f() {\n    let x = 1;\n}\n";
+        let updated = "fn f() {\n    let x = 1\n}\n";
+        let semi = original.find(';').unwrap();
+        assert_eq!(
+            syntax_errors_worsen_in_edited_spans(
+                std::path::Path::new("lib.rs"),
+                original,
+                updated,
+                &[EditedByteSpan {
+                    pre: (semi, semi + 1),
+                    post: (semi, semi),
+                    pure_deletion: true
+                }]
+            ),
+            Some(false)
+        );
+        // A new ERROR inside the edited span is a worsening.
+        let broken = "fn f() {\n    let x = ;\n}\n";
+        let start = original.find("let x = 1;").unwrap();
+        assert_eq!(
+            syntax_errors_worsen_in_edited_spans(
+                std::path::Path::new("lib.rs"),
+                original,
+                broken,
+                &[EditedByteSpan {
+                    pre: (start, start + "let x = 1;".len()),
+                    post: (start, start + "let x = ;".len()),
+                    pure_deletion: false
+                }]
+            ),
+            Some(true)
+        );
+        // CUDA never gates here (callers warn instead).
+        assert_eq!(
+            syntax_errors_worsen_in_edited_spans(
+                std::path::Path::new("kernel.cu"),
+                original,
+                broken,
+                &[EditedByteSpan {
+                    pre: (0, 1),
+                    post: (0, 1),
+                    pure_deletion: false
+                }]
+            ),
+            None
+        );
+        assert!(is_cuda_path(std::path::Path::new("kernel.CUH")));
+        assert_eq!(
+            infer_lang_by_extension(std::path::Path::new("kernel.cuh")),
+            Some(SupportLang::Cpp)
+        );
     }
 
     /// A pure C header whose comments mention C++-only tokens (`// class

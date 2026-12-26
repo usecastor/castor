@@ -6,10 +6,15 @@
 //!   lock is held by another live process, the server exits 0 with a single
 //!   stderr line `"status server already running"`.
 //! - **GET /task/:id/wait?timeout_s=N** — long-poll. Wakes on a terminal
-//!   transition (per-task broadcast channel) or a disk-mirror poll (500 ms)
+//!   transition (per-task broadcast channel) or a disk-mirror poll (2000 ms)
 //!   for tasks owned by other instances. Terminal ⇒ ALWAYS HTTP 200 JSON
 //!   (success OR failure — never masked). Timeout ⇒ 200 `{status:"executing",
 //!   timed_out:true}`. Unknown id ⇒ 404.
+//! - **GET /tasks/wait?ids=id1,id2,...&mode=all|any&timeout_s=N** and
+//!   **POST /tasks/wait** (`{ids, mode?, timeout_s?}`) — batch long-poll
+//!   over 1..=100 deduplicated ids. `all` waits for every id; `any` wakes
+//!   on the first terminal id and carries a `next_wait_url` for the rest.
+//!   Both return `{mode, completed, pending, slots_free, timed_out}`.
 //! - **GET /task/:id/status** — computed `elapsed_s` (queued AND executing).
 //!   Malformed disk file ⇒ 400 `{error}` (never 500).
 //!
@@ -32,8 +37,14 @@ use crate::platform::now_epoch_ms as now_ms;
 use crate::state::{AcquireResult, Locks, StateDir};
 use crate::task::registry::{DiskRead, TaskRecord, TaskRegistry, TaskStatus};
 
-/// Disk-mirror poll interval for cross-instance waiters (500 ms).
-const DISK_POLL_MS: u64 = 500;
+/// Disk-mirror poll interval for cross-instance waiters (2000 ms). The
+/// broadcast receiver is subscribed before waiting, so local terminal
+/// transitions wake instantly; this poll is only the cross-instance
+/// fallback, so it backs off to 2000 ms.
+const DISK_POLL_MS: u64 = 2000;
+
+/// Maximum number of task IDs accepted by a batch `/tasks/wait` request.
+const MAX_WAIT_IDS: usize = 100;
 
 /// Hard ceiling on a long-poll wait (24 h): an absurd `timeout_s` can never
 /// pin a server connection forever.
@@ -106,7 +117,12 @@ impl StatusServer {
         Router::new()
             .route("/task/{id}/wait", get(wait_handler))
             .route("/task/{id}/status", get(status_handler))
+            .route(
+                "/tasks/wait",
+                get(tasks_wait_handler).post(tasks_wait_post_handler),
+            )
             .route("/tasks/cancel_all", post(cancel_all_handler))
+            .route("/health", get(health_handler))
             .with_state(self.clone())
             .merge(super::trace::trace_router(
                 self.inner.registry.state_dir().clone(),
@@ -272,8 +288,418 @@ impl WaitQuery {
 }
 
 // ---------------------------------------------------------------------------
+// Batch wait (/tasks/wait)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct BatchWaitQuery {
+    ids: Option<String>,
+    mode: Option<String>,
+    #[serde(default = "default_timeout")]
+    timeout_s: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct BatchWaitBody {
+    #[serde(default)]
+    ids: Option<Vec<String>>,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    timeout_s: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaitMode {
+    All,
+    Any,
+}
+
+impl WaitMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            WaitMode::All => "all",
+            WaitMode::Any => "any",
+        }
+    }
+
+    fn parse(raw: Option<&str>) -> Result<Self, String> {
+        match raw {
+            None | Some("all") => Ok(WaitMode::All),
+            Some("any") => Ok(WaitMode::Any),
+            Some(other) => Err(format!(
+                "invalid mode '{other}' (expected \"all\" or \"any\")"
+            )),
+        }
+    }
+}
+
+fn bad_request(msg: &str) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        json!({"error": msg}).to_string(),
+    )
+        .into_response()
+}
+
+fn not_found_response(id: &str) -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        json!({"error": "task not found", "id": id}).to_string(),
+    )
+        .into_response()
+}
+
+/// Deduplicate ids, preserving first-occurrence order, and reject empty or
+/// over-limit lists. `entries` are already split (GET) or as supplied (POST).
+fn dedup_wait_ids(entries: Vec<String>) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new();
+    for entry in entries {
+        let id = entry.trim();
+        if id.is_empty() {
+            return Err("ids must not contain empty entries".to_string());
+        }
+        if !out.iter().any(|seen| seen == id) {
+            out.push(id.to_string());
+        }
+    }
+    if out.is_empty() {
+        return Err("ids must not be empty".to_string());
+    }
+    if out.len() > MAX_WAIT_IDS {
+        return Err(format!("too many ids: maximum is {MAX_WAIT_IDS}"));
+    }
+    Ok(out)
+}
+
+fn normalize_get_ids(raw: Option<String>) -> Result<Vec<String>, String> {
+    let Some(raw) = raw else {
+        return Err("ids must not be empty".to_string());
+    };
+    dedup_wait_ids(raw.split(',').map(str::to_string).collect())
+}
+
+fn normalize_post_ids(raw: Option<Vec<String>>) -> Result<Vec<String>, String> {
+    let Some(ids) = raw else {
+        return Err("ids must not be empty".to_string());
+    };
+    dedup_wait_ids(ids)
+}
+
+/// Concise receipt for one completed (terminal) task in a batch response:
+/// only the fields a caller needs to render a receipt, never the prompt.
+fn completed_receipt(rec: &TaskRecord) -> serde_json::Value {
+    let mut body = json!({
+        "id": rec.id,
+        "session_id": rec.session_id,
+        "status": rec.status,
+        "elapsed_s": elapsed_seconds(rec, now_ms()),
+    });
+    if let Some(output) = &rec.output {
+        body["output"] = json!(output);
+    }
+    if let Some(reason) = &rec.reason {
+        body["error"] = json!(reason);
+    }
+    body
+}
+
+/// Build a batch response body. `completed` carries terminal records in
+/// input order; `pending` carries non-terminal ids in input order.
+/// `next_wait_url` is set only for `mode=any` with a non-empty `pending`.
+fn batch_body(
+    mode: WaitMode,
+    completed: Vec<TaskRecord>,
+    pending: Vec<String>,
+    slots_free: usize,
+    timed_out: bool,
+    timeout_s: u64,
+) -> serde_json::Value {
+    let next_wait_url = if mode == WaitMode::Any && !pending.is_empty() {
+        Some(format!(
+            "/tasks/wait?ids={}&mode=any&timeout_s={timeout_s}",
+            pending.join(",")
+        ))
+    } else {
+        None
+    };
+    let mut body = json!({
+        "mode": mode.as_str(),
+        "completed": completed.iter().map(completed_receipt).collect::<Vec<_>>(),
+        "pending": pending,
+        "slots_free": slots_free,
+        "timed_out": timed_out,
+    });
+    if let Some(url) = next_wait_url {
+        body["next_wait_url"] = json!(url);
+    }
+    body
+}
+
+/// Number of task slots currently free: the effective concurrency ceiling
+/// for this state dir minus live slot leases. A slot lease whose owner pid
+/// is provably dead (local namespace) is stale and does not count; a
+/// foreign-namespace lease cannot be probed and counts as occupied
+/// (conservative). Capacity fails safe to 1 when config cannot be loaded,
+/// mirroring `Config::hard_ceiling`.
+fn slots_free(state: &StateDir) -> usize {
+    let capacity = slot_capacity(state);
+    let occupied = count_live_slots(state);
+    capacity.saturating_sub(occupied)
+}
+
+pub(crate) fn slot_capacity(state: &StateDir) -> usize {
+    let pinned = state.root().display().to_string();
+    let loaded = crate::config::load_with(move |key| {
+        if key == "CASTOR_STATE_DIR" {
+            Some(pinned.clone())
+        } else {
+            std::env::var(key).ok()
+        }
+    });
+    let Ok(loaded) = loaded else {
+        return 1;
+    };
+    // Live persisted AIMD capacity (`tasks/aimd.json`), when present,
+    // reflects the discovered/AIMD slot capacity. Without a configured
+    // `max_slots`, only `max_concurrent_tasks` bounds it (so a live
+    // `cwnd` of 8 yields 8, not the fail-safe `hard_ceiling(None) == 1`);
+    // with one, `cwnd` is clamped to `1..=config_cap`.
+    let config_cap = match loaded.config.effective_max_slots(None) {
+        Some(max_slots) => (loaded.config.max_concurrent_tasks as usize)
+            .min(max_slots)
+            .max(1),
+        None => (loaded.config.max_concurrent_tasks as usize).max(1),
+    };
+    if let Ok(raw) = std::fs::read_to_string(crate::task::semaphore::aimd_path(state))
+        && let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw)
+        && let Some(cwnd) = value.get("cwnd").and_then(serde_json::Value::as_u64)
+    {
+        return (cwnd as usize).clamp(1, config_cap);
+    }
+    loaded.config.hard_ceiling(None)
+}
+
+fn count_live_slots(state: &StateDir) -> usize {
+    let mut live = 0;
+    if let Ok(entries) = std::fs::read_dir(state.task_slots()) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.starts_with("slot_") || !name.ends_with(".json") {
+                continue;
+            }
+            let Ok(raw) = std::fs::read_to_string(entry.path()) else {
+                continue;
+            };
+            let Ok(slot) = serde_json::from_str::<crate::task::semaphore::Slot>(&raw) else {
+                continue;
+            };
+            if crate::platform::pid_scope_is_local(slot.pid_scope.as_deref())
+                && !crate::platform::pid_alive(slot.tenant)
+            {
+                continue; // stale lease: owner provably dead
+            }
+            live += 1;
+        }
+    }
+    live
+}
+
+// ---------------------------------------------------------------------------
 // Handlers
 // ---------------------------------------------------------------------------
+
+/// GET /health — liveness probe for the status server.
+async fn health_handler() -> (StatusCode, axum::Json<serde_json::Value>) {
+    (StatusCode::OK, axum::Json(json!({"status": "ok", "role": "status"})))
+}
+
+/// GET /tasks/wait?ids=id1,id2,...&mode=all|any&timeout_s=N
+///
+/// Batch long-poll: `all` (default) waits until every id is terminal,
+/// `any` wakes as soon as one id is terminal. Empty / over-limit ids and
+/// an invalid mode ⇒ 400; an unknown id ⇒ 404; a corrupt disk file ⇒ 400.
+/// Always 200 once waiting succeeds: `{mode, completed, pending,
+/// slots_free, timed_out}` (`mode=any` adds `next_wait_url` when
+/// `pending` is non-empty).
+async fn tasks_wait_handler(
+    State(server): State<StatusServer>,
+    Query(q): Query<BatchWaitQuery>,
+) -> Response {
+    let ids = match normalize_get_ids(q.ids) {
+        Ok(ids) => ids,
+        Err(msg) => return bad_request(&msg),
+    };
+    let mode = match WaitMode::parse(q.mode.as_deref()) {
+        Ok(mode) => mode,
+        Err(msg) => return bad_request(&msg),
+    };
+    batch_wait(
+        &server,
+        ids,
+        mode,
+        q.timeout_s,
+        Duration::from_secs(q.timeout_s.min(MAX_WAIT_TIMEOUT_S)),
+    )
+    .await
+}
+
+/// POST /tasks/wait with JSON body `{ids, mode?, timeout_s?}`.
+///
+/// Same semantics and status codes as the GET form.
+async fn tasks_wait_post_handler(
+    State(server): State<StatusServer>,
+    axum::Json(body): axum::Json<BatchWaitBody>,
+) -> Response {
+    let ids = match normalize_post_ids(body.ids) {
+        Ok(ids) => ids,
+        Err(msg) => return bad_request(&msg),
+    };
+    let mode = match WaitMode::parse(body.mode.as_deref()) {
+        Ok(mode) => mode,
+        Err(msg) => return bad_request(&msg),
+    };
+    let timeout_s = body.timeout_s.unwrap_or_else(default_timeout);
+    batch_wait(
+        &server,
+        ids,
+        mode,
+        timeout_s,
+        Duration::from_secs(timeout_s.min(MAX_WAIT_TIMEOUT_S)),
+    )
+    .await
+}
+
+enum LoadedRecord {
+    Found(Box<TaskRecord>),
+    NotFound,
+    Corrupt(String),
+}
+
+/// Load one record, memory first then the disk mirror off the async
+/// worker threads, distinguishing unknown from corrupt.
+async fn load_record(reg: &TaskRegistry, id: &str) -> LoadedRecord {
+    if let Some(rec) = reg.get(id).await {
+        return LoadedRecord::Found(Box::new(rec));
+    }
+    match tokio::task::spawn_blocking({
+        let reg = reg.clone();
+        let id = id.to_string();
+        move || reg.read_disk(&id)
+    })
+    .await
+    {
+        Ok(DiskRead::Ok(rec)) => LoadedRecord::Found(rec),
+        Ok(DiskRead::NotFound) => LoadedRecord::NotFound,
+        Ok(DiskRead::Corrupt(msg)) => LoadedRecord::Corrupt(msg),
+        Err(e) => LoadedRecord::Corrupt(e.to_string()),
+    }
+}
+
+/// Core batch wait. Subscribes to every non-terminal id's broadcast
+/// channel before polling (forwarded into one wake channel, so a local
+/// terminal transition wakes the wait immediately); the disk-mirror
+/// poll at `DISK_POLL_MS` only covers cross-instance tasks.
+async fn batch_wait(
+    server: &StatusServer,
+    ids: Vec<String>,
+    mode: WaitMode,
+    timeout_s: u64,
+    timeout: Duration,
+) -> Response {
+    let reg = &server.inner.registry;
+
+    // One forwarder per id: broadcast receivers are per-task, so fan
+    // them into a single wake channel instead of selecting over a
+    // dynamic set of receivers.
+    let (wake_tx, mut wake_rx) = tokio::sync::mpsc::channel::<()>(ids.len().max(1));
+    let mut forwarders = tokio::task::JoinSet::new();
+    for id in &ids {
+        let mut rx = reg.subscribe_terminal(id).await;
+        let tx = wake_tx.clone();
+        forwarders.spawn(async move {
+            while rx.recv().await.is_ok() {
+                if tx.send(()).await.is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    drop(wake_tx);
+
+    let deadline = tokio::time::Instant::now() + timeout;
+    let result = loop {
+        // Snapshot every id (unknown / corrupt aborts before waiting
+        // any longer than the first snapshot).
+        let mut completed: Vec<TaskRecord> = Vec::new();
+        let mut pending: Vec<String> = Vec::new();
+        let mut failure: Option<Response> = None;
+        for id in &ids {
+            match load_record(reg, id).await {
+                LoadedRecord::Found(rec) => {
+                    if rec.status.is_terminal() {
+                        completed.push(*rec);
+                    } else {
+                        pending.push(id.clone());
+                    }
+                }
+                LoadedRecord::NotFound => {
+                    failure = Some(not_found_response(id));
+                    break;
+                }
+                LoadedRecord::Corrupt(msg) => {
+                    failure = Some(bad_request(&format!("malformed task file: {msg}")));
+                    break;
+                }
+            }
+        }
+        if let Some(resp) = failure {
+            break resp;
+        }
+        let satisfied = match mode {
+            WaitMode::All => pending.is_empty(),
+            WaitMode::Any => !completed.is_empty(),
+        };
+        if satisfied {
+            break (
+                StatusCode::OK,
+                batch_body(
+                    mode,
+                    completed,
+                    pending,
+                    slots_free(&server.inner.state),
+                    false,
+                    timeout_s,
+                )
+                .to_string(),
+            )
+                .into_response();
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break (
+                StatusCode::OK,
+                batch_body(
+                    mode,
+                    completed,
+                    pending,
+                    slots_free(&server.inner.state),
+                    true,
+                    timeout_s,
+                )
+                .to_string(),
+            )
+                .into_response();
+        }
+        let wait_dur = remaining.min(Duration::from_millis(DISK_POLL_MS));
+        tokio::select! {
+            _ = wake_rx.recv() => {}
+            _ = tokio::time::sleep(wait_dur) => {}
+        }
+    };
+    forwarders.abort_all();
+    result
+}
 
 /// GET /task/:id/wait?timeout_s=N
 ///
@@ -293,10 +719,10 @@ async fn wait_handler(
     // does not wait out the 30 s background reaper tick.
     if let Some(rec) = reg.get(&id).await {
         if rec.status.is_terminal() {
-            return task_response(&rec).into_response();
+            return task_response_with_slots(&rec, slots_free(&server.inner.state)).into_response();
         }
         if let Some(rec) = reconcile_dead_worker(reg, &id).await {
-            return task_response(&rec).into_response();
+            return task_response_with_slots(&rec, slots_free(&server.inner.state)).into_response();
         }
     } else {
         // Not in memory: check disk.
@@ -308,11 +734,11 @@ async fn wait_handler(
         .await;
         match disk {
             Ok(DiskRead::Ok(rec)) if rec.status.is_terminal() => {
-                return task_response(&rec).into_response();
+                return task_response_with_slots(&rec, slots_free(&server.inner.state)).into_response();
             }
             Ok(DiskRead::Ok(_)) => {
                 if let Some(rec) = reconcile_dead_worker(reg, &id).await {
-                    return task_response(&rec).into_response();
+                    return task_response_with_slots(&rec, slots_free(&server.inner.state)).into_response();
                 }
             }
             Ok(DiskRead::NotFound) => {
@@ -349,7 +775,7 @@ async fn wait_handler(
     if let Some(rec) = reg.get(&id).await
         && rec.status.is_terminal()
     {
-        return task_response(&rec).into_response();
+        return task_response_with_slots(&rec, slots_free(&server.inner.state)).into_response();
     }
     // Also check disk (cross-instance), off the async worker threads.
     let reg = reg.clone();
@@ -358,13 +784,13 @@ async fn wait_handler(
         tokio::task::spawn_blocking(move || reg.read_disk(&id_for_disk)).await
         && rec.status.is_terminal()
     {
-        return task_response(&rec).into_response();
+        return task_response_with_slots(&rec, slots_free(&server.inner.state)).into_response();
     }
 
     // Timed out.
     (
         StatusCode::OK,
-        json!({"status": "executing", "timed_out": true}).to_string(),
+        json!({"status": "executing", "timed_out": true, "slots_free": slots_free(&server.inner.state)}).to_string(),
     )
         .into_response()
 }
@@ -622,7 +1048,7 @@ async fn cancel_all_handler(
 /// `reason` and `output` appear only when set, so a completed record carries
 /// its full report exactly once (`output`) and never duplicates it as
 /// `reason`.
-fn task_response(rec: &TaskRecord) -> (StatusCode, String) {
+fn task_body(rec: &TaskRecord) -> serde_json::Value {
     let now = now_ms();
     let elapsed_s = elapsed_seconds(rec, now);
     let mut body = json!({
@@ -642,6 +1068,18 @@ fn task_response(rec: &TaskRecord) -> (StatusCode, String) {
     if let Some(output) = &rec.output {
         body["output"] = json!(output);
     }
+    body
+}
+
+fn task_response(rec: &TaskRecord) -> (StatusCode, String) {
+    (StatusCode::OK, task_body(rec).to_string())
+}
+
+/// `task_response` plus the current `slots_free` count, for the single
+/// `/task/{id}/wait` long-poll (the status endpoint keeps the bare shape).
+fn task_response_with_slots(rec: &TaskRecord, slots_free: usize) -> (StatusCode, String) {
+    let mut body = task_body(rec);
+    body["slots_free"] = json!(slots_free);
     (StatusCode::OK, body.to_string())
 }
 
@@ -1075,7 +1513,7 @@ pub async fn run_wait_cli(
     // Fast-path: check if task is already terminal on disk.
     match reg.read_disk(task_id) {
         DiskRead::Ok(rec) if rec.status.is_terminal() => {
-            let (_, body) = task_response(&rec);
+            let (_, body) = task_response_with_slots(&rec, slots_free(state));
             return Ok(body);
         }
         DiskRead::Corrupt(msg) => {
@@ -1142,7 +1580,7 @@ pub async fn run_wait_cli(
     loop {
         match reg.read_disk(task_id) {
             DiskRead::Ok(rec) if rec.status.is_terminal() => {
-                let (_, body) = task_response(&rec);
+                let (_, body) = task_response_with_slots(&rec, slots_free(state));
                 return Ok(body);
             }
             DiskRead::Ok(_) => {
@@ -1150,7 +1588,7 @@ pub async fn run_wait_cli(
                 // one transition): the CLI never waits out the background
                 // reaper tick for a task whose worker is already dead.
                 if let Some(rec) = reconcile_dead_worker(&reg, task_id).await {
-                    let (_, body) = task_response(&rec);
+                    let (_, body) = task_response_with_slots(&rec, slots_free(state));
                     return Ok(body);
                 }
             }
@@ -1163,13 +1601,164 @@ pub async fn run_wait_cli(
         if tokio::time::Instant::now() >= deadline {
             let body = json!({
                 "status": "executing",
-                "timed_out": true
+                "timed_out": true,
+                "slots_free": slots_free(state)
             });
             return Ok(body.to_string());
         }
 
         tokio::time::sleep(poll_interval).await;
     }
+}
+
+/// CLI handler for `castor wait <ids...> [--mode all|any] [--timeout-s N]`.
+///
+/// A single id delegates to [`run_wait_cli`] (`/task/{id}/wait`); two or
+/// more ids long-poll the batch endpoint `/tasks/wait?ids=...&mode=...`
+/// on every candidate status port, falling back to disk-mirror polling
+/// (rendered through [`batch_body`]) when no candidate answers.
+pub async fn run_wait_cli_multi(
+    state: &StateDir,
+    ids: &[String],
+    timeout_s: u64,
+    override_port: Option<u16>,
+    mode: &str,
+) -> Result<String, String> {
+    let mode = WaitMode::parse(Some(mode))?;
+    let ids = dedup_wait_ids(ids.to_vec())?;
+    if ids.len() == 1 {
+        return run_wait_cli(state, &ids[0], timeout_s, override_port).await;
+    }
+    let reg = TaskRegistry::new(state);
+
+    // Fast path: every id is already on disk and the mode is satisfied.
+    let mut loaded: Vec<TaskRecord> = Vec::new();
+    let mut all_found = true;
+    for id in &ids {
+        match reg.read_disk(id) {
+            DiskRead::Ok(rec) => loaded.push(*rec),
+            DiskRead::Corrupt(msg) => return Err(format!("malformed task file: {msg}")),
+            DiskRead::NotFound => {
+                all_found = false;
+                break;
+            }
+        }
+    }
+    if all_found {
+        let (completed, pending) = split_completed(&loaded, &ids);
+        if matches!(mode, WaitMode::All) && pending.is_empty()
+            || matches!(mode, WaitMode::Any) && !completed.is_empty()
+        {
+            return Ok(batch_body(
+                mode,
+                completed,
+                pending,
+                slots_free(state),
+                false,
+                timeout_s,
+            )
+            .to_string());
+        }
+    }
+
+    let configured = override_port
+        .or_else(|| {
+            std::env::var("CASTOR_PORT_STATUS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u16>().ok())
+                .filter(|p| *p != 0)
+        })
+        .unwrap_or_else(|| active_status_port(state, DEFAULT_STATUS_PORT));
+    let joined = ids.join(",");
+    let mut candidate_urls = Vec::new();
+    for p in status_port_candidates(configured) {
+        if p == 0 {
+            continue;
+        }
+        candidate_urls.push(format!(
+            "http://127.0.0.1:{p}/tasks/wait?ids={joined}&mode={}&timeout_s={timeout_s}",
+            mode.as_str()
+        ));
+    }
+    let http_client = crate::engine::tls::build(|b| {
+        b.timeout(Duration::from_secs(timeout_s.saturating_add(5)))
+            .connect_timeout(Duration::from_millis(300))
+    });
+    let mut probe = tokio::task::JoinSet::new();
+    for url in &candidate_urls {
+        let client = http_client.clone();
+        let url = url.clone();
+        probe.spawn(async move { try_wait_candidate_urls(&client, &[url]).await });
+    }
+    while let Some(joined_body) = probe.join_next().await {
+        if let Ok(Some(body)) = joined_body {
+            return Ok(body);
+        }
+    }
+
+    // Disk fallback: poll until satisfied or the deadline passes.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_s);
+    loop {
+        let mut loaded: Vec<TaskRecord> = Vec::new();
+        for id in &ids {
+            match reg.read_disk(id) {
+                DiskRead::Ok(rec) => loaded.push(*rec),
+                DiskRead::Corrupt(msg) => return Err(format!("malformed task file: {msg}")),
+                DiskRead::NotFound => break,
+            }
+        }
+        if loaded.len() == ids.len() {
+            let (completed, pending) = split_completed(&loaded, &ids);
+            if matches!(mode, WaitMode::All) && pending.is_empty()
+                || matches!(mode, WaitMode::Any) && !completed.is_empty()
+            {
+                return Ok(batch_body(
+                    mode,
+                    completed,
+                    pending,
+                    slots_free(state),
+                    false,
+                    timeout_s,
+                )
+                .to_string());
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            // `loaded` may be a prefix (a NotFound broke the scan): every
+            // id without a terminal record is pending, missing included.
+            let (completed, mut pending) = split_completed(&loaded, &ids);
+            for id in &ids[loaded.len()..] {
+                if !completed.iter().any(|rec| &rec.id == id) {
+                    pending.push(id.clone());
+                }
+            }
+            return Ok(batch_body(
+                mode,
+                completed,
+                pending,
+                slots_free(state),
+                true,
+                timeout_s,
+            )
+            .to_string());
+        }
+        tokio::time::sleep(Duration::from_millis(DISK_POLL_MS)).await;
+    }
+}
+
+/// Split loaded records (aligned with `ids`) into terminal `completed`
+/// records and non-terminal `pending` ids, preserving input order.
+fn split_completed(loaded: &[TaskRecord], ids: &[String]) -> (Vec<TaskRecord>, Vec<String>) {
+    let mut completed = Vec::new();
+    let mut pending = Vec::new();
+    for (id, rec) in ids.iter().zip(loaded.iter()) {
+        if rec.status.is_terminal() {
+            completed.push(rec.clone());
+        } else {
+            pending.push(id.clone());
+        }
+    }
+    (completed, pending)
 }
 
 // ---------------------------------------------------------------------------
@@ -1191,6 +1780,54 @@ mod tests {
         (s, guard)
     }
 
+    /// `slots_free` reflects the live persisted AIMD `cwnd` in
+    /// `tasks/aimd.json` instead of failing safe to `hard_ceiling(None) == 1`
+    /// when `max_slots` is unset.
+    #[test]
+    fn slots_free_reads_live_aimd_cwnd() {
+        let (state, _guard) = tmp_state();
+        let write_aimd = |cwnd: usize| {
+            std::fs::create_dir_all(state.tasks()).unwrap();
+            let body = json!({
+                "cwnd": cwnd,
+                "max_cap": cwnd,
+                "last_update_ms": 0,
+                "last_reason": "test",
+            });
+            std::fs::write(
+                crate::task::semaphore::aimd_path(&state),
+                body.to_string(),
+            )
+            .unwrap();
+        };
+        write_aimd(8);
+        assert_eq!(slot_capacity(&state), 8);
+        assert_eq!(slots_free(&state), 8, "no live slot leases");
+        write_aimd(3);
+        assert_eq!(slots_free(&state), 3);
+        // Above the `max_concurrent_tasks` default cap (8) clamps down.
+        write_aimd(64);
+        assert_eq!(slots_free(&state), 8);
+        // Corrupt AIMD state falls back to the configured ceiling.
+        std::fs::write(
+            crate::task::semaphore::aimd_path(&state),
+            "not-json",
+        )
+        .unwrap();
+        assert_eq!(slot_capacity(&state), 1);
+    }
+
+    #[tokio::test]
+    async fn health_endpoint_returns_200() {
+        let (state, _guard) = tmp_state();
+        let server = StatusServer::new(&state);
+        let addr = server.serve_ephemeral().await.unwrap();
+        let (status, body) = http_get(&addr, "/health").await;
+        assert_eq!(status, 200, "health body: {body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v, json!({"status": "ok", "role": "status"}));
+    }
+
     /// The wait/status response carries the worker's full final report:
     /// a completed record's `output` survives into the JSON body verbatim.
     #[test]
@@ -1206,6 +1843,9 @@ mod tests {
             pid: None,
             pid_scope: None,
             heartbeat: 0,
+            last_prompt_tokens: None,
+            queue_reason: None,
+            read_only: false,
             created_at: 0,
             started_at: None,
             ended_at: None,
@@ -1238,6 +1878,9 @@ mod tests {
             pid: None,
             pid_scope: None,
             heartbeat: 0,
+            last_prompt_tokens: None,
+            queue_reason: None,
+            read_only: false,
             created_at: 0,
             started_at: None,
             ended_at: None,
@@ -1318,6 +1961,21 @@ mod tests {
         let url = format!("http://{addr}{path}");
         let client = reqwest::Client::new();
         let res = client.post(&url).send().await.unwrap();
+        let status = res.status().as_u16();
+        let body = res.text().await.unwrap();
+        (status, body)
+    }
+
+    async fn http_post_json(addr: &SocketAddr, path: &str, payload: &str) -> (u16, String) {
+        let url = format!("http://{addr}{path}");
+        let client = reqwest::Client::new();
+        let res = client
+            .post(&url)
+            .header("content-type", "application/json")
+            .body(payload.to_string())
+            .send()
+            .await
+            .unwrap();
         let status = res.status().as_u16();
         let body = res.text().await.unwrap();
         (status, body)
@@ -2759,5 +3417,236 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), 200);
+    }
+
+    #[tokio::test]
+    async fn tasks_wait_mode_all_waits_for_every_id() {
+        let (state, _guard) = tmp_state();
+        let server = StatusServer::new(&state);
+        let reg = server.inner.registry.clone();
+        let addr = server.serve_ephemeral().await.unwrap();
+
+        let first = reg.create("first task", "/tmp", "sb_all_1").await.unwrap();
+        let second = reg.create("second task", "/tmp", "sb_all_2").await.unwrap();
+        let _ = reg.transition(&first, TaskStatus::Executing, None).await.unwrap();
+        let _ = reg.transition(&second, TaskStatus::Executing, None).await.unwrap();
+        let _ = reg
+            .transition_with_output(
+                &first,
+                TaskStatus::Completed,
+                None,
+                Some("first report".into()),
+            )
+            .await
+            .unwrap();
+
+        let reg2 = reg.clone();
+        let first2 = first.clone();
+        let second2 = second.clone();
+        let handle = tokio::spawn(async move {
+            http_get(
+                &addr,
+                &format!("/tasks/wait?ids={first2},{second2}&mode=all&timeout_s=5"),
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let _ = reg2
+            .transition(&second, TaskStatus::Failed, Some("boom".into()))
+            .await
+            .unwrap();
+
+        let (status, body) = handle.await.unwrap();
+        assert_eq!(status, 200, "batch wait must return 200: {body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["mode"], "all");
+        assert_eq!(v["timed_out"], false);
+        assert_eq!(v["pending"], serde_json::json!([]));
+        assert!(v["slots_free"].is_number(), "slots_free must be present: {body}");
+        let completed = v["completed"].as_array().expect("completed array");
+        assert_eq!(completed.len(), 2, "both ids must complete: {body}");
+        assert_eq!(completed[0]["id"], first);
+        assert_eq!(completed[0]["session_id"], "sb_all_1");
+        assert_eq!(completed[0]["status"], "completed");
+        assert!(completed[0]["elapsed_s"].is_number());
+        assert_eq!(completed[0]["output"], "first report");
+        assert!(completed[0].get("error").is_none());
+        assert_eq!(completed[1]["id"], second);
+        assert_eq!(completed[1]["status"], "failed");
+        assert_eq!(completed[1]["error"], "boom");
+    }
+
+    #[tokio::test]
+    async fn tasks_wait_mode_any_wakes_on_first_terminal_with_next_wait_url() {
+        let (state, _guard) = tmp_state();
+        let server = StatusServer::new(&state);
+        let reg = server.inner.registry.clone();
+        let addr = server.serve_ephemeral().await.unwrap();
+
+        let first = reg.create("first task", "/tmp", "sb_any_1").await.unwrap();
+        let second = reg.create("second task", "/tmp", "sb_any_2").await.unwrap();
+        let _ = reg.transition(&first, TaskStatus::Executing, None).await.unwrap();
+        let _ = reg.transition(&second, TaskStatus::Executing, None).await.unwrap();
+
+        let reg2 = reg.clone();
+        let first2 = first.clone();
+        let second2 = second.clone();
+        let handle = tokio::spawn(async move {
+            http_get(
+                &addr,
+                &format!("/tasks/wait?ids={first2},{second2}&mode=any&timeout_s=5"),
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let _ = reg2
+            .transition(&first, TaskStatus::Completed, None)
+            .await
+            .unwrap();
+
+        let (status, body) = handle.await.unwrap();
+        assert_eq!(status, 200, "batch any wait must return 200: {body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["mode"], "any");
+        assert_eq!(v["timed_out"], false);
+        assert!(v["slots_free"].is_number());
+        let completed = v["completed"].as_array().expect("completed array");
+        assert_eq!(completed.len(), 1, "only the first id is terminal: {body}");
+        assert_eq!(completed[0]["id"], first);
+        assert_eq!(v["pending"], serde_json::json!([second]));
+        let next = v["next_wait_url"]
+            .as_str()
+            .expect("next_wait_url must be present while pending is non-empty");
+        assert!(next.starts_with("/tasks/wait?ids="), "next_wait_url: {next}");
+        assert!(next.contains(&second), "next_wait_url must target the pending id: {next}");
+        assert!(next.contains("mode=any"), "next_wait_url must preserve mode: {next}");
+    }
+
+    #[tokio::test]
+    async fn tasks_wait_post_waits_with_json_body() {
+        let (state, _guard) = tmp_state();
+        let server = StatusServer::new(&state);
+        let reg = server.inner.registry.clone();
+        let addr = server.serve_ephemeral().await.unwrap();
+
+        let done = reg.create("done task", "/tmp", "sb_post_1").await.unwrap();
+        let _ = reg
+            .transition_with_output(&done, TaskStatus::Completed, None, Some("posted".into()))
+            .await
+            .unwrap();
+        let active = reg.create("active task", "/tmp", "sb_post_2").await.unwrap();
+        let _ = reg.transition(&active, TaskStatus::Executing, None).await.unwrap();
+
+        let payload = format!(r#"{{"ids": ["{done}", "{active}"], "mode": "any", "timeout_s": 5}}"#);
+        let (status, body) = http_post_json(&addr, "/tasks/wait", &payload).await;
+        assert_eq!(status, 200, "POST batch wait must return 200: {body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["mode"], "any");
+        assert_eq!(v["timed_out"], false);
+        assert_eq!(v["completed"].as_array().unwrap().len(), 1);
+        assert_eq!(v["completed"][0]["output"], "posted");
+        assert_eq!(v["pending"], serde_json::json!([active]));
+        assert!(v["next_wait_url"].is_string());
+    }
+
+    #[tokio::test]
+    async fn tasks_wait_timeout_reports_pending() {
+        let (state, _guard) = tmp_state();
+        let server = StatusServer::new(&state);
+        let reg = server.inner.registry.clone();
+        let addr = server.serve_ephemeral().await.unwrap();
+
+        let id = reg.create("slow task", "/tmp", "sb_timeout").await.unwrap();
+        let _ = reg.transition(&id, TaskStatus::Executing, None).await.unwrap();
+
+        let (status, body) = http_get(&addr, &format!("/tasks/wait?ids={id}&timeout_s=1")).await;
+        assert_eq!(status, 200);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["mode"], "all", "mode defaults to all");
+        assert_eq!(v["timed_out"], true);
+        assert_eq!(v["completed"], serde_json::json!([]));
+        assert_eq!(v["pending"], serde_json::json!([id]));
+        assert!(v["slots_free"].is_number());
+    }
+
+    #[tokio::test]
+    async fn tasks_wait_rejects_unknown_empty_and_invalid_requests() {
+        let (state, _guard) = tmp_state();
+        let server = StatusServer::new(&state);
+        let addr = server.serve_ephemeral().await.unwrap();
+
+        let (status, _) = http_get(&addr, "/tasks/wait?ids=nonexistent_xyz&timeout_s=1").await;
+        assert_eq!(status, 404, "unknown id must be 404");
+
+        let (status, _) = http_get(&addr, "/tasks/wait?timeout_s=1").await;
+        assert_eq!(status, 400, "missing ids must be 400");
+
+        let (status, _) = http_get(&addr, "/tasks/wait?ids=&timeout_s=1").await;
+        assert_eq!(status, 400, "empty ids must be 400");
+
+        let (status, _) = http_get(&addr, "/tasks/wait?ids=a&mode=bogus&timeout_s=1").await;
+        assert_eq!(status, 400, "invalid mode must be 400");
+
+        let too_many: Vec<String> = (0..=MAX_WAIT_IDS).map(|n| format!("id{n}")).collect();
+        let (status, _) = http_get(
+            &addr,
+            &format!("/tasks/wait?ids={}&timeout_s=1", too_many.join(",")),
+        )
+        .await;
+        assert_eq!(status, 400, "too many ids must be 400");
+
+        let (status, _) = http_post_json(&addr, "/tasks/wait", r#"{"ids": []}"#).await;
+        assert_eq!(status, 400, "empty POST ids must be 400");
+
+        let (status, _) =
+            http_post_json(&addr, "/tasks/wait", r#"{"ids": ["a"], "mode": "sometimes"}"#).await;
+        assert_eq!(status, 400, "invalid POST mode must be 400");
+    }
+
+    #[tokio::test]
+    async fn tasks_wait_deduplicates_ids_and_single_wait_reports_slots_free() {
+        let (state, _guard) = tmp_state();
+        let server = StatusServer::new(&state);
+        let reg = server.inner.registry.clone();
+        let addr = server.serve_ephemeral().await.unwrap();
+
+        let id = reg.create("dup task", "/tmp", "sb_dup").await.unwrap();
+        let _ = reg.transition(&id, TaskStatus::Completed, None).await.unwrap();
+
+        let (status, body) = http_get(&addr, &format!("/tasks/wait?ids={id},{id}&timeout_s=2")).await;
+        assert_eq!(status, 200);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            v["completed"].as_array().unwrap().len(),
+            1,
+            "duplicate ids must collapse: {body}"
+        );
+
+        let (status, body) = http_get(&addr, &format!("/task/{id}/wait")).await;
+        assert_eq!(status, 200);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(
+            v["slots_free"].is_number(),
+            "single wait must report slots_free: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_wait_cli_multi_instant_terminal_from_disk() {
+        let (state, _guard) = tmp_state();
+        let reg = TaskRegistry::new(&state);
+        let first = reg.create("one", "/tmp", "sm_1").await.unwrap();
+        let second = reg.create("two", "/tmp", "sm_2").await.unwrap();
+        let _ = reg.transition(&first, TaskStatus::Completed, None).await.unwrap();
+        let _ = reg.transition(&second, TaskStatus::Failed, Some("no".into())).await.unwrap();
+
+        let output = run_wait_cli_multi(&state, &[first, second], 5, Some(59999), "all")
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(v["mode"], "all");
+        assert_eq!(v["completed"].as_array().unwrap().len(), 2);
+        assert_eq!(v["timed_out"], false);
+        assert!(v["slots_free"].is_number());
     }
 }

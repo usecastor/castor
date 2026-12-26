@@ -138,10 +138,33 @@ pub const PROXY_TOOLS: [&str; 12] = [
     "web_fetch",
 ];
 
+/// The read-only subset of [`PROXY_TOOLS`] exposed under a `read_only`
+/// dispatch: no writes, no `job` control, no `ast_*` mutation. `bash` calls
+/// still pass the Rust-side read-only command classifier.
+pub const READ_ONLY_PROXY_TOOLS: [&str; 7] = [
+    "read_file",
+    "list_dir",
+    "search_code",
+    "bash",
+    "web",
+    "web_search",
+    "web_fetch",
+];
+
+/// Whether a proxy tool is permitted under a `read_only` dispatch.
+pub fn is_read_only_proxy_tool(name: &str) -> bool {
+    READ_ONLY_PROXY_TOOLS.contains(&name)
+}
+
 /// The `PROXY_TOOLS` list rendered as a Python set literal, embedded in the
 /// worker bootstrap so the allowlist exists exactly once.
-fn proxy_tools_py_set() -> String {
-    let items: Vec<String> = PROXY_TOOLS.iter().map(|t| format!("'{t}'")).collect();
+fn proxy_tools_py_set_for(read_only: bool) -> String {
+    let tools: &[&str] = if read_only {
+        &READ_ONLY_PROXY_TOOLS
+    } else {
+        &PROXY_TOOLS
+    };
+    let items: Vec<String> = tools.iter().map(|t| format!("'{t}'")).collect();
     format!("{{{}}}", items.join(", "))
 }
 
@@ -618,13 +641,14 @@ impl Worker {
     /// platform-preferred order. `workspace_root` is the child's cwd; the
     /// audit-hook policy is derived from `sandbox_root` + `cfg` (the
     /// workspace the sandbox policy authorizes).
-    async fn spawn(
+    async fn spawn_with_read_only(
         workspace_root: &Path,
         sandbox_root: &Path,
         cfg: &SandboxConfig,
+        read_only: bool,
     ) -> Result<Self, ToolError> {
         let bootstrap = BOOTSTRAP
-            .replace("__PROXY_TOOLS__", &proxy_tools_py_set())
+            .replace("__PROXY_TOOLS__", &proxy_tools_py_set_for(read_only))
             .replace("__SANDBOX_POLICY__", &sandbox_policy_py(sandbox_root, cfg));
         let scratch_tmp = workspace_root.join(".scratch").join("tmp");
         let _ = std::fs::create_dir_all(&scratch_tmp);
@@ -761,6 +785,7 @@ pub struct Codemode {
     workspace_root: PathBuf,
     sandbox_cfg: SandboxConfig,
     slot: Mutex<Slot>,
+    read_only: bool,
 }
 
 impl Codemode {
@@ -771,7 +796,19 @@ impl Codemode {
             workspace_root: crate::platform::to_host_path(workspace_root.into()),
             sandbox_cfg,
             slot: Mutex::new(Slot::Empty),
+            read_only: false,
         }
+    }
+
+    /// Restrict the `tools` proxy to [`READ_ONLY_PROXY_TOOLS`].
+    pub fn with_read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
+        self
+    }
+
+    /// Whether this holder is in read-only mode.
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
     }
 
     /// The canonical `execute` tool schema.
@@ -827,10 +864,11 @@ impl Codemode {
         let mut worker = match taken {
             Slot::Live(w) => *w,
             Slot::Empty => {
-                Worker::spawn(
+                Worker::spawn_with_read_only(
                     &self.workspace_root,
                     &self.workspace_root,
                     &self.sandbox_cfg,
+                    self.read_only,
                 )
                 .await?
             }
@@ -1102,6 +1140,31 @@ mod tests {
             out.contains("EOF when reading a line"),
             "stdin is an empty StringIO: {out}"
         );
+    }
+
+    #[test]
+    fn read_only_proxy_tools_exclude_writes_and_job() {
+        for ok in ["read_file", "list_dir", "search_code", "bash", "web", "web_search", "web_fetch"] {
+            assert!(is_read_only_proxy_tool(ok), "{ok} allowed");
+        }
+        for bad in ["write_file", "edit_file", "job", "ast_search", "ast_replace", "execute"] {
+            assert!(!is_read_only_proxy_tool(bad), "{bad} rejected");
+        }
+        assert!(proxy_tools_py_set_for(true).contains("'read_file'"));
+        assert!(!proxy_tools_py_set_for(true).contains("'write_file'"));
+        assert!(proxy_tools_py_set_for(false).contains("'write_file'"));
+    }
+
+    #[tokio::test]
+    async fn read_only_execute_proxy_rejects_write_tools() {
+        let (ws, _guard) = temp_workspace();
+        let exec = CompositeExecutor::new(&ws, None).unwrap().with_read_only(true);
+        let out = run(&exec, "tools.write_file(path='x.txt', content='y')").await.unwrap();
+        assert!(out.contains("not exposed through the proxy"), "write proxy refused: {out}");
+        let out = run(&exec, "tools.bash(command='echo hi > x.txt')").await.unwrap();
+        assert!(out.contains("read_only"), "mutating bash rejected: {out}");
+        let out = run(&exec, "tools.bash(command='ls')").await.unwrap();
+        assert!(!out.contains("read_only"), "read-only bash allowed: {out}");
     }
 
     #[tokio::test]
@@ -1471,7 +1534,7 @@ mod tests {
         // reports the breakage on the protocol stream and exits, so the
         // session does not desync silently — and the next call respawns
         // cleanly through the executor path.
-        let mut worker = Worker::spawn(&ws, &ws, &SandboxConfig::default())
+        let mut worker = Worker::spawn_with_read_only(&ws, &ws, &SandboxConfig::default(), false)
             .await
             .unwrap();
         worker.stdin.write_all(b"not json at all\n").await.unwrap();

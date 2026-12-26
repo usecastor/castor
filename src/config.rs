@@ -6,8 +6,10 @@
 //! top-level keys; unknown keys in either are rejected fail-fast.
 //!
 //! The state dir is `$CASTOR_STATE_DIR` or `~/.castor`. There are no
-//! aliases, no profiles, and no migration: one key per setting.
+//! aliases and no migration: one key per setting, plus named
+//! [`EngineProfileConfig`] profiles selected by `active_profile`.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
@@ -16,8 +18,10 @@ use serde::{Deserialize, Serialize};
 
 /// The default OpenAI-compatible engine endpoint.
 const DEFAULT_BASE_URL: &str = "http://127.0.0.1:18020/v1";
-/// The default out-of-the-box concurrency (`N=1`).
-const DEFAULT_MAX_CONCURRENT_TASKS: u32 = 1;
+/// The default out-of-the-box concurrency. Admission is still hard-clamped
+/// by discovered (or active-profile) slot capacity via
+/// `engine::effective_hard_ceiling`, so unknown engines stay at `1`.
+const DEFAULT_MAX_CONCURRENT_TASKS: u32 = 8;
 
 /// Where a field's effective value came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -179,6 +183,32 @@ impl Default for Ports {
     }
 }
 
+/// One named, engine-/model-agnostic engine profile.
+///
+/// Every field is optional: a profile only overrides the fields it sets.
+/// When `active_profile` names a profile present in `profiles`, the loader
+/// resolves each set field into the effective [`Config`] (environment
+/// variables still take top precedence). No engine, model, or profile name
+/// is hardcoded anywhere: profiles are pure data.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EngineProfileConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_context: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_slots: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
 /// Effective castor configuration.
 #[derive(Debug, Clone, Serialize)]
 pub struct Config {
@@ -205,6 +235,10 @@ pub struct Config {
     #[serde(default)]
     pub stop_command_macos: Option<String>,
     pub max_context: Option<u32>,
+    /// Slot capacity resolved from the active profile (or top-level
+    /// `max_slots` / `CASTOR_MAX_SLOTS`). Discovered engine capacity takes
+    /// precedence over this configured value; `None` fails safe to `1`.
+    pub max_slots: Option<usize>,
     pub ports: Ports,
     /// Session-wide `reasoning_effort` tier sent on every engine call
     /// (`low` | `medium` | `high` | `xhigh`; `none` sends no override).
@@ -340,6 +374,11 @@ pub struct Config {
     /// OpenAI-compatible server knobs work declaratively from `config.json`
     /// without touching Rust code. Default `None`.
     pub extra_body: Option<serde_json::Map<String, serde_json::Value>>,
+    /// Name of the active profile in [`Self::profiles`], when selected.
+    /// A dangling name (no such profile) is preserved but resolves nothing.
+    pub active_profile: Option<String>,
+    /// All configured named profiles, keyed by name (sorted).
+    pub profiles: BTreeMap<String, EngineProfileConfig>,
     pub state_dir: PathBuf,
 }
 
@@ -394,6 +433,32 @@ impl Config {
         };
         per_os.or(generic)
     }
+
+    /// The active profile's config, when `active_profile` names a profile
+    /// present in `profiles`; `None` otherwise (including a dangling name).
+    pub fn active_profile_config(&self) -> Option<&EngineProfileConfig> {
+        self.active_profile
+            .as_deref()
+            .and_then(|name| self.profiles.get(name))
+    }
+
+    /// Slot capacity for admission: discovered engine capacity wins, falling
+    /// back to the configured (profile-resolved) `max_slots`.
+    pub fn effective_max_slots(&self, discovered: Option<usize>) -> Option<usize> {
+        discovered.or(self.max_slots).or_else(|| {
+            self.active_profile_config().and_then(|p| p.max_slots)
+        })
+    }
+
+    /// Hard concurrency ceiling: `max_concurrent_tasks` clamped by the
+    /// effective slot capacity (discovered, else profile/top-level), failing
+    /// safe to `1` when capacity is unknown. Mirrors
+    /// `engine::effective_hard_ceiling` without depending on the engine.
+    pub fn hard_ceiling(&self, discovered: Option<usize>) -> usize {
+        (self.max_concurrent_tasks as usize)
+            .min(self.effective_max_slots(discovered).unwrap_or(1))
+            .max(1)
+    }
 }
 
 /// Effective config plus per-field provenance.
@@ -412,6 +477,7 @@ pub struct Sources {
     pub launch_command: Source,
     pub stop_command: Source,
     pub max_context: Source,
+    pub max_slots: Source,
     pub port_engine: Source,
     pub port_status: Source,
     pub max_concurrent_tasks: Source,
@@ -451,6 +517,8 @@ pub struct Sources {
     pub sandbox_env_passthrough: Source,
     pub sandbox_fail_closed: Source,
     pub extra_body: Source,
+    pub active_profile: Source,
+    pub profiles: Source,
     pub state_dir: Source,
 }
 
@@ -464,6 +532,9 @@ impl Sources {
             "launch_command" => self.launch_command,
             "stop_command" => self.stop_command,
             "max_context" => self.max_context,
+            "max_slots" => self.max_slots,
+            "active_profile" => self.active_profile,
+            "profiles" => self.profiles,
             "max_concurrent_tasks" => self.max_concurrent_tasks,
             "tool_prefix" => self.tool_prefix,
             "searxng_url" => self.searxng_url,
@@ -548,6 +619,10 @@ struct FileConfig {
     stop_command_linux: Option<String>,
     stop_command_macos: Option<String>,
     max_context: Option<u32>,
+    max_slots: Option<usize>,
+    active_profile: Option<String>,
+    #[serde(default)]
+    profiles: BTreeMap<String, EngineProfileConfig>,
     ports: Option<PartialPorts>,
     max_concurrent_tasks: Option<u32>,
     tool_prefix: Option<String>,
@@ -781,6 +856,7 @@ fn load_with_rest(get_env: &dyn Fn(&str) -> Option<String>) -> Result<LoadedConf
     };
 
     let env_max_context = env_u32("CASTOR_MAX_CONTEXT")?;
+    let env_max_slots = env_usize("CASTOR_MAX_SLOTS")?;
     let env_max_concurrent = env_u32("CASTOR_MAX_CONCURRENT_TASKS")?;
     let env_boot_timeout = env_u64("CASTOR_BOOT_TIMEOUT_SECS")?;
     let env_port_engine = env_u16("CASTOR_PORT_ENGINE")?;
@@ -788,6 +864,45 @@ fn load_with_rest(get_env: &dyn Fn(&str) -> Option<String>) -> Result<LoadedConf
 
     let file = file.as_ref();
     let auto = auto.as_ref();
+    // Named profiles merge auto-then-user (user wins per name); the active
+    // selection is user-file then auto-file. Resolution below applies the
+    // active profile (when present) between env and the file layers.
+    let mut profiles: BTreeMap<String, EngineProfileConfig> = BTreeMap::new();
+    if let Some(a) = auto {
+        profiles.extend(a.profiles.clone());
+    }
+    if let Some(f) = file {
+        profiles.extend(f.profiles.clone());
+    }
+    let (active_profile, src_active_profile) = match file.and_then(|f| f.active_profile.clone()) {
+        Some(v) => (Some(v), Source::File),
+        None => match auto.and_then(|f| f.active_profile.clone()) {
+            Some(v) => (Some(v), Source::Auto),
+            None => (None, Source::Default),
+        },
+    };
+    let src_profiles = if file.is_some_and(|f| !f.profiles.is_empty()) {
+        Source::File
+    } else if auto.is_some_and(|f| !f.profiles.is_empty()) {
+        Source::Auto
+    } else {
+        Source::Default
+    };
+    let active_profile_cfg: Option<&EngineProfileConfig> = active_profile
+        .as_deref()
+        .and_then(|name| profiles.get(name));
+    // Apply one active-profile field over a base pick, unless env won.
+    // Profile values live in the file, so their provenance is `File`.
+    macro_rules! apply_profile_str {
+        ($value:ident, $src:ident, $field:ident) => {
+            if $src != Source::Env
+                && let Some(v) = active_profile_cfg.and_then(|p| p.$field.as_deref())
+            {
+                $value = Some(v.to_string());
+                $src = Source::File;
+            }
+        };
+    }
     let file_ports = file.and_then(|f| f.ports.as_ref());
     let auto_ports = auto.and_then(|f| f.ports.as_ref());
 
@@ -818,11 +933,12 @@ fn load_with_rest(get_env: &dyn Fn(&str) -> Option<String>) -> Result<LoadedConf
         ])
     };
 
-    let (model, src_model) = pick_opt_str(
+    let (mut model, mut src_model) = pick_opt_str(
         env_str("CASTOR_MODEL"),
         file.and_then(|f| f.model.clone()),
         auto.and_then(|f| f.model.clone()),
     );
+    apply_profile_str!(model, src_model, model);
     // `base_url` tracks the custom `ports.engine` when it was configured
     // without an explicit `base_url`, so the engine is discovered consistently
     // across ports and URLs.
@@ -831,12 +947,18 @@ fn load_with_rest(get_env: &dyn Fn(&str) -> Option<String>) -> Result<LoadedConf
     } else {
         DEFAULT_BASE_URL.to_string()
     };
-    let (base_url, src_base_url) = pick4(
+    let (mut base_url, mut src_base_url) = pick4(
         env_str("CASTOR_BASE_URL"),
         file.and_then(|f| f.base_url.clone()),
         auto.and_then(|f| f.base_url.clone()),
         default_base_url,
     );
+    if src_base_url != Source::Env
+        && let Some(v) = active_profile_cfg.and_then(|p| p.base_url.as_deref())
+    {
+        base_url = v.to_string();
+        src_base_url = Source::File;
+    }
     let (api_key, src_api_key) = pick_opt_str(
         env_str("CASTOR_API_KEY"),
         file.and_then(|f| f.api_key.clone()),
@@ -846,16 +968,18 @@ fn load_with_rest(get_env: &dyn Fn(&str) -> Option<String>) -> Result<LoadedConf
     // and Castor never invents a fallback launcher. With no `launch_command`,
     // Castor connects to an already-running server at `base_url` and surfaces
     // clear errors when it is unreachable.
-    let (launch_command, src_launch_command) = pick_opt_str(
+    let (mut launch_command, mut src_launch_command) = pick_opt_str(
         env_str("CASTOR_LAUNCH_COMMAND"),
         file.and_then(|f| f.launch_command.clone()),
         auto.and_then(|f| f.launch_command.clone()),
     );
-    let (stop_command, src_stop_command) = pick_opt_str(
+    apply_profile_str!(launch_command, src_launch_command, launch_command);
+    let (mut stop_command, mut src_stop_command) = pick_opt_str(
         env_str("CASTOR_STOP_COMMAND"),
         file.and_then(|f| f.stop_command.clone()),
         auto.and_then(|f| f.stop_command.clone()),
     );
+    apply_profile_str!(stop_command, src_stop_command, stop_command);
     // Per-OS overrides are file-only (both layers, user beats realized):
     // the generic env vars keep highest priority via the generic fields (see
     // `Config::effective_launch_command`).
@@ -882,12 +1006,30 @@ fn load_with_rest(get_env: &dyn Fn(&str) -> Option<String>) -> Result<LoadedConf
         file.and_then(|f| f.brave_api_key.clone()),
         auto.and_then(|f| f.brave_api_key.clone()),
     );
-    let (max_context, src_max_context) = pick_opt_layers(vec![
+    let (mut max_context, mut src_max_context) = pick_opt_layers(vec![
         (env_max_context, Source::Env),
         (file.and_then(|f| f.max_context), Source::File),
         (auto.and_then(|f| f.max_context), Source::Auto),
     ]);
-    // Concurrency defaults to 1; `max_context` is deliberately left `None`
+    if src_max_context != Source::Env
+        && let Some(v) = active_profile_cfg.and_then(|p| p.max_context)
+    {
+        // `Config::max_context` is `u32`: saturate a wider profile value.
+        max_context = Some(u32::try_from(v).unwrap_or(u32::MAX));
+        src_max_context = Source::File;
+    }
+    let (mut max_slots, mut src_max_slots) = pick_opt_layers(vec![
+        (env_max_slots, Source::Env),
+        (file.and_then(|f| f.max_slots), Source::File),
+        (auto.and_then(|f| f.max_slots), Source::Auto),
+    ]);
+    if src_max_slots != Source::Env
+        && let Some(v) = active_profile_cfg.and_then(|p| p.max_slots)
+    {
+        max_slots = Some(v);
+        src_max_slots = Source::File;
+    }
+    // Concurrency defaults to 8; `max_context` is deliberately left `None`
     // to delegate to dynamic engine discovery.
     let (max_concurrent_tasks, src_max_concurrent_tasks) = pick4(
         env_max_concurrent,
@@ -1159,6 +1301,7 @@ fn load_with_rest(get_env: &dyn Fn(&str) -> Option<String>) -> Result<LoadedConf
             stop_command_linux,
             stop_command_macos,
             max_context,
+            max_slots,
             ports,
             max_concurrent_tasks,
             tool_prefix,
@@ -1197,6 +1340,8 @@ fn load_with_rest(get_env: &dyn Fn(&str) -> Option<String>) -> Result<LoadedConf
             sandbox_env_passthrough,
             sandbox_fail_closed,
             extra_body,
+            active_profile,
+            profiles,
             state_dir,
         },
         sources: Sources {
@@ -1206,6 +1351,7 @@ fn load_with_rest(get_env: &dyn Fn(&str) -> Option<String>) -> Result<LoadedConf
             launch_command: src_launch_command,
             stop_command: src_stop_command,
             max_context: src_max_context,
+            max_slots: src_max_slots,
             port_engine: src_port_engine,
             port_status: src_port_status,
             max_concurrent_tasks: src_max_concurrent_tasks,
@@ -1245,6 +1391,8 @@ fn load_with_rest(get_env: &dyn Fn(&str) -> Option<String>) -> Result<LoadedConf
             sandbox_env_passthrough: src_sandbox_env_passthrough,
             sandbox_fail_closed: src_sandbox_fail_closed,
             extra_body: src_extra_body,
+            active_profile: src_active_profile,
+            profiles: src_profiles,
             state_dir: state_dir_src,
         },
     })
@@ -1270,7 +1418,7 @@ pub fn format_loaded(loaded: &LoadedConfig) -> String {
             None => "<unset>".to_string(),
         }
     }
-    let rows: [(&str, std::borrow::Cow<'_, str>, Source); 48] = [
+    let rows: [(&str, std::borrow::Cow<'_, str>, Source); 51] = [
         ("model", opt(c.model.as_deref()).into(), s.model),
         ("base_url", opt(c.base_url.as_deref()).into(), s.base_url),
         ("api_key", secret(c.api_key.as_deref()).into(), s.api_key),
@@ -1301,6 +1449,24 @@ pub fn format_loaded(loaded: &LoadedConfig) -> String {
                 .unwrap_or_else(|| "<unset>".into())
                 .into(),
             s.max_context,
+        ),
+        (
+            "max_slots",
+            c.max_slots
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "<unset>".into())
+                .into(),
+            s.max_slots,
+        ),
+        (
+            "active_profile",
+            opt(c.active_profile.as_deref()).into(),
+            s.active_profile,
+        ),
+        (
+            "profiles",
+            c.profiles.keys().cloned().collect::<Vec<_>>().join(",").into(),
+            s.profiles,
         ),
         (
             "ports.engine",
@@ -1577,6 +1743,12 @@ pub fn format_json(loaded: &LoadedConfig) -> serde_json::Value {
         kv(c.stop_command_macos.clone(), s.stop_command),
     );
     map.insert("max_context".into(), kv(c.max_context, s.max_context));
+    map.insert("max_slots".into(), kv(c.max_slots, s.max_slots));
+    map.insert(
+        "active_profile".into(),
+        kv(c.active_profile.clone(), s.active_profile),
+    );
+    map.insert("profiles".into(), kv(c.profiles.clone(), s.profiles));
     map.insert(
         "ports".into(),
         serde_json::json!({
@@ -1765,6 +1937,9 @@ fn file_field_for(key: &str) -> Option<&'static str> {
         "stop_command_linux",
         "stop_command_macos",
         "max_context",
+        "max_slots",
+        "active_profile",
+        "profiles",
         "max_concurrent_tasks",
         "tool_prefix",
         "searxng_url",
@@ -1864,11 +2039,16 @@ pub fn parse_config_value(key: &str, value: &str) -> Result<serde_json::Value, C
         | "searxng_url"
         | "brave_api_key"
         | "dgi_reasoning_effort"
-        | "reasoning_effort" => Ok(serde_json::Value::String(value.to_string())),
+        | "reasoning_effort"
+        | "active_profile" => Ok(serde_json::Value::String(value.to_string())),
         "max_context" => {
             // `Config::max_context` is `Option<u32>`: a value beyond `u32`
             // must be rejected at the boundary, not silently clamp later.
             let n: u32 = value.parse().map_err(|_| invalid("not a valid u32"))?;
+            Ok(serde_json::json!(n))
+        }
+        "max_slots" => {
+            let n: usize = value.parse().map_err(|_| invalid("not a valid usize"))?;
             Ok(serde_json::json!(n))
         }
         "max_concurrent_tasks"
@@ -2105,6 +2285,183 @@ pub fn config_unset(key: &str) -> Result<bool, ConfigError> {
             .map_err(|e| ConfigError::Read { path, source: e })?;
     }
     Ok(removed)
+}
+
+/// Load `<dir>/config.json` as a JSON object (empty when absent).
+fn read_config_doc(dir: &std::path::Path) -> Result<serde_json::Map<String, serde_json::Value>, ConfigError> {
+    let path = dir.join("config.json");
+    if path.is_file() {
+        read_json_file(&path)
+    } else {
+        Ok(serde_json::Map::new())
+    }
+}
+
+/// Persist `doc` to `<dir>/config.json` atomically, creating `dir` first.
+fn write_config_doc(
+    dir: &std::path::Path,
+    doc: serde_json::Map<String, serde_json::Value>,
+) -> Result<(), ConfigError> {
+    std::fs::create_dir_all(dir).map_err(|e| ConfigError::Read {
+        path: dir.to_path_buf(),
+        source: e,
+    })?;
+    let path = dir.join("config.json");
+    write_json_atomic(&path, &serde_json::Value::Object(doc))
+        .map_err(|e| ConfigError::Read { path, source: e })
+}
+
+/// Borrow the `profiles` object in `doc`, creating it when absent.
+fn profiles_doc_mut(
+    doc: &mut serde_json::Map<String, serde_json::Value>,
+) -> Result<&mut serde_json::Map<String, serde_json::Value>, ConfigError> {
+    let entry = doc.entry("profiles".to_string()).or_insert_with(|| serde_json::json!({}));
+    entry.as_object_mut().ok_or_else(|| ConfigError::InvalidValue {
+        key: "profiles".to_string(),
+        value: String::new(),
+        reason: "`profiles` must be an object".to_string(),
+    })
+}
+
+fn invalid_profile(key: &str, reason: &str) -> ConfigError {
+    ConfigError::InvalidValue {
+        key: key.to_string(),
+        value: String::new(),
+        reason: reason.to_string(),
+    }
+}
+
+/// Insert or replace one profile in `<dir>/config.json` (no lock: callers
+/// acquire `config-write` first, or use [`set_profile`]).
+pub(crate) fn set_profile_in_dir(
+    dir: &std::path::Path,
+    name: &str,
+    profile: EngineProfileConfig,
+) -> Result<(), ConfigError> {
+    if name.trim().is_empty() {
+        return Err(invalid_profile("profiles", "profile name must not be empty"));
+    }
+    let mut doc = read_config_doc(dir)?;
+    let value = serde_json::to_value(&profile).map_err(|e| invalid_profile("profiles", &e.to_string()))?;
+    profiles_doc_mut(&mut doc)?.insert(name.to_string(), value);
+    write_config_doc(dir, doc)
+}
+
+/// Remove one profile from `<dir>/config.json`; clears `active_profile`
+/// when it named the removed profile. Returns whether a profile was removed.
+pub(crate) fn remove_profile_in_dir(dir: &std::path::Path, name: &str) -> Result<bool, ConfigError> {
+    let mut doc = read_config_doc(dir)?;
+    let Some(profiles) = doc.get_mut("profiles").and_then(serde_json::Value::as_object_mut) else {
+        return Ok(false);
+    };
+    let removed = profiles.remove(name).is_some();
+    if removed && doc.get("active_profile").and_then(serde_json::Value::as_str) == Some(name) {
+        doc.remove("active_profile");
+    }
+    if removed {
+        write_config_doc(dir, doc)?;
+    }
+    Ok(removed)
+}
+
+/// Activate one profile in `<dir>/config.json`: set `active_profile` and
+/// sync the profile's fields onto top-level keys for external readers
+/// (a profile field that is `None` removes the synced top-level key).
+/// Errors when no such profile exists.
+pub(crate) fn activate_profile_in_dir(dir: &std::path::Path, name: &str) -> Result<(), ConfigError> {
+    let mut doc = read_config_doc(dir)?;
+    let Some(raw) = doc.get("profiles").and_then(|p| p.get(name)).cloned() else {
+        return Err(invalid_profile("active_profile", &format!("no such profile: {name}")));
+    };
+    let profile: EngineProfileConfig = serde_json::from_value(raw)
+        .map_err(|e| invalid_profile("profiles", &e.to_string()))?;
+    doc.insert("active_profile".to_string(), serde_json::Value::String(name.to_string()));
+    let sync_str = |doc: &mut serde_json::Map<String, serde_json::Value>, key: &str, v: Option<String>| {
+        match v {
+            Some(v) => {
+                doc.insert(key.to_string(), serde_json::Value::String(v));
+            }
+            None => {
+                doc.remove(key);
+            }
+        }
+    };
+    sync_str(&mut doc, "launch_command", profile.launch_command);
+    sync_str(&mut doc, "stop_command", profile.stop_command);
+    sync_str(&mut doc, "base_url", profile.base_url);
+    sync_str(&mut doc, "model", profile.model);
+    match profile.max_context {
+        Some(v) => {
+            doc.insert(
+                "max_context".to_string(),
+                serde_json::json!(u32::try_from(v).unwrap_or(u32::MAX)),
+            );
+        }
+        None => {
+            doc.remove("max_context");
+        }
+    }
+    match profile.max_slots {
+        Some(v) => {
+            doc.insert("max_slots".to_string(), serde_json::json!(v));
+        }
+        None => {
+            doc.remove("max_slots");
+        }
+    }
+    write_config_doc(dir, doc)
+}
+
+/// Set top-level `max_concurrent_tasks` in `<dir>/config.json`. `0` is
+/// rejected: admission must never be configured to zero.
+pub(crate) fn set_max_concurrent_tasks_in_dir(dir: &std::path::Path, n: u32) -> Result<u32, ConfigError> {
+    if n == 0 {
+        return Err(invalid_profile("max_concurrent_tasks", "max_concurrent_tasks must be >= 1"));
+    }
+    let mut doc = read_config_doc(dir)?;
+    doc.insert("max_concurrent_tasks".to_string(), serde_json::json!(n));
+    write_config_doc(dir, doc)?;
+    Ok(n)
+}
+
+/// Insert or replace one profile in the user `config.json`, under the
+/// `config-write` lock. Returns an error for an empty profile name.
+pub fn set_profile(name: &str, profile: EngineProfileConfig) -> Result<(), ConfigError> {
+    let lock = config_file_lock()?;
+    let (state_dir, _) = resolve_state_dir();
+    let res = set_profile_in_dir(&state_dir, name, profile);
+    let _ = lock.release("config-write");
+    res
+}
+
+/// Remove one profile from the user `config.json`, under the `config-write`
+/// lock. Returns whether a profile was removed.
+pub fn remove_profile(name: &str) -> Result<bool, ConfigError> {
+    let lock = config_file_lock()?;
+    let (state_dir, _) = resolve_state_dir();
+    let res = remove_profile_in_dir(&state_dir, name);
+    let _ = lock.release("config-write");
+    res
+}
+
+/// Activate one profile in the user `config.json`, under the `config-write`
+/// lock. Errors when no such profile exists.
+pub fn activate_profile(name: &str) -> Result<(), ConfigError> {
+    let lock = config_file_lock()?;
+    let (state_dir, _) = resolve_state_dir();
+    let res = activate_profile_in_dir(&state_dir, name);
+    let _ = lock.release("config-write");
+    res
+}
+
+/// Set `max_concurrent_tasks` in the user `config.json`, under the
+/// `config-write` lock. Rejects `0`.
+pub fn set_max_concurrent_tasks(n: u32) -> Result<u32, ConfigError> {
+    let lock = config_file_lock()?;
+    let (state_dir, _) = resolve_state_dir();
+    let res = set_max_concurrent_tasks_in_dir(&state_dir, n);
+    let _ = lock.release("config-write");
+    res
 }
 
 fn row(out: &mut String, name: &str, value: &str, source: Source) {
@@ -2761,35 +3118,140 @@ mod tests {
     }
 
     #[test]
-    fn profile_keys_in_file_fail() {
-        // The single-config schema has no profiles: any profile-shaped key is
-        // rejected fail-fast by `deny_unknown_fields`.
+    fn legacy_profile_key_in_file_fails() {
+        // The singular `profile` key was never a schema key; only
+        // `active_profile` / `profiles` are accepted.
         let (dir, _guard) = tmp_dir();
-        std::fs::write(
-            dir.join("config.json"),
-            r#"{"model":"m","profile":"turbo"}"#,
-        )
-        .unwrap();
+        std::fs::write(dir.join("config.json"), r#"{"model":"m","profile":"turbo"}"#).unwrap();
         let err = load_with_env(&[("CASTOR_STATE_DIR", &dir.display().to_string())]).unwrap_err();
-        match &err {
-            ConfigError::Parse { source, .. } => {
-                assert!(source.to_string().contains("profile"), "{source}");
-            }
-            other => panic!("expected Parse error for profile key, got {other:?}"),
+        assert!(matches!(err, ConfigError::Parse { .. }), "got {err:?}");
+    }
+
+    fn profile_json() -> &'static str {
+        r#"{"active_profile":"alpha","profiles":{"alpha":{"launch_command":"launch-alpha","stop_command":"stop-alpha","base_url":"http://127.0.0.1:19001/v1","max_context":65536,"max_slots":4,"model":"alpha-model","description":"alpha engine"},"beta":{"model":"beta-model","max_slots":2}}}"#
+    }
+
+    #[test]
+    fn profiles_round_trip_and_activate_resolves_fields() {
+        let l = load_case(&[], Some(profile_json()));
+        assert_eq!(l.config.active_profile.as_deref(), Some("alpha"));
+        assert_eq!(l.config.profiles.len(), 2);
+        assert_eq!(l.config.model.as_deref(), Some("alpha-model"));
+        assert_eq!(
+            l.config.base_url.as_deref(),
+            Some("http://127.0.0.1:19001/v1")
+        );
+        assert_eq!(l.config.launch_command.as_deref(), Some("launch-alpha"));
+        assert_eq!(l.config.stop_command.as_deref(), Some("stop-alpha"));
+        assert_eq!(l.config.max_context, Some(65_536));
+        assert_eq!(l.config.max_slots, Some(4));
+        assert_eq!(
+            l.config.profiles["alpha"].description.as_deref(),
+            Some("alpha engine")
+        );
+        assert_eq!(l.sources.model, Source::File);
+        // Beta is present but inactive: its model must not leak.
+        assert_ne!(l.config.model.as_deref(), Some("beta-model"));
+        // Single / zero-profile configs stay compatible.
+        let l = load_case(&[], Some(r#"{"model":"m"}"#));
+        assert_eq!(l.config.model.as_deref(), Some("m"));
+        assert!(l.config.profiles.is_empty());
+        assert_eq!(l.config.active_profile, None);
+        assert_eq!(l.config.max_slots, None);
+    }
+
+    #[test]
+    fn active_profile_resolution_env_beats_profile() {
+        let l = load_case(
+            &[("CASTOR_MODEL", "env-model"), ("CASTOR_MAX_CONTEXT", "1234")],
+            Some(profile_json()),
+        );
+        assert_eq!(l.config.model.as_deref(), Some("env-model"));
+        assert_eq!(l.sources.model, Source::Env);
+        assert_eq!(l.config.max_context, Some(1234));
+        assert_eq!(l.sources.max_context, Source::Env);
+        // Non-overridden profile fields still resolve.
+        assert_eq!(l.config.max_slots, Some(4));
+        assert_eq!(l.config.launch_command.as_deref(), Some("launch-alpha"));
+    }
+
+    #[test]
+    fn dangling_active_profile_resolves_nothing() {
+        let l = load_case(
+            &[],
+            Some(r#"{"active_profile":"ghost","profiles":{"alpha":{"model":"alpha-model"}}}"#),
+        );
+        assert_eq!(l.config.active_profile.as_deref(), Some("ghost"));
+        assert_eq!(l.config.model, None);
+        assert_eq!(l.config.active_profile_config(), None);
+    }
+
+    #[test]
+    fn default_max_concurrent_tasks_is_8_and_hard_ceiling_fails_safe() {
+        let l = load_case(&[], None);
+        assert_eq!(l.config.max_concurrent_tasks, 8);
+        assert_eq!(l.config.hard_ceiling(None), 1, "unknown slots fail safe");
+        assert_eq!(l.config.hard_ceiling(Some(3)), 3);
+        assert_eq!(l.config.hard_ceiling(Some(64)), 8, "cap binds when slots ample");
+        // Profile max_slots is the fallback when discovery reports none.
+        let l = load_case(&[], Some(profile_json()));
+        assert_eq!(l.config.effective_max_slots(None), Some(4));
+        assert_eq!(l.config.effective_max_slots(Some(9)), Some(9), "discovered wins");
+        assert_eq!(l.config.hard_ceiling(None), 4);
+    }
+
+    fn sample_profile() -> EngineProfileConfig {
+        EngineProfileConfig {
+            launch_command: Some("launch-x".into()),
+            stop_command: Some("stop-x".into()),
+            base_url: Some("http://127.0.0.1:19002/v1".into()),
+            max_context: Some(32_768),
+            max_slots: Some(3),
+            model: Some("x-model".into()),
+            description: Some("x profile".into()),
         }
+    }
+
+    fn reload_dir(dir: &std::path::Path) -> LoadedConfig {
+        load_with(|k| (k == "CASTOR_STATE_DIR").then(|| dir.display().to_string())).unwrap()
+    }
+
+    #[test]
+    fn set_remove_and_activate_profile_in_dir_round_trip() {
         let (dir, _guard) = tmp_dir();
-        std::fs::write(
-            dir.join("config.json"),
-            r#"{"profiles":{"turbo":{"model":"t"}}}"#,
-        )
-        .unwrap();
-        let err = load_with_env(&[("CASTOR_STATE_DIR", &dir.display().to_string())]).unwrap_err();
-        match &err {
-            ConfigError::Parse { source, .. } => {
-                assert!(source.to_string().contains("profiles"), "{source}");
-            }
-            other => panic!("expected Parse error for profiles key, got {other:?}"),
-        }
+        set_profile_in_dir(&dir, "x", sample_profile()).unwrap();
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).unwrap()).unwrap();
+        assert_eq!(raw["profiles"]["x"]["model"], "x-model");
+        assert_eq!(raw["profiles"]["x"]["max_context"], 32_768);
+        // Empty name is rejected and writes nothing.
+        assert!(set_profile_in_dir(&dir, "", sample_profile()).is_err());
+        // Activation syncs top-level keys for external readers.
+        activate_profile_in_dir(&dir, "x").unwrap();
+        let l = reload_dir(&dir);
+        assert_eq!(l.config.active_profile.as_deref(), Some("x"));
+        assert_eq!(l.config.launch_command.as_deref(), Some("launch-x"));
+        assert_eq!(l.config.model.as_deref(), Some("x-model"));
+        assert_eq!(l.config.max_context, Some(32_768));
+        assert_eq!(l.config.max_slots, Some(3));
+        // Activating an unknown profile fails.
+        assert!(activate_profile_in_dir(&dir, "nope").is_err());
+        // Removing the active profile clears the selection.
+        assert!(remove_profile_in_dir(&dir, "x").unwrap());
+        assert!(!remove_profile_in_dir(&dir, "x").unwrap());
+        let l = reload_dir(&dir);
+        assert_eq!(l.config.active_profile, None);
+        assert!(l.config.profiles.is_empty());
+        // Top-level keys synced at activation are left untouched by removal;
+        // they are ordinary top-level values until re-activation overwrites them.
+    }
+
+    #[test]
+    fn set_max_concurrent_tasks_in_dir_rejects_zero_and_reloads() {
+        let (dir, _guard) = tmp_dir();
+        assert!(set_max_concurrent_tasks_in_dir(&dir, 0).is_err());
+        assert_eq!(set_max_concurrent_tasks_in_dir(&dir, 5).unwrap(), 5);
+        assert_eq!(reload_dir(&dir).config.max_concurrent_tasks, 5);
     }
 
     #[test]
@@ -3116,7 +3578,7 @@ mod tests {
 
     #[test]
     fn v2_defaults_for_local_era() {
-        // The out-of-the-box config (no file, no env): concurrency 1, the
+        // The out-of-the-box config (no file, no env): concurrency 8, the
         // default `base_url`, engine/model/context
         // left to dynamic discovery, and `launch_command` / `stop_command`
         // unset (Castor connects to an already-running server; it never
@@ -3127,7 +3589,7 @@ mod tests {
                 l.config.max_concurrent_tasks,
                 l.sources.max_concurrent_tasks
             ),
-            (1, Source::Default)
+            (8, Source::Default)
         );
         assert_eq!(
             (l.config.model.as_deref(), l.sources.model),
@@ -3337,7 +3799,7 @@ mod tests {
         assert_eq!(l.config.web_search_timeout_secs, 10);
         assert_eq!(l.config.session_archive_after_days, 7);
         assert_eq!(l.config.session_compression_level, 19);
-        assert_eq!(l.config.max_concurrent_tasks, 1);
+        assert_eq!(l.config.max_concurrent_tasks, 8);
     }
 
     /// The optional-knob tiers: env > user file > auto file > unset default.

@@ -4,16 +4,19 @@
 //! runtime directive injected mid-session.
 //!
 //! Numeric facts are bound to their live Rust constants so the registry gate
-//! re-asserts them against the sources that actually emit them.
+//! re-asserts them against the sources that actually emit them. The worker
+//! system prompt has exactly one source of truth:
+//! [`build_system_prompt`] below — the runtime builder delegates to it and
+//! the registry entry describes its shape instead of restating its text.
 
 use super::{Audience, ContractEntry};
 
 /// Advisory ceiling for `bash` test/lint gates in the Local contract:
-/// `120_000` ms. A test gate run through `bash` must request `timeout_ms`
-/// at or below this so a wedged suite is surfaced as a typed tool timeout
-/// instead of stalling the session; the default when omitted is
-/// `30_000` ms (`CompositeExecutor::execute`).
-pub const BASH_TEST_TIMEOUT_CEILING_MS: u64 = 120_000;
+/// `300_000` ms — the live clamp ceiling (`crate::tools::BASH_TIMEOUT_MS_MAX`,
+/// via `clamp_bash_timeout_ms`). A test gate run through `bash` must request
+/// `timeout_ms` at or below this; the default when omitted is `30_000` ms
+/// (config `bash_timeout_ms`).
+pub const BASH_TEST_TIMEOUT_CEILING_MS: u64 = 300_000;
 
 /// The canonical worker system-prompt builder — the single source of truth
 /// for the bytes `crate::mcp::worker::build_worker_system_prompt` emits (it
@@ -27,7 +30,10 @@ pub const BASH_TEST_TIMEOUT_CEILING_MS: u64 = 120_000;
 /// Pure function of the workspace's stable shape and the build — never of the
 /// dispatch prompt or any per-run context; the CPG/PPR retrieved-code block
 /// attaches to the user message instead (see
-/// `crate::mcp::worker::build_user_turn_augmentation`).
+/// `crate::mcp::worker::build_user_turn_augmentation`). The rendered prompt
+/// is frozen per session (`sessions/<id>/system_prompt.txt`, see
+/// `crate::runner::context`): warm resumes reuse the persisted bytes, so
+/// directory/skill edits between dispatches never invalidate the KV prefix.
 pub fn build_system_prompt(
     workspace_root: &std::path::Path,
     skeleton_enabled: bool,
@@ -58,9 +64,9 @@ Peer Engineering Invariants:\n\
         "  * Version Control: Use `bash` for git operations (`git status`, `git diff`, `git log`, `git commit`).\n",
     );
     routing.push(if cfg!(windows) {
-        "  * Data Inspection & Calculation: Use `execute` (the persistent Python 3 REPL) for multi-step scripting, data processing, and batch inspection instead of chaining many `bash` calls; it also runs repo inspection and sweeps — batch multi-file reads, searches, or audits in one `execute` call by looping `tools.read_file` / `tools.search_code` / `tools.list_dir` programmatically. Single computations may run via `bash` with `python`.\n"
+        "  * Data Inspection & Calculation: Use `execute` (the persistent Python 3 REPL) for multi-step scripting, data processing, and batch inspection instead of chaining many `bash` calls; it also runs repo inspection and sweeps — batch multi-file reads, searches, or audits in one `execute` call by looping `tools.read_file` / `tools.search_code` / `tools.list_dir` programmatically instead of burning sequential turns. Single computations may run via `bash` with `python`. Under `read_only`, `execute` proxies are restricted to read-only tools only.\n"
     } else {
-        "  * Data Inspection & Calculation: Use `execute` (the persistent Python 3 REPL) for multi-step scripting, data processing, and batch inspection instead of chaining many `bash` calls; it also runs repo inspection and sweeps — batch multi-file reads, searches, or audits in one `execute` call by looping `tools.read_file` / `tools.search_code` / `tools.list_dir` programmatically. Single computations may run via `bash` with `python3`.\n"
+        "  * Data Inspection & Calculation: Use `execute` (the persistent Python 3 REPL) for multi-step scripting, data processing, and batch inspection instead of chaining many `bash` calls; it also runs repo inspection and sweeps — batch multi-file reads, searches, or audits in one `execute` call by looping `tools.read_file` / `tools.search_code` / `tools.list_dir` programmatically instead of burning sequential turns. Single computations may run via `bash` with `python3`. Under `read_only`, `execute` proxies are restricted to read-only tools only.\n"
     });
     routing.push(
         "  * Visual & Document Inspection: Use `read_file` directly on local images (`.png`, `.jpg`, `.webp`, `.gif`, `.bmp`) and PDFs.\n",
@@ -79,6 +85,8 @@ Peer Engineering Invariants:\n\
 - Pre-Finish Verification: Before calling `finish`, inspect comparable sibling implementations and adjacent tests/config to match local conventions; preserve the task's exact signatures, identifiers, quoted error messages, and directly observable side-effects — without inventing unrequested restrictions or skipping direct state updates assumed to be covered by internal helpers; then audit the actual `git diff` against every requirement and run verification commands without truncating pipes (`| tail`/`| head`) so full test output and captured error logs remain visible.\n\
 - Verification Discipline: Never claim completion or close a task without running the verification gate and confirming clean output.\n\
 - High-Throughput Batching: If your next 2+ operations are independent reads or searches, emit them in the same turn — e.g. `[read_file(a), read_file(b), search_code(q)]`. Never ping-pong single reads or searches sequentially when they can be dispatched concurrently.\n\
+- Background Jobs: Promoted jobs deliver `<background-job-completed>` exit status and tail output automatically — continue independent work immediately; only call `job(job_id=..., wait_ms=...)` (default `0`, clamped to `15,000` ms) when no remaining work can proceed before its output.\n\
+- Anti-spiral: Do not simulate or reason in prose about something you can observe directly — run a quick `execute` probe instead; flag ambiguous edge cases early rather than looping on speculation.\n\
 - Fast Iteration: Filter to the exact failing test (name-filtered `cargo test`, `pytest -k`) instead of looping full suites; prefer `cargo check --tests` for syntax/type loops; never `git stash` mid-task to probe HEAD.\n\
 - Security & Authority: Tool refusals tagged `Access denied`, `Execution blocked`, or `binary file` are binding policy decisions, not transient failures or permission requests. Never route around one \u{2014} no `bash`/`cat`/`cp`/`mv`/`tee` substitute, alternative path, symlink, or privilege escalation. If the blocked file or operation is essential to the task, stop that line of work and report the constraint in your final report, naming the exact target and the allowed root or permission that would unblock it, so your cloud peer or the operator can adjust the workspace policy deliberately. (If the denial was your own typo \u{2014} a malformed or mistyped in-workspace path \u{2014} correct it and retry; that is fixing your error, not bypassing policy.)",
     );
@@ -98,53 +106,29 @@ Peer Engineering Invariants:\n\
     system_prompt
 }
 
-/// The truthful Local worker system-prompt contract: what
-/// [`build_system_prompt`] emits — persona, tool-routing hierarchy,
-/// invariants, `[Workspace]` root, skeleton, and skills index — in strict
-/// low-churn → high-churn KV prefix order.
+/// Shape of the worker system prompt, not a second copy of its text: the
+/// bytes live only in [`build_system_prompt`]. This entry records the
+/// ordering, freezing, and placement invariants so a drift in the builder
+/// is caught by the tests below without duplicating the prompt here.
 pub const WORKER_SYSTEM_PROMPT_CONTRACT: &str = "\
-The worker system prompt is a pure function of the workspace (never of the \
-dispatch prompt): persona + invariants + tool-routing hierarchy, then \
-[Workspace] root, then the deterministic [Workspace Skeleton], then the \
-active-skills index. It is byte-identical across every prompt and every \
-resumed session in the same workspace — the warm KV prefix.
+The worker system prompt is exactly the bytes `build_system_prompt` in this \
+module emits (the runtime `build_worker_system_prompt` delegates to it) — \
+the single source of truth; this entry records its shape, not a restatement \
+of its text.
 
-Persona: \"You are Castor, an autonomous senior peer engineer working the \
-same codebase as your cloud peer.\"
+Shape, in strict low-churn to high-churn KV prefix order: (1) static \
+persona, invariants, and tool-routing hierarchy (including Code Mode \
+batching, the background-job completion rule, and the anti-spiral rule); \
+(2) `[Workspace]` root, then the deterministic `[Workspace Skeleton]` when \
+enabled; (3) the active-skills index. The builder takes only workspace \
+shape and the build (root, skeleton enabled/skeleton text, skills index) — \
+never the dispatch prompt.
 
-Tool-routing hierarchy (prefer dedicated native tools; use `bash` for Git, \
-Python, and builds; use `execute` for multi-step scripting, data processing, \
-and batch inspection):
-- Code Discovery & Refactoring: `search_code` for literal pattern \
-search, `read_file` for exact regions, `list_dir`, `edit_file`, and \
-`write_file` for file authoring;
-- Version Control: `bash` git operations;
-- Data Inspection & Calculation: `execute` (the persistent Python 3 REPL) \
-for multi-step scripting, data processing, and batch inspection instead of \
-chaining many `bash` calls; single computations may run via `bash` with \
-`python` on Windows, `python3` elsewhere;
-- Visual & Document Inspection: `read_file` directly on local images \
-(.png, .jpg, .webp, .gif, .bmp) and PDFs;
-- Research: `web` (pass `query` to search, `url` to fetch);
-- Shell (`bash`): builds, test/lint gates, process/CI execution.
-
-Finish reporting: every task ends with `finish(summary=...)` carrying the 
-full grounded report — changes, verification results, and exact `file:line` 
-references — without repeating it in prose. The summary is the only prose 
-returned to the caller (never \"shown above\"); before `finish` comparable 
-sibling implementations and adjacent tests/config are inspected to match 
-local conventions, the task's exact signatures, identifiers, quoted error 
-messages, and directly observable side-effects are preserved without 
-invented restrictions or skipped direct state updates, every requirement 
-is audited against the actual `git diff`, and verification commands run 
-without truncating pipes (`| tail`/`| head`) so 
-full output stays visible.
-
-Invariants: Verification Discipline (never claim completion without running \
-the gate), High-Throughput Batching (all independent tool calls in parallel \
-in one turn), and Security & Authority (refusals tagged `Access denied`, \
-`Execution blocked`, or `binary file` are binding policy decisions — never \
-route around them).";
+The rendered prompt is frozen per session: the first dispatch persists it \
+to `sessions/<id>/system_prompt.txt` and warm resumes reuse those exact \
+bytes, so directory or skill edits between dispatches never invalidate \
+the KV prefix. Prompt-specific context (CPG/PPR retrieval, \
+`test_command`) attaches to the user message, never the system prompt.";
 
 /// The Local `bash` tool contract: timeout discipline for test gates and
 /// the no-`| tail` rule.
@@ -157,17 +141,20 @@ for reading files, text search, or directory listing where native tools \
 exist, and never to re-run an operation a dedicated tool refused.
 
 Timeout discipline for test gates: pass an explicit `timeout_ms` no greater \
-than 120000 (the advisory ceiling, BASH_TEST_TIMEOUT_CEILING_MS); the \
-default is 30000 ms, which wedges large suites. On timeout the default is \
-promotion: the still-running command is moved into the session's background \
-job registry (config `bash_bg_promote_on_timeout`, default true) and the \
-result carries a `Command moved to background (job_id: ..., elapsed: ...)` \
-notice — inspect or stop it with the `job` tool (`job(job_id=...)` reads \
-output, `job(job_id=..., kill=true)` terminates it). With \
-promotion disabled the entire process tree is terminated and a typed \
-`[Command timed out after Nms]` marker is returned. `run_in_background: \
-true` spawns directly into the background registry and returns the job_id \
-without waiting.
+than 300,000 (the live clamp ceiling, BASH_TEST_TIMEOUT_CEILING_MS == \
+`crate::tools::BASH_TIMEOUT_MS_MAX`); the default is 30,000 ms, which \
+wedges large suites. On timeout the default is promotion: the still-running \
+command is moved into the session's background job registry (config \
+`bash_bg_promote_on_timeout`, default true) and the result carries a \
+`Command moved to background (job_id: ..., elapsed: ...)` notice — continue \
+independent work immediately: the exit status and tail output are delivered \
+automatically in a `<background-job-completed>` block. Only call \
+`job(job_id=..., wait_ms=...)` (default `0`, clamped to `15,000` ms) when no \
+remaining work can proceed before its output, or \
+`job(job_id=..., kill=true)` to stop it. With promotion disabled the entire \
+process tree is terminated and a typed `[Command timed out after Nms]` \
+marker is returned. `run_in_background: true` spawns directly into the \
+background registry and returns the job_id without waiting.
 
 Never pipe `cargo test` through `| tail` (or any pipe that keeps a reader \
 open past the harness): the harness emits progress on stdout and a trailing \
@@ -182,13 +169,18 @@ into (timeout promotion) or spawns into directly (`run_in_background: \
 true`). One `job` tool covers all three modes: omit `job_id` to list every \
 live job as `job_id: command`; pass `job_id` to read the job's captured \
 stdout/stderr (bounded in-memory buffers, tail-bounded at 80 lines by \
-default) with optional `wait_ms` to wait for exit and `tail_lines` to size \
-the tail, reporting the exit code once known; pass `job_id` with \
-`kill=true` to terminate the job's entire process tree (POSIX process group \
-/ Windows Job Object) — kill takes precedence over wait_ms/tail_lines. The \
-pre-merge `job_output` / `job_list` / `job_kill` names remain accepted as \
-hidden dispatch aliases but are never advertised. Dropping the executor \
-kills every live job, so no background child outlives the session.";
+default) with optional `wait_ms` (default `0`, clamped to `15,000` ms) to \
+wait for exit and `tail_lines` to size the tail, reporting the exit code \
+once known; pass `job_id` with `kill=true` to terminate the job's entire \
+process tree (POSIX process group / Windows Job Object) — kill takes \
+precedence over wait_ms/tail_lines. Promoted jobs deliver \
+`<background-job-completed>` exit status and tail output automatically on \
+the next turn: continue independent work immediately and only call \
+`job(job_id=..., wait_ms=...)` when no remaining work can proceed before \
+its output. The pre-merge `job_output` / `job_list` / `job_kill` names \
+remain accepted as hidden dispatch aliases but are never advertised. \
+Dropping the executor kills every live job, so no background child \
+outlives the session.";
 
 /// The Local `read_file` byte-budget contract, bound to live constants.
 const READ_FILE_CONTRACT: &str = "\
@@ -370,8 +362,13 @@ user `sys.stdout` / `sys.stderr` are redirected into `io.StringIO`, so \
 persists across turns; the last expression of a chunk is evaluated via Python \
 `ast` and its value returned. `tools.<name>(...)` routes synchronously back \
 into the CompositeExecutor, preserving full sandbox, AST gate, and shell \
-scanner enforcement; recursive `tools.execute` is refused. Output is capped \
-at CODEMODE_MAX_OUTPUT_BYTES (16384) with a truncation notice; the schema \
+scanner enforcement; recursive `tools.execute` is refused. Prefer one \
+`execute` call that batches multi-file reads, searches, or audits over \
+sequential single-file turns. Under `read_only`, only the read-only proxy \
+set (`read_file`, `list_dir`, `search_code`, `bash`, `web`, `web_search`, \
+`web_fetch`) is exposed: writes, `job`, and `ast_*` proxies are refused, and \
+`bash` passes the read-only command classifier. Output is capped at \
+CODEMODE_MAX_OUTPUT_BYTES (16384) with a truncation notice; the schema \
 accepts `code` (string, required) and `timeout_ms` (integer, default \
 CODEMODE_DEFAULT_TIMEOUT_MS = 60000, clamped into 1..=CODEMODE_MAX_TIMEOUT_MS \
 = 300000). On timeout or worker crash the worker is killed and reset, and \
@@ -392,11 +389,11 @@ pub fn entries() -> Vec<ContractEntry> {
         },
         ContractEntry {
             id: "local.tool.bash",
-            title: "bash tool contract (test timeout <= 120s, no `| tail`)",
+            title: "bash tool contract (test timeout <= 300s, no `| tail`)",
             audience: Audience::Local,
             source_location: "src/tools/mod.rs (bash schema), src/tools/shell/process.rs",
             body: BASH_TOOL_CONTRACT.to_string(),
-            bound_constants: vec![("120,000", "shell::BASH_TEST_TIMEOUT_CEILING_MS")],
+            bound_constants: vec![("300,000", "shell::BASH_TEST_TIMEOUT_CEILING_MS")],
         },
         ContractEntry {
             id: "local.tool.jobs",
@@ -537,15 +534,25 @@ pub fn entries() -> Vec<ContractEntry> {
 }
 
 /// The DGI classification rubric contract surface: the runtime's public
-/// accessor for the exact rubric bytes the probe sends.
+/// accessor for the exact rubric bytes the probe sends, plus a delimited
+/// runtime note recording the `read_only` bypass the rubric itself does
+/// not mention.
 #[cfg(feature = "mcp")]
 pub fn dgi_rubric_contract() -> ContractEntry {
+    let rubric = crate::mcp::dgi::classify_rubric();
+    let body = format!(
+        "{rubric}\n\nRuntime note (not sent to the probe): `read_only` dispatches \
+         bypass DGI entirely, deterministically — rubric clause (3) already admits \
+         read-only surveys and audits of any breadth (\"is NOT OVERLOADED under this \
+         clause\"), and the `read_only` flag makes that bypass unconditional rather \
+         than probabilistic."
+    );
     ContractEntry {
         id: "local.dgi-classify-rubric",
         title: "dgi::classify_rubric() classification rubric",
         audience: Audience::Local,
         source_location: "src/mcp/dgi.rs (classify_rubric)",
-        body: crate::mcp::dgi::classify_rubric().to_string(),
+        body,
         bound_constants: vec![],
     }
 }
@@ -556,8 +563,8 @@ mod tests {
     use crate::mcp::worker::build_worker_system_prompt;
 
     /// The OS-aware Python executable for the current platform (mirrors the
-    /// `cfg!(windows)` convention in `tools::extensions`); the system-prompt
-    /// contract must name this exact executable.
+    /// `cfg!(windows)` convention in `tools::extensions`); the built prompt
+    /// must name this exact executable.
     fn python_exe() -> &'static str {
         if cfg!(windows) { "python" } else { "python3" }
     }
@@ -567,12 +574,12 @@ mod tests {
         // The contract describes what the builder actually emits: pin the
         // OS-aware Python executable it claims against the platform.
         let py = python_exe();
+        let prompt = build_worker_system_prompt(std::path::Path::new("."), false, "", "");
         assert!(
-            WORKER_SYSTEM_PROMPT_CONTRACT.contains(py),
-            "contract must name the platform Python executable '{py}'"
+            prompt.contains(py),
+            "worker prompt must name the platform Python executable '{py}'"
         );
         // And the built prompt itself still carries the binding denial tags.
-        let prompt = build_worker_system_prompt(std::path::Path::new("."), false, "", "");
         for needle in ["Access denied", "Execution blocked", "binary file"] {
             assert!(prompt.contains(needle), "worker prompt missing '{needle}'");
         }
@@ -580,15 +587,90 @@ mod tests {
         for needle in ["Finish Self-Audit", "Pre-Finish Verification", "git diff"] {
             assert!(prompt.contains(needle), "worker prompt missing '{needle}'");
         }
+        // Persona leads, and the frozen prompt is a pure function of
+        // workspace shape: identical inputs give identical bytes.
+        assert!(prompt.starts_with("You are Castor,"));
+        assert_eq!(
+            prompt,
+            build_system_prompt(std::path::Path::new("."), false, "", ""),
+            "built prompt must be deterministic for identical inputs"
+        );
+    }
+
+    /// Single source of truth: the registry entry records the builder's
+    /// shape and freezing, not a second copy of its text.
+    #[test]
+    fn worker_prompt_contract_is_a_shape_not_a_second_copy() {
+        assert!(
+            WORKER_SYSTEM_PROMPT_CONTRACT.contains("build_system_prompt"),
+            "contract must name the single builder as source of truth"
+        );
+        assert!(
+            WORKER_SYSTEM_PROMPT_CONTRACT.contains("system_prompt.txt"),
+            "contract must pin the per-session freeze file"
+        );
+        assert!(
+            WORKER_SYSTEM_PROMPT_CONTRACT.contains("frozen"),
+            "contract must state the prompt is frozen per session"
+        );
+        assert!(
+            !WORKER_SYSTEM_PROMPT_CONTRACT.contains("Code Discovery & Refactoring: Use"),
+            "contract must not restate the tool-routing bullets"
+        );
+        assert!(
+            !WORKER_SYSTEM_PROMPT_CONTRACT.contains("Finish Self-Audit:"),
+            "contract must not restate invariant text"
+        );
+        // The built prompt carries the new batching, job, and anti-spiral
+        // rules, each exactly once where the rule is a single bullet.
+        let prompt = build_system_prompt(std::path::Path::new("."), false, "", "");
+        for needle in ["<background-job-completed>", "Anti-spiral", "15,000"] {
+            assert!(prompt.contains(needle), "worker prompt missing '{needle}'");
+            assert_eq!(
+                prompt.matches(needle).count(),
+                1,
+                "'{needle}' must appear exactly once in the built prompt"
+            );
+        }
+        for needle in ["execute", "read_only"] {
+            assert!(prompt.contains(needle), "worker prompt missing '{needle}'");
+        }
     }
 
     #[test]
     fn bash_contract_pins_timeout_ceiling_and_no_tail_rule() {
-        assert!(BASH_TOOL_CONTRACT.contains("120000"));
+        assert_eq!(
+            BASH_TEST_TIMEOUT_CEILING_MS,
+            crate::tools::BASH_TIMEOUT_MS_MAX,
+            "bash ceiling must track the live clamp ceiling"
+        );
+        assert_eq!(BASH_TEST_TIMEOUT_CEILING_MS, 300_000);
+        assert!(BASH_TOOL_CONTRACT.contains("300,000"));
+        assert!(BASH_TOOL_CONTRACT.contains("15,000"));
+        assert!(BASH_TOOL_CONTRACT.contains("<background-job-completed>"));
         assert!(
             BASH_TOOL_CONTRACT.contains("never pipe") || BASH_TOOL_CONTRACT.contains("Never pipe")
         );
         assert!(BASH_TOOL_CONTRACT.contains("| tail"));
+        // No stale 120 s ceiling anywhere in the Local registry.
+        for e in entries() {
+            assert!(
+                !e.body.contains("120,000") && !e.body.contains("120000"),
+                "local contract '{}' carries the stale 120s ceiling",
+                e.id
+            );
+        }
+    }
+
+    #[test]
+    fn job_contract_pins_wait_clamp_and_auto_delivery() {
+        assert!(JOB_TOOLS_CONTRACT.contains("<background-job-completed>"));
+        assert!(JOB_TOOLS_CONTRACT.contains("15,000"));
+        assert!(JOB_TOOLS_CONTRACT.contains("wait_ms"));
+        assert!(JOB_TOOLS_CONTRACT.contains("continue independent work"));
+        assert!(CODEMODE_TOOL_CONTRACT.contains("read_only"));
+        assert!(CODEMODE_TOOL_CONTRACT.contains("read_file"));
+        assert!(CODEMODE_TOOL_CONTRACT.contains("one `execute` call"));
     }
 
     #[test]
@@ -630,8 +712,23 @@ mod tests {
     #[test]
     fn dgi_rubric_contract_binds_live_rubric_bytes() {
         let entry = dgi_rubric_contract();
-        assert_eq!(entry.body, crate::mcp::dgi::classify_rubric());
+        let rubric = crate::mcp::dgi::classify_rubric();
+        assert_eq!(entry.id, "local.dgi-classify-rubric");
+        // The body opens with the exact live rubric bytes (clause (3)
+        // included), then a delimited runtime note — not a paraphrase.
+        assert!(
+            entry.body.starts_with(rubric),
+            "dgi rubric contract must bind the live rubric bytes verbatim"
+        );
         assert!(entry.body.contains("ADMIT"));
         assert!(entry.body.contains("OVERLOADED"));
+        assert!(
+            entry.body.contains("is NOT OVERLOADED under this clause"),
+            "clause (3) read-only exception must be present"
+        );
+        assert!(
+            entry.body.contains("`read_only` dispatches bypass DGI"),
+            "runtime note must record the read_only DGI bypass"
+        );
     }
 }

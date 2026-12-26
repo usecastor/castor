@@ -99,6 +99,20 @@ pub struct TaskRecord {
     /// would report a healthy worker as dead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid_scope: Option<String>,
+    /// Last observed prompt token count for this task (runner turn
+    /// telemetry). Summed across `executing` tasks to estimate live KV
+    /// pressure. `None` until a turn reports one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_prompt_tokens: Option<u64>,
+    /// Why this task is waiting for admission, when queued:
+    /// `"session_lease"` | `"aimd_kv_pressure"` | `"slot_cap"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_reason: Option<String>,
+    /// Dispatch was `read_only`: native tools and Code Mode are restricted to
+    /// read-only operations. `#[serde(default)]` so records written before
+    /// the field existed deserialize as writable (the historical default).
+    #[serde(default)]
+    pub read_only: bool,
     /// Epoch ms of the last heartbeat.
     #[serde(default)]
     pub heartbeat: u64,
@@ -203,6 +217,31 @@ fn sanitize_slug(session_id: &str, prompt: &str) -> String {
     } else {
         res.to_string()
     }
+}
+
+/// Synchronous disk scan returning `(active_kv_tokens, active_task_count)`:
+/// the sum of `last_prompt_tokens` and the count across `executing` task
+/// records under `<state>/tasks`. Used by the AIMD controller, which runs
+/// on the sync path; a missing/unparseable record contributes nothing.
+pub fn scan_active_kv(state: &StateDir) -> (u64, usize) {
+    let mut kv: u64 = 0;
+    let mut count: usize = 0;
+    if let Ok(entries) = fs::read_dir(state.tasks()) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.starts_with("task_") || !name.ends_with(".json") {
+                continue;
+            }
+            if let Ok(raw) = fs::read_to_string(entry.path())
+                && let Ok(rec) = serde_json::from_str::<TaskRecord>(&raw)
+                && rec.status == TaskStatus::Executing
+            {
+                count += 1;
+                kv = kv.saturating_add(rec.last_prompt_tokens.unwrap_or(0));
+            }
+        }
+    }
+    (kv, count)
 }
 
 /// Generate a collision-proof task ID:
@@ -334,6 +373,9 @@ impl TaskRegistry {
             session_id: session_id_str,
             pid: None,
             pid_scope: None,
+            last_prompt_tokens: None,
+            queue_reason: None,
+            read_only: false,
             heartbeat: now,
             created_at: now,
             started_at: None,
@@ -418,6 +460,31 @@ impl TaskRegistry {
         .ok();
         let map = self.inner.tasks.lock().await;
         map.values().map(|(rec, _)| rec.clone()).collect()
+    }
+
+    /// Record the latest prompt token count on a task (turn telemetry).
+    pub async fn record_prompt_tokens(&self, id: &str, tokens: u64) -> Result<TaskRecord, RegistryError> {
+        self.update(id, |r| r.last_prompt_tokens = Some(tokens)).await
+    }
+
+    /// Live KV-pressure estimate: sum of `last_prompt_tokens` across
+    /// currently `executing` tasks (in-memory + disk mirror).
+    pub async fn active_kv_tokens(&self) -> u64 {
+        self.list()
+            .await
+            .into_iter()
+            .filter(|r| r.status == TaskStatus::Executing)
+            .filter_map(|r| r.last_prompt_tokens)
+            .sum()
+    }
+
+    /// Count of currently `executing` tasks.
+    pub async fn active_task_count(&self) -> usize {
+        self.list()
+            .await
+            .into_iter()
+            .filter(|r| r.status == TaskStatus::Executing)
+            .count()
     }
 
     /// Apply a mutation to a task and mirror it to disk.
@@ -1189,6 +1256,9 @@ mod tests {
                 pid: Some(1),
                 pid_scope: Some("foreign-os-scope".into()),
                 heartbeat: old,
+                last_prompt_tokens: None,
+                queue_reason: None,
+                read_only: false,
                 created_at: old,
                 started_at: None,
                 ended_at: None,
@@ -1229,6 +1299,9 @@ mod tests {
                 pid: Some(dead_pid()),
                 pid_scope: Some(crate::platform::host_scope().to_string()),
                 heartbeat: now,
+                last_prompt_tokens: None,
+                queue_reason: None,
+                read_only: false,
                 // Freshly created: well inside the 5-minute stale-queue grace.
                 created_at: now,
                 started_at: None,
@@ -1277,6 +1350,9 @@ mod tests {
                 pid: Some(std::process::id()),
                 pid_scope: Some(crate::platform::host_scope().to_string()),
                 heartbeat: now - 10 * 60_000,
+                last_prompt_tokens: None,
+                queue_reason: None,
+                read_only: false,
                 created_at: now - 10 * 60_000,
                 started_at: None,
                 ended_at: None,
@@ -1329,6 +1405,9 @@ mod tests {
                 session_id: "a".into(),
                 pid: Some(dead),
                 heartbeat: old,
+                last_prompt_tokens: None,
+                queue_reason: None,
+                read_only: false,
                 pid_scope: None,
                 created_at: old,
                 started_at: Some(old),
@@ -1349,6 +1428,9 @@ mod tests {
                 session_id: "b".into(),
                 pid: None,
                 heartbeat: old,
+                last_prompt_tokens: None,
+                queue_reason: None,
+                read_only: false,
                 pid_scope: None,
                 created_at: old,
                 started_at: None,
@@ -1369,6 +1451,9 @@ mod tests {
                 session_id: "c".into(),
                 pid: None,
                 heartbeat: now,
+                last_prompt_tokens: None,
+                queue_reason: None,
+                read_only: false,
                 pid_scope: None,
                 created_at: now,
                 started_at: None,
@@ -1389,6 +1474,9 @@ mod tests {
                 session_id: "d".into(),
                 pid: Some(std::process::id() as u32),
                 heartbeat: now,
+                last_prompt_tokens: None,
+                queue_reason: None,
+                read_only: false,
                 pid_scope: None,
                 created_at: now,
                 started_at: Some(now),
@@ -1409,6 +1497,9 @@ mod tests {
                 session_id: "e".into(),
                 pid: Some(dead),
                 heartbeat: old,
+                last_prompt_tokens: None,
+                queue_reason: None,
+                read_only: false,
                 pid_scope: None,
                 created_at: old,
                 started_at: Some(old),
@@ -1483,6 +1574,9 @@ mod tests {
                 session_id: "grace".into(),
                 pid: Some(dead),
                 heartbeat: now,
+                last_prompt_tokens: None,
+                queue_reason: None,
+                read_only: false,
                 pid_scope: None,
                 created_at: now,
                 started_at: Some(now),
@@ -1511,6 +1605,9 @@ mod tests {
                 session_id: "grace".into(),
                 pid: Some(dead),
                 heartbeat: stale,
+                last_prompt_tokens: None,
+                queue_reason: None,
+                read_only: false,
                 pid_scope: None,
                 created_at: stale,
                 started_at: Some(stale),

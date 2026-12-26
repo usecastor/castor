@@ -11,12 +11,15 @@ use crate::runner::context::{
     CONTEXT_CEILING_DIRECTIVE, IN_FLIGHT_COMPACTION_PROMPT, MAX_IN_FLIGHT_COMPACTIONS,
     PRECOMPUTE_COMPACTION_PROMPT, apply_checkpoint_compaction, apply_in_flight_compaction,
     compaction_watermark_tokens, compute_turn_max_tokens, in_flight_ceiling_tokens,
-    in_flight_context_tokens, last_non_empty_assistant, load_messages, mask_old_observations,
-    mask_watermark_tokens, prepare_persisted, prior_session_summary_block, should_resume,
-    tail_preserving_anchor, uncounted_tail_tokens, watermark_tokens, write_persisted,
+    in_flight_context_tokens, last_non_empty_assistant, load_messages, load_system_prompt,
+    mask_old_observations, mask_watermark_tokens, prepare_persisted, prior_session_summary_block,
+    save_system_prompt, should_resume, tail_preserving_anchor, uncounted_tail_tokens,
+    watermark_tokens, write_persisted,
 };
 use crate::runner::events::EventLogger;
-use crate::runner::loop_detector::{LOOP_THRESHOLD, LOOP_WINDOW, TOOL_ERROR_STREAK, extract_path};
+use crate::runner::loop_detector::{
+    FileErrorDecision, LOOP_THRESHOLD, LOOP_WINDOW, TOOL_ERROR_STREAK, extract_path,
+};
 use crate::runner::loop_detector::{LoopDetector, LoopState};
 use crate::runner::messages::{
     completion_text, invalid_tool_arguments_message, metrics_json, msg, normalize_reasoning_trace,
@@ -179,6 +182,47 @@ fn context_budget_note(used: usize, max_context: usize) -> Option<String> {
     Some(format!(
         "[context: ~{used}/{max_context} tokens ({pct}% remaining)]"
     ))
+}
+
+/// Escape text for inclusion inside a `<background-job-completed>` block so
+/// a tail can never close the block early.
+fn escape_notice_text(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+/// Render one proactive background-job exit notification.
+fn format_background_job_completed_notice(
+    notice: &crate::tools::shell::jobs::CompletedJobNotice,
+) -> String {
+    format!(
+        "<background-job-completed job_id=\"{}\" exit_code=\"{}\" elapsed_ms=\"{}\">{}</background-job-completed>",
+        escape_notice_text(&notice.job_id),
+        notice.exit_code,
+        notice.elapsed_ms,
+        escape_notice_text(&notice.tail),
+    )
+}
+
+/// Append every newly completed background job as a
+/// `<background-job-completed>` block onto the newest tool result of the
+/// turn (append-only: earlier messages are never mutated, so the KV prefix
+/// stays byte-stable). No-op when the turn produced no tool result.
+fn append_background_job_notices(
+    messages: &mut [Message],
+    turn_last_tool_idx: Option<usize>,
+    notices: &[crate::tools::shell::jobs::CompletedJobNotice],
+) {
+    let Some(idx) = turn_last_tool_idx else {
+        return;
+    };
+    let Some(last) = messages.get_mut(idx) else {
+        return;
+    };
+    for notice in notices {
+        last.content.push('\n');
+        last.content
+            .push_str(&format_background_job_completed_notice(notice));
+    }
 }
 
 /// The finish-guard nudge injected when the model tries to finish while
@@ -906,6 +950,48 @@ async fn chat_turn_with_sse_retry(
 /// salvage pass writes a plain-text report to
 /// `<state_or_workspace>/.scratch/salvage_<session_id>.md` (see
 /// [`SessionOptions`] and the deliberation-ceiling salvage path below).
+/// Turn telemetry: record prompt tokens on the task record and adjust the
+/// live AIMD window. No-op when the session is not tied to a task record
+/// (direct `run_session` callers) or when no prompt token count was reported.
+async fn record_turn_telemetry(
+    options: Option<&SessionOptions>,
+    completion: &crate::engine::Completion,
+) {
+    let Some(o) = options else { return };
+    let (Some(state), Some(task_id)) = (&o.state, &o.task_id) else {
+        return;
+    };
+    let Some(prompt_tokens) = completion.metrics.prompt_tokens else {
+        return;
+    };
+    let registry = crate::task::registry::TaskRegistry::new(state);
+    let _ = registry.record_prompt_tokens(task_id, prompt_tokens).await;
+    if o.max_concurrent_tasks > 0 {
+        let _ = crate::task::semaphore::aimd_on_turn(
+            state,
+            o.max_concurrent_tasks,
+            (o.max_context > 0).then_some(o.max_context as u32),
+            prompt_tokens,
+            completion.metrics.cached_tokens,
+        );
+    }
+}
+
+/// Soft-pause check at the top of each runner turn: when KV pressure is
+/// above the 0.92 watermark with >=2 active tasks, briefly yield so newer
+/// workers do not stampede the engine. No-op without task telemetry.
+fn soft_pause_yield(options: Option<&SessionOptions>) -> bool {
+    let Some(o) = options else { return false };
+    let (Some(state), Some(_task_id)) = (&o.state, &o.task_id) else {
+        return false;
+    };
+    o.max_concurrent_tasks > 0
+        && crate::task::semaphore::should_soft_pause_turn(
+            state,
+            (o.max_context > 0).then_some(o.max_context as u32),
+        )
+}
+
 #[allow(clippy::too_many_arguments)] // each argument is a distinct session dependency
 pub async fn run_session(
     engine: &Arc<dyn ChatEngine>,
@@ -927,13 +1013,29 @@ pub async fn run_session(
     // session runtime) so the telemetry duration series has a source.
     let started = std::time::Instant::now();
 
+    // Frozen per-session system prompt: persist the rendered prompt on the
+    // first dispatch of a new session (`sessions/<id>/system_prompt.txt`)
+    // and reuse those exact bytes on every warm resume, so top-level
+    // directory / skill edits between dispatches never invalidate the KV
+    // prefix. `save_system_prompt` never overwrites an existing frozen file.
+    let effective_system_prompt: String = match options.and_then(|o| o.state.as_ref()) {
+        Some(state) => match load_system_prompt(state, session_id) {
+            Some(frozen) => frozen,
+            None => {
+                save_system_prompt(state, session_id, system_prompt);
+                system_prompt.to_string()
+            }
+        },
+        None => system_prompt.to_string(),
+    };
+
     // Named sessions resume their persisted history (see the module docs):
-    // the system prompt is re-supplied first, the sanitized non-system history
-    // is prepended (if present and within the 95% ceiling-aligned resume
-    // watermark — the same fraction as the in-flight ceiling), and the new
-    // user prompt is appended last. `None` state or an empty/absent history
-    // yields the original fresh `[system, user]` shape.
-    let mut messages = vec![msg("system", system_prompt)];
+    // the frozen system prompt is prepended first, the sanitized non-system
+    // history is prepended (if present and within the 95% ceiling-aligned
+    // resume watermark — the same fraction as the in-flight ceiling), and
+    // the new user prompt is appended last. `None` state or an empty/absent
+    // history yields the original fresh `[system, user]` shape.
+    let mut messages = vec![msg("system", &effective_system_prompt)];
     let user_prompt = {
         if let Some(state) = options.and_then(|o| o.state.as_ref())
             && let Some(history) = load_messages(state, session_id)
@@ -1125,6 +1227,10 @@ pub async fn run_session(
         // `dispatch` event's `turn_ms` measures this turn alone, never a
         // cumulative session total.
         let turn_started = std::time::Instant::now();
+
+        if soft_pause_yield(options) {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
 
         if !ceiling_triggered && ceiling_tokens > 0 {
             // Skip the count_tokens round-trip when the message list is
@@ -1408,6 +1514,14 @@ pub async fn run_session(
             crate::runner::messages::validate_tool_calls(&completion.tool_calls);
         if !tool_validation.invalid.is_empty() {
             completion.tool_calls = std::mem::take(&mut tool_validation.calls);
+        }
+        // Canonicalize dot-prefixed builtin names once, before any phase
+        // classification or dispatch, so `bash.bash` / `ns.read_file` route
+        // as the bare builtin everywhere downstream.
+        for tc in completion.tool_calls.iter_mut() {
+            tc.name = crate::tools::canonicalize_tool_name(&tc.name);
+        }
+        if !tool_validation.invalid.is_empty() {
             for (name, raw) in tool_validation
                 .invalid
                 .iter()
@@ -1426,6 +1540,7 @@ pub async fn run_session(
         // so current Rust runs contribute to the telemetry token totals, plus
         // the model's rationale and the additive wall clock of this turn).
         record_dispatch_event(logger, turns, false, &completion, turn_started)?;
+        record_turn_telemetry(options, &completion).await;
 
         if let Some(pt) = completion.metrics.prompt_tokens {
             last_prompt_tokens = Some(pt as usize);
@@ -1520,6 +1635,7 @@ pub async fn run_session(
                 // `retry: true`, so the derivation never counts the discarded
                 // pre-retry completion.
                 record_dispatch_event(logger, turns, true, &completion, turn_started)?;
+                record_turn_telemetry(options, &completion).await;
                 let sanitized_retry =
                     strip_reasoning_tags(&completion.content, &open_tag, &close_tag);
                 messages.push(Message {
@@ -1867,15 +1983,47 @@ pub async fn run_session(
             // retry loop with an actionable diagnostic instead of burning the
             // remaining turn budget.
             let outcome_is_error = outcome.is_error;
-            let file_streak =
-                loop_detector.record_file_error(&tc.name, &tc.arguments, outcome_is_error);
+            // Mutating file tools only (edit_file / write_file); self-correcting
+            // edit errors (AmbiguousTargetError / TargetNotFound / Unknown
+            // parameter) never count. First streak -> recovery advisory only;
+            // a second consecutive streak -> hard break.
+            let file_outcome = loop_detector.record_file_error_outcome(
+                &tc.name,
+                &tc.arguments,
+                outcome_is_error,
+                Some(&outcome.text),
+            );
             let fuzzy_storm = loop_detector.record_failed_mutating_call(
                 &tc.name,
                 &tc.arguments,
                 outcome_is_error,
             );
-            if file_streak >= TOOL_ERROR_STREAK || fuzzy_storm {
-                let file = extract_path(&tc.arguments).unwrap_or_else(|| "unknown".to_string());
+            let file = extract_path(&tc.arguments).unwrap_or_else(|| "unknown".to_string());
+            match file_outcome.decision {
+                FileErrorDecision::Advisory => {
+                    tracing::warn!(
+                        session = %session_id,
+                        turn = turns,
+                        tool = %tc.name,
+                        file = %file,
+                        "file error streak advisory injected"
+                    );
+                    let _ = logger.append(serde_json::json!({
+                        "type": "file_error_advisory",
+                        "turn": turns,
+                        "tool": tc.name,
+                        "file": file,
+                    }));
+                    deferred_advisory = Some(format!(
+                        "[System: File Error Advisory] {TOOL_ERROR_STREAK} consecutive `{}` errors on `{file}`. \
+                         Re-read the current file, correct the target/parameters, and try a different approach — \
+                         do not retry the same failing call. A second consecutive streak will end the session.",
+                        tc.name
+                    ));
+                }
+                FileErrorDecision::Break | FileErrorDecision::Ok => {}
+            }
+            if fuzzy_storm || file_outcome.decision == FileErrorDecision::Break {
                 tracing::warn!(
                     session = %session_id,
                     turn = turns,
@@ -1890,11 +2038,17 @@ pub async fn run_session(
                     "file": file,
                 }));
                 await_pending_save(&mut pending_save).await;
-                let reason = if fuzzy_storm && file_streak < TOOL_ERROR_STREAK {
+                let reason = if fuzzy_storm && file_outcome.decision == FileErrorDecision::Ok {
                     format!(
                         "{TOOL_ERROR_STREAK} consecutive failing near-identical `{}` calls \
                          detected (mutated retry storm); stopped to avoid burning the turn \
                          budget on retries",
+                        tc.name
+                    )
+                } else if file_outcome.decision == FileErrorDecision::Break {
+                    format!(
+                        "second consecutive streak of {TOOL_ERROR_STREAK} `{}` errors on `{file}`; stopped \
+                         with the file's error streak intact for diagnosis",
                         tc.name
                     )
                 } else {
@@ -1910,6 +2064,8 @@ pub async fn run_session(
             match loop_detector.record(&tc.name, &tc.arguments) {
                 LoopState::Ok => {}
                 LoopState::Advisory => {
+                    // Keep an earlier (e.g. file-error) advisory for this turn.
+                    if deferred_advisory.is_none() {
                     deferred_advisory = Some(if tc.name == "read_file" {
                         "[System: Read Advisory] You have repeated the exact same read on this coordinate \
 multiple times. If you are facing contradictory requirements across files or an architectural \
@@ -1920,6 +2076,7 @@ impasse, state your findings and ask for alignment rather than continuing to re-
                          row. Change your approach or synthesize your findings."
                             .to_string()
                     });
+                    }
                 }
                 LoopState::LoopDetected => {
                     await_pending_save(&mut pending_save).await;
@@ -1929,6 +2086,13 @@ impasse, state your findings and ask for alignment rather than continuing to re-
                 }
             }
         }
+
+        // Proactive background-job notifications: drain every exit the
+        // executor has newly reported (each exactly once) and append compact
+        // `<background-job-completed>` blocks onto the newest tool result of
+        // this batch — append-only, so earlier KV prefix bytes never move.
+        let completed_notices = executor.take_completed_job_notices();
+        append_background_job_notices(&mut messages, turn_last_tool_idx, &completed_notices);
 
         // Model-visible remaining-context budget: stamped ONCE per turn onto
         // the final tool result of this turn (after every tool result is
@@ -4934,6 +5098,263 @@ mod tests {
             "expected Connect error, got {err:?}"
         );
         assert_eq!(engine.calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+        let _ = std::fs::remove_dir_all(state.root());
+    }
+
+    #[tokio::test]
+    async fn dotted_builtin_names_are_canonicalized_before_dispatch() {
+        let (state, _guard) = tmp_state();
+        let logger = EventLogger::new(&state, "sess_dotted");
+        let engine = Arc::new(RecordingEngine::new(vec![
+            comp("", vec![tc("t1", "bash.bash", r#"{"command":"ls"}"#)], None),
+            comp("Done.", Vec::new(), None),
+        ]));
+        let engine_handle: Arc<dyn ChatEngine> = engine.clone();
+        let executor = MockExecutor {
+            results: tokio::sync::Mutex::new(VecDeque::from(vec!["ok".to_string()])),
+        };
+        let res = run_session(
+            &engine_handle,
+            &executor,
+            &logger,
+            "sys",
+            "work",
+            &[tool_schema("bash")],
+            Some(&SessionOptions::with_state(state.clone())),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.final_text, "Done.");
+        let calls = engine.calls.lock().await;
+        let assistant = calls[1]
+            .messages
+            .iter()
+            .find(|m| m.role == "assistant")
+            .unwrap();
+        assert_eq!(
+            assistant.tool_calls[0].name, "bash",
+            "dotted name must be canonicalized before dispatch: {:?}",
+            assistant.tool_calls
+        );
+        let _ = std::fs::remove_dir_all(state.root());
+    }
+
+    #[tokio::test]
+    async fn background_job_completed_notice_injected_once_on_newest_tool_result() {
+        struct NoticeExecutor {
+            results: tokio::sync::Mutex<VecDeque<String>>,
+            notices: std::sync::Mutex<VecDeque<crate::tools::shell::jobs::CompletedJobNotice>>,
+        }
+        #[async_trait]
+        impl ToolExecutor for NoticeExecutor {
+            async fn execute(&self, _name: &str, _args: &str) -> Result<ToolOutcome, ToolError> {
+                let text = self
+                    .results
+                    .lock()
+                    .await
+                    .pop_front()
+                    .ok_or_else(|| ToolError::Execute {
+                        name: "x".to_string(),
+                        message: "no scripted result".into(),
+                    })?;
+                Ok(ToolOutcome::ok(text))
+            }
+            fn take_completed_job_notices(&self) -> Vec<crate::tools::shell::jobs::CompletedJobNotice> {
+                let mut guard = self.notices.lock().unwrap();
+                guard.drain(..).collect()
+            }
+        }
+        let (state, _guard) = tmp_state();
+        let logger = EventLogger::new(&state, "sess_bg_notice");
+        let engine = Arc::new(RecordingEngine::new(vec![
+            comp("", vec![tc("t1", "read_file", r#"{"path":"a.rs"}"#)], None),
+            comp("", vec![tc("t2", "read_file", r#"{"path":"b.rs"}"#)], None),
+            comp("Done.", Vec::new(), None),
+        ]));
+        let engine_handle: Arc<dyn ChatEngine> = engine.clone();
+        let executor = NoticeExecutor {
+            results: tokio::sync::Mutex::new(VecDeque::from(vec!["A".to_string(), "B".to_string()])),
+            notices: std::sync::Mutex::new(VecDeque::from(vec![
+                crate::tools::shell::jobs::CompletedJobNotice {
+                    job_id: "job-1".to_string(),
+                    exit_code: 3,
+                    elapsed_ms: 42,
+                    tail: "hello-tail".to_string(),
+                },
+            ])),
+        };
+        let res = run_session(
+            &engine_handle,
+            &executor,
+            &logger,
+            "sys",
+            "work",
+            &[tool_schema("read_file")],
+            Some(&SessionOptions::with_state(state.clone())),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.final_text, "Done.");
+        let calls = engine.calls.lock().await;
+        // First batch: notice appended to the newest (only) tool result.
+        let first_tool = calls[1].messages.iter().find(|m| m.role == "tool").unwrap();
+        assert!(
+            first_tool
+                .content
+                .contains(r#"<background-job-completed job_id="job-1" exit_code="3" elapsed_ms="42">hello-tail</background-job-completed>"#),
+            "notice must land on the newest tool result: {}",
+            first_tool.content
+        );
+        // Second batch: no duplicate delivery.
+        let all_after: String = calls[2].messages.iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(
+            all_after.matches("<background-job-completed").count(),
+            1,
+            "notice must be delivered exactly once: {all_after}"
+        );
+        let _ = std::fs::remove_dir_all(state.root());
+    }
+
+    #[tokio::test]
+    async fn file_error_breaker_advises_first_then_breaks_on_second_streak() {
+        let (state, _guard) = tmp_state();
+        let logger = EventLogger::new(&state, "sess_breaker_advisory");
+        // Distinct targets per call (unrelated sentences) so the fuzzy
+        // near-identical-retry detector stays quiet and only the per-file
+        // streak drives advisory -> break.
+        let targets: [(&str, &str); 8] = [
+            ("the quick brown fox jumps over the lazy dog near the river bank", "a red fox leaps over a sleeping cat by the stream"),
+            ("cargo test --lib runner passes with zero failures on this branch", "the test suite reports all green after the latest change"),
+            ("def handle_cli(args): parse the input then run the worker", "def handle_cli(args): validate the input before dispatching"),
+            ("SELECT id, name FROM users WHERE active = 1 ORDER BY name", "SELECT id, name FROM users WHERE enabled = 1 ORDER BY created_at"),
+            ("fn main() { println!(\"hello\"); }", "fn main() { eprintln!(\"hello\"); }"),
+            ("import os, sys; print(sys.argv[1]) if len(sys.argv) > 1 else None", "from pathlib import Path; print(Path.cwd())"),
+            ("const total = items.reduce((acc, x) => acc + x.value, 0);", "let total = items.reduce((acc, x) => acc + x.value, 0);"),
+            ("git commit fix handle empty input", "git commit fix reject empty input"),
+        ];
+        let mut responses = Vec::new();
+        for (i, (old_string, new_string)) in targets.iter().enumerate() {
+            responses.push(comp(
+                "",
+                vec![tc(
+                    &format!("e{}", i + 1),
+                    "edit_file",
+                    &serde_json::json!({"path": "src/broken.py", "old_string": old_string, "new_string": new_string}).to_string(),
+                )],
+                None,
+            ));
+        }
+        responses.push(comp("never reached", Vec::new(), None));
+        let engine = Arc::new(RecordingEngine::new(responses));
+        let engine_handle: Arc<dyn ChatEngine> = engine.clone();
+        let executor = MockExecutor {
+            results: tokio::sync::Mutex::new(VecDeque::<String>::new()),
+        };
+        let err = run_session(
+            &engine_handle,
+            &executor,
+            &logger,
+            "sys",
+            "work",
+            &[tool_schema("edit_file")],
+            Some(&SessionOptions::with_state(state.clone())),
+        )
+        .await
+        .expect_err("second consecutive streak must break the session");
+        match err {
+            RunnerError::AntiThrashBreak { reason } => {
+                assert!(reason.contains("broken.py"), "{reason}");
+                assert!(reason.contains('4'), "{reason}");
+            }
+            other => panic!("expected AntiThrashBreak, got {other:?}"),
+        }
+        let events = logger.read_all();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e["type"] == "file_error_advisory")
+                .count(),
+            1,
+            "first streak advises exactly once: {events:?}"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e["type"] == "file_error_breaker")
+                .count(),
+            1,
+            "only the second streak hard-breaks: {events:?}"
+        );
+        // The advisory reached the model after the first streak (turn 5 call).
+        let calls = engine.calls.lock().await;
+        assert!(
+            calls[4]
+                .messages
+                .iter()
+                .any(|m| m.role == "user" && m.content.contains("File Error Advisory")),
+            "recovery advisory must be injected after the first streak: {:?}",
+            calls[4].messages
+        );
+        let _ = std::fs::remove_dir_all(state.root());
+    }
+
+    #[tokio::test]
+    async fn frozen_system_prompt_is_reused_byte_identical_on_resume() {
+        let (state, _guard) = tmp_state();
+        let logger = EventLogger::new(&state, "sess_frozen_prompt");
+        let executor = MockExecutor {
+            results: tokio::sync::Mutex::new(VecDeque::<String>::new()),
+        };
+        let engine1 = Arc::new(RecordingEngine::new(vec![comp(
+            "",
+            vec![tc("f1", FINISH_TOOL_NAME, r#"{"summary":"first"}"#)],
+            None,
+        )]));
+        let engine1_handle: Arc<dyn ChatEngine> = engine1.clone();
+        let res = run_session(
+            &engine1_handle,
+            &executor,
+            &logger,
+            "SYS-ONE",
+            "work",
+            &[tool_schema(FINISH_TOOL_NAME)],
+            Some(&SessionOptions::with_state(state.clone())),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.final_text, "first");
+        assert!(
+            state
+                .sessions()
+                .join("sess_frozen_prompt")
+                .join("system_prompt.txt")
+                .exists(),
+            "turn-1 prompt must be persisted"
+        );
+        // Resume with a changed render: the frozen bytes must win.
+        let engine2 = Arc::new(RecordingEngine::new(vec![comp(
+            "",
+            vec![tc("f2", FINISH_TOOL_NAME, r#"{"summary":"second"}"#)],
+            None,
+        )]));
+        let engine2_handle: Arc<dyn ChatEngine> = engine2.clone();
+        let res = run_session(
+            &engine2_handle,
+            &executor,
+            &logger,
+            "SYS-TWO-CHANGED",
+            "more",
+            &[tool_schema(FINISH_TOOL_NAME)],
+            Some(&SessionOptions::with_state(state.clone())),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.final_text, "second");
+        let calls = engine2.calls.lock().await;
+        assert_eq!(
+            calls[0].messages[0].content, "SYS-ONE",
+            "warm resume must reuse the frozen system prompt byte-identically"
+        );
         let _ = std::fs::remove_dir_all(state.root());
     }
 }

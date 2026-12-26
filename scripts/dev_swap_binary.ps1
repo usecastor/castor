@@ -13,7 +13,13 @@
          `target/release/castor.exe.prev`. If even the rename fails (both
          files locked), falls back to a timestamped copy name
          `castor.exe.<epoch>.prev` so the build still gets a fresh target.
-      3. Runs `cargo build --release`, writing a fresh
+      3. Renames locked Cargo hardlink copies aside
+         (`target\release\build\castor\*\out\castor.exe` and
+         `target\release\deps\castor*.exe`) to `*.<epoch>.prev` when locked,
+         so `rust-lld` never fails with permission denied on a hardlinked
+         inode held by a live `castor.exe` process; unlocked `*.prev` files
+         in those dirs are cleaned up.
+      4. Runs `cargo build --release`, writing a fresh
          `target/release/castor.exe` live.
 
     Dispatched tasks run as in-process workers inside the MCP server, so
@@ -51,6 +57,55 @@ function Test-FileLocked([string]$Path) {
         return $false
     } catch {
         return $true
+    }
+}
+
+function Get-CastorHardlinkDirs {
+    $dirs = @()
+    $depsDir = Join-Path $releaseDir 'deps'
+    if (Test-Path $depsDir) { $dirs += $depsDir }
+    $buildCastor = Join-Path $releaseDir 'build\castor'
+    if (Test-Path $buildCastor) {
+        Get-ChildItem -Path $buildCastor -Directory -ErrorAction SilentlyContinue |
+            ForEach-Object {
+                $outDir = Join-Path $_.FullName 'out'
+                if (Test-Path $outDir) { $dirs += $outDir }
+            }
+    }
+    return $dirs
+}
+
+function Clean-UnlockedPrevInDir([string]$Dir) {
+    Get-ChildItem -Path (Join-Path $Dir '*.prev') -File -ErrorAction SilentlyContinue |
+        ForEach-Object {
+            if (Test-FileLocked $_.FullName) {
+                Write-Host "[swap] $($_.FullName) is locked; leaving it in place"
+            } else {
+                Remove-Item $_.FullName -Force
+                Write-Host "[swap] removed stale $($_.FullName)"
+            }
+        }
+}
+
+function Move-LockedHardlinkAside([string]$Path) {
+    if (Test-FileLocked $Path) {
+        $stamp = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+        $leaf = [System.IO.Path]::GetFileName($Path)
+        $aside = Join-Path (Split-Path -Parent $Path) "$leaf.$stamp.prev"
+        try {
+            Move-Item -Force $Path $aside
+            Write-Host "[swap] locked hardlink $Path renamed aside to $(Split-Path -Leaf $aside)"
+        } catch {
+            Write-Host "[swap] hardlink rename failed ($($_.Exception.Message)); copying $Path to $(Split-Path -Leaf $aside) and unlinking the original"
+            Copy-Item $Path $aside -Force
+            try {
+                [System.IO.File]::Delete($Path)
+                Write-Host "[swap] copied $Path -> $(Split-Path -Leaf $aside) and unlinked the original"
+            } catch {
+                Write-Error "$Path is locked AND cannot be unlinked; stop the running instance and retry: $($_.Exception.Message)"
+                exit 1
+            }
+        }
     }
 }
 
@@ -94,7 +149,24 @@ if (Test-Path $bin) {
     Write-Host "[swap] no existing $bin; building fresh"
 }
 
-# 3. Fresh release build.
+# 3. Move locked Cargo hardlink copies aside (and clean unlocked *.prev).
+$hardlinkDirs = Get-CastorHardlinkDirs
+foreach ($dir in $hardlinkDirs) { Clean-UnlockedPrevInDir $dir }
+$hardlinkCandidates = @()
+foreach ($dir in $hardlinkDirs) {
+    if ($dir -like '*\deps') {
+        $hardlinkCandidates += Get-ChildItem -Path (Join-Path $dir 'castor*.exe') -File -ErrorAction SilentlyContinue
+    } else {
+        $hardlinkCandidates += Get-ChildItem -Path (Join-Path $dir 'castor.exe') -File -ErrorAction SilentlyContinue
+    }
+}
+foreach ($candidate in $hardlinkCandidates) {
+    # Only move locked copies aside; unlocked copies are left for cargo to
+    # overwrite, and the `*.prev` cleanup above already ran.
+    if (Test-FileLocked $candidate.FullName) { Move-LockedHardlinkAside $candidate.FullName }
+}
+
+# 4. Fresh release build.
 Write-Host '[swap] cargo build --release ...'
 Push-Location $repoRoot
 try {

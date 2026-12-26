@@ -60,7 +60,7 @@ const EDIT_FILE_TOP_LEVEL_KEYS: &[&str] =
     &["path", "old_string", "new_string", "replace_all", "edits"];
 
 /// Argument keys accepted on each `edits[]` batch item.
-const EDIT_FILE_EDIT_ITEM_KEYS: &[&str] = &["old_string", "new_string"];
+const EDIT_FILE_EDIT_ITEM_KEYS: &[&str] = &["old_string", "new_string", "replace_all"];
 
 /// Common top-level aliases seen on failed `edit_file` calls, mapped to the
 /// canonical parameter. Powers the "use '...'" hint on unknown-key rejection;
@@ -677,11 +677,51 @@ impl FsExecutor {
         offsets
     }
 
+    /// Pair pre-edit spans (sorted ascending, in original-text bytes) with
+    /// their spelled replacements to build the post-edit spans in
+    /// `updated`. `replacements` and `pure_deletions` align 1:1 with
+    /// `pre_spans`; the post cursor advances by the untouched bytes
+    /// between successive pre spans, so every post span lands exactly on
+    /// its replacement in `updated`.
+    #[cfg(feature = "ast")]
+    fn build_edited_byte_spans(
+        pre_spans: &[(usize, usize)],
+        replacements: &[String],
+        pure_deletions: &[bool],
+    ) -> Vec<super::ast::EditedByteSpan> {
+        let mut spans = Vec::with_capacity(pre_spans.len());
+        let mut post_cursor = 0usize;
+        let mut prev_pre_end = 0usize;
+        for ((pre, replacement), pure) in pre_spans
+            .iter()
+            .zip(replacements.iter())
+            .zip(pure_deletions.iter())
+        {
+            post_cursor += pre.0.saturating_sub(prev_pre_end);
+            let post_start = post_cursor;
+            let post_end = post_start + replacement.len();
+            spans.push(super::ast::EditedByteSpan {
+                pre: (pre.0, pre.1),
+                post: (post_start, post_end),
+                pure_deletion: *pure,
+            });
+            post_cursor = post_end;
+            prev_pre_end = pre.1;
+        }
+        spans
+    }
+
     /// Apply a batch of edits atomically: every target must match uniquely
-    /// (after smart-quote normalization), no two edits may overlap, and the
-    /// fully-rewritten content passes the same AST syntax gate as a single
-    /// edit before anything is written.
-    fn edit_file_multi(&self, path: &str, edits: &[(String, String)]) -> Result<String, FsError> {
+    /// (after smart-quote normalization), unless its item carries
+    /// `replace_all: true`, in which case every non-overlapping occurrence
+    /// is replaced. No two edits may overlap, and the fully-rewritten
+    /// content passes the same AST syntax gate as a single edit before
+    /// anything is written.
+    fn edit_file_multi(
+        &self,
+        path: &str,
+        edits: &[(String, String, bool)],
+    ) -> Result<String, FsError> {
         if edits.is_empty() {
             return Err(FsError::EditError(
                 "edits array is empty; nothing to apply".into(),
@@ -720,7 +760,7 @@ impl FsExecutor {
         // smart-quote normalization is char-preserving, so every edit's
         // LF-view offsets map through the same table.
         let orig_offsets = Self::orig_byte_offsets(&original);
-        for (i, (old, new)) in edits.iter().enumerate() {
+        for (i, (old, new, item_replace_all)) in edits.iter().enumerate() {
             if old.is_empty() {
                 return Err(FsError::EditError(format!(
                     "edits[{i}]: old_string cannot be empty"
@@ -755,16 +795,21 @@ impl FsExecutor {
                     "edits[{i}]: Target content not found in file: {path}.{hint} Verify the exact lines and relative indentation against the context above before retrying."
                 )));
             }
-            if matches.len() > 1 {
+            if matches.len() > 1 && !*item_replace_all {
                 let lines = Self::match_lines(&original, &matches);
                 return Err(FsError::EditError(format!(
-                    "edits[{i}]: AmbiguousTargetError: target content found {} times in file: {path} (lines: {}). Provide a longer unique target. No write performed.",
+                    "edits[{i}]: AmbiguousTargetError: target content found {} times in file: {path} (lines: {}). Provide a longer unique target or set edits[{i}].replace_all: true. No write performed.",
                     matches.len(),
                     lines
                 )));
             }
-            let (start, end) = matches[0];
-            spans.push((start, end, new.clone(), i));
+            // `replace_all` expands to one span per non-overlapping match
+            // (collected above, so matches never overlap each other); the
+            // sorted overlap check below still rejects collisions across
+            // different items.
+            for (start, end) in &matches {
+                spans.push((*start, *end, new.clone(), i));
+            }
         }
 
         // Overlap rejection: sorted by start; any span starting before
@@ -787,33 +832,62 @@ impl FsExecutor {
             updated.replace_range(*start..*end, &spelled);
         }
 
-        // Span-scoped AST gate: same policy as the single-edit path — reject
-        // only when the batch strictly increases ERROR/MISSING node counts
-        // inside the edited spans' line windows (±2 lines).
-        // `AstGateMode::Off` commits every matched batch.
+        // Byte-range-scoped AST gate: same policy as the single-edit path —
+        // reject only when a post-edit error node's byte range intersects
+        // an edited post span and did not already exist at the matching
+        // pre-edit span. `AstGateMode::Off` commits every matched batch.
+        // CUDA (`.cu` / `.cuh`) is exempt from the hard gate: the C++
+        // parse carries false baseline errors, so it degrades to the
+        // non-blocking warning computed below.
         #[cfg(feature = "ast")]
-        if self.ast_gate_mode != crate::config::AstGateMode::Off {
-            let windows: Vec<(usize, usize)> = spans
+        let mut ast_warning = String::new();
+        #[cfg(feature = "ast")]
+        if self.ast_gate_mode != crate::config::AstGateMode::Off
+            && !super::ast::is_cuda_path(&resolved)
+        {
+            let pre_spans: Vec<(usize, usize)> =
+                spans.iter().map(|(start, end, _, _)| (*start, *end)).collect();
+            let replacements: Vec<String> = spans
                 .iter()
-                .map(|(start, end, _, _)| {
-                    let start_line = original[..*start].matches('\n').count() + 1;
-                    let end_line = original[..(*end).min(original.len())].matches('\n').count() + 1;
-                    (start_line, end_line.max(start_line))
-                })
+                .map(|(_, _, new, _)| normalize_line_endings(new, file_style))
                 .collect();
-            let before = super::ast::count_syntax_errors_in_windows(&resolved, &original, &windows)
-                .unwrap_or(0);
-            let after = super::ast::count_syntax_errors_in_windows(&resolved, &updated, &windows)
-                .unwrap_or(0);
-            if after > before {
+            let pure_deletions: Vec<bool> =
+                spans.iter().map(|(_, _, new, _)| new.is_empty()).collect();
+            let edited = Self::build_edited_byte_spans(&pre_spans, &replacements, &pure_deletions);
+            if super::ast::syntax_errors_worsen_in_edited_spans(
+                &resolved,
+                &original,
+                &updated,
+                &edited,
+            ) == Some(true)
+            {
                 return Err(FsError::EditError(format!(
-                    "SyntaxValidationError: edits worsen syntax errors inside the edited spans in {path} ({before} -> {after} error node(s)). No write performed."
+                    "SyntaxValidationError: edits worsen syntax errors inside the edited spans in {path}. No write performed."
                 )));
             }
+        }
+        #[cfg(feature = "ast")]
+        if super::ast::is_cuda_path(&resolved)
+            && let Some(count) = super::ast::count_syntax_errors(&resolved, &updated)
+            && count > 0
+        {
+            let label = super::ast::infer_lang_by_extension(&resolved)
+                .map(|l| l.to_string())
+                .unwrap_or_else(|| "grammar".to_string());
+            ast_warning = format!(
+                "\n[AST warning: tree-sitter reported {count} syntax issue(s) in the {label} parse of this file — verify with compiler/linter]"
+            );
         }
 
         confirm_unchanged_before_write(&resolved, &read_fingerprint)?;
         self.atomic_write(&resolved, &updated)?;
+        #[cfg(feature = "ast")]
+        return Ok(format!(
+            "Applied {} edit(s) to {}{ast_warning}",
+            edits.len(),
+            resolved.display()
+        ));
+        #[cfg(not(feature = "ast"))]
         Ok(format!(
             "Applied {} edit(s) to {}",
             edits.len(),
@@ -1167,51 +1241,66 @@ impl FsExecutor {
             (updated, count, effective_pairs)
         };
 
-        // Span-scoped AST gate (`config.ast_gate_mode`): reject the edit ONLY
-        // when it strictly increases the count of ERROR/MISSING nodes inside
-        // the union of the pre-edit and post-edit line windows of every
-        // replacement site, each expanded by a ±4-line cascade margin so a
-        // deleted brace whose ERROR nodes cascade slightly below the edit is
-        // still caught. Parser quirks elsewhere in the file — pre-existing
-        // breakage, macro bodies, embedded blocks — never veto a valid edit.
-        // `AstGateMode::Off` commits every edit that matched.
+        // Byte-range-scoped AST gate (`config.ast_gate_mode`): reject ONLY
+        // when a post-edit error node's byte range intersects an edited
+        // post span and did not already exist at the matching pre-edit
+        // span (MISSING-only increments from a pure deletion are
+        // ignored). Parser quirks elsewhere in the file — pre-existing
+        // breakage, macro bodies, embedded blocks — never veto a valid
+        // edit. CUDA (`.cu` / `.cuh`) is exempt from the hard gate and
+        // degrades to a non-blocking warning below. `AstGateMode::Off`
+        // commits every edit that matched.
         #[cfg(feature = "ast")]
-        if self.ast_gate_mode != crate::config::AstGateMode::Off {
-            // One window per matched site: the union of the matched region's
-            // line span in the pre-edit text and the inserted text's line span
-            // in the post-edit text, padded by ±4 lines on both ends. Walked
-            // in post-edit order: `effective_pairs` is reverse-document order,
-            // so the cursor advances through `updated` backwards. EVERY site
-            // of a `replace_all` contributes a window, so a syntax error
-            // introduced at any single site is caught by the gate.
-            let mut windows: Vec<(usize, usize)> = Vec::new();
-            let mut cursor = updated.len();
-            for (pre, post) in gate_spans.iter().zip(effective_pairs.iter()) {
-                let pre_start = pre.0;
-                let pre_end = pre.1.min(original.len());
-                let start_line = original[..pre_start].matches('\n').count() + 1;
-                let end_line = original[..pre_end].matches('\n').count() + 1;
-                let post_end = cursor;
-                let post_start = cursor.saturating_sub(post.1.len());
-                let post_start_line = updated[..post_start].matches('\n').count() + 1;
-                let post_end_line =
-                    updated[..post_end.min(updated.len())].matches('\n').count() + 1;
-                cursor = post_start;
-                let lo = start_line.min(post_start_line).saturating_sub(4);
-                let hi = end_line.max(post_end_line) + 4;
-                windows.push((lo, hi));
+        let mut ast_warning = String::new();
+        #[cfg(feature = "ast")]
+        if self.ast_gate_mode != crate::config::AstGateMode::Off
+            && !super::ast::is_cuda_path(&resolved)
+        {
+            // Align replacements with `gate_spans` in document order:
+            // Tier 1 shares one effective replacement across every site,
+            // Tier 2/3 carries one pair per site.
+            let mut sorted_gate_spans = gate_spans.clone();
+            sorted_gate_spans.sort_unstable();
+            let mut replacements: Vec<String> = Vec::with_capacity(sorted_gate_spans.len());
+            for idx in 0..sorted_gate_spans.len() {
+                let pair = if effective_pairs.len() == 1 {
+                    &effective_pairs[0]
+                } else {
+                    &effective_pairs[idx]
+                };
+                replacements.push(pair.1.clone());
             }
-            let before = super::ast::count_syntax_errors_in_windows(&resolved, &original, &windows)
-                .unwrap_or(0);
-            let after = super::ast::count_syntax_errors_in_windows(&resolved, &updated, &windows)
-                .unwrap_or(0);
-            if after > before {
+            let pure_deletions = vec![replacement.is_empty(); sorted_gate_spans.len()];
+            let edited = Self::build_edited_byte_spans(
+                &sorted_gate_spans,
+                &replacements,
+                &pure_deletions,
+            );
+            if super::ast::syntax_errors_worsen_in_edited_spans(
+                &resolved,
+                &original,
+                &updated,
+                &edited,
+            ) == Some(true)
+            {
                 let offender =
                     Self::single_edit_offender_note(&updated, replacement, &effective_pairs);
                 return Err(FsError::EditError(format!(
-                    "SyntaxValidationError: edit worsens syntax errors inside the edited span in {path} ({before} -> {after} error node(s)). No write performed.{offender}"
+                    "SyntaxValidationError: edit worsens syntax errors inside the edited span in {path}. No write performed.{offender}"
                 )));
             }
+        }
+        #[cfg(feature = "ast")]
+        if super::ast::is_cuda_path(&resolved)
+            && let Some(count) = super::ast::count_syntax_errors(&resolved, &updated)
+            && count > 0
+        {
+            let label = super::ast::infer_lang_by_extension(&resolved)
+                .map(|l| l.to_string())
+                .unwrap_or_else(|| "grammar".to_string());
+            ast_warning = format!(
+                "\n[AST warning: tree-sitter reported {count} syntax issue(s) in the {label} parse of this file — verify with compiler/linter]"
+            );
         }
 
         confirm_unchanged_before_write(&resolved, &read_fingerprint)?;
@@ -1242,6 +1331,13 @@ impl FsExecutor {
             }
         }
         diff_snippet.push_str("```\n");
+        #[cfg(feature = "ast")]
+        return Ok(format!(
+            "Replaced {} occurrence(s) in {}:{diff_snippet}{ast_warning}",
+            if replace_all { count } else { 1 },
+            resolved.display()
+        ));
+        #[cfg(not(feature = "ast"))]
         Ok(format!(
             "Replaced {} occurrence(s) in {}:{diff_snippet}",
             if replace_all { count } else { 1 },
@@ -1887,7 +1983,7 @@ impl FsExecutor {
                                 .map(|(_, canonical)| format!(" (use '{canonical}')"))
                                 .unwrap_or_default();
                             return Err(FsError::InvalidArgs(format!(
-                                "Unknown parameter '{item_key}'{hint} in edits[{i}]. Accepted keys: old_string, new_string."
+                                "Unknown parameter '{item_key}'{hint} in edits[{i}]. Accepted keys: old_string, new_string, replace_all."
                             )));
                         }
                     }
@@ -1906,6 +2002,13 @@ impl FsExecutor {
                     {
                         return Err(FsError::InvalidArgs(format!(
                             "edits[{i}]: 'old_string' must be a string"
+                        )));
+                    }
+                    if let Some(replace_all) = item_obj.get("replace_all")
+                        && !replace_all.is_boolean()
+                    {
+                        return Err(FsError::InvalidArgs(format!(
+                            "edits[{i}]: 'replace_all' must be a boolean"
                         )));
                     }
                 }
@@ -1959,14 +2062,19 @@ impl FsExecutor {
             "edit_file" => {
                 Self::validate_edit_file_args(args)?;
                 let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
-                // Batch form: `edits: [{old_string, new_string}, ...]` applied
-                // atomically. Takes precedence over the single-edit form when
-                // present and non-empty. `new_string` is mandatory on every
-                // item (enforced by `validate_edit_file_args`): an explicit
-                // `""` is an intentional deletion, a missing key is a schema
-                // error and never silently defaults to an empty replacement.
+                // Batch form: `edits: [{old_string, new_string, replace_all?},
+                // ...]` applied atomically. Takes precedence over the
+                // single-edit form when present and non-empty. `new_string`
+                // is mandatory on every item (enforced by
+                // `validate_edit_file_args`): an explicit `""` is an
+                // intentional deletion, a missing key is a schema error and
+                // never silently defaults to an empty replacement. Per-item
+                // `replace_all` (default false) replaces every occurrence
+                // of that item's target; the top-level `replace_all` stays
+                // rejected alongside `edits`.
                 if let Some(edits) = args.get("edits").and_then(|v| v.as_array()) {
-                    let mut pairs: Vec<(String, String)> = Vec::with_capacity(edits.len());
+                    let mut pairs: Vec<(String, String, bool)> =
+                        Vec::with_capacity(edits.len());
                     for e in edits {
                         let old = e
                             .get("old_string")
@@ -1978,7 +2086,11 @@ impl FsExecutor {
                             .and_then(|v| v.as_str())
                             .unwrap_or("")
                             .to_string();
-                        pairs.push((old, new));
+                        let item_replace_all = e
+                            .get("replace_all")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        pairs.push((old, new, item_replace_all));
                     }
                     if !pairs.is_empty() {
                         return self.edit_file_multi(path, &pairs);
@@ -2398,8 +2510,8 @@ mod tests {
         fs::write(&file, "alpha beta gamma").unwrap();
         let ex = executor(&root);
         let edits = vec![
-            ("alpha".to_string(), "ALPHA".to_string()),
-            ("gamma".to_string(), "GAMMA".to_string()),
+            ("alpha".to_string(), "ALPHA".to_string(), false),
+            ("gamma".to_string(), "GAMMA".to_string(), false),
         ];
         ex.edit_file_multi("a.txt", &edits).unwrap();
         assert_eq!(fs::read_to_string(&file).unwrap(), "ALPHA beta GAMMA");
@@ -2414,8 +2526,8 @@ mod tests {
         fs::write(&file, original).unwrap();
         let ex = executor(&root);
         let edits = vec![
-            ("alpha".to_string(), "ALPHA".to_string()),
-            ("nonexistent".to_string(), "X".to_string()),
+            ("alpha".to_string(), "ALPHA".to_string(), false),
+            ("nonexistent".to_string(), "X".to_string(), false),
         ];
         let err = ex.edit_file_multi("a.txt", &edits).unwrap_err();
         assert!(
@@ -2433,10 +2545,99 @@ mod tests {
         let original = "dup dup";
         fs::write(&file, original).unwrap();
         let ex = executor(&root);
-        let edits = vec![("dup".to_string(), "D".to_string())];
+        let edits = vec![("dup".to_string(), "D".to_string(), false)];
         let err = ex.edit_file_multi("a.txt", &edits).unwrap_err();
         assert!(err.to_string().contains("2 times"), "got: {err}");
         assert_eq!(fs::read_to_string(&file).unwrap(), original);
+    }
+
+    // Per-item `replace_all: true` replaces every non-overlapping
+    // occurrence of that item's target, while other items stay unique.
+    #[test]
+    fn edit_file_multi_per_item_replace_all() {
+        let (root, _guard) = test_root("edit_multi_item_replace_all");
+        let file = root.join("a.txt");
+        fs::write(&file, "dup keep dup keep dup").unwrap();
+        let ex = executor(&root);
+        let edits = vec![
+            ("dup".to_string(), "D".to_string(), true),
+            ("keep".to_string(), "KEEP".to_string(), false),
+        ];
+        // `keep` appears twice, so without a flag this item would be
+        // ambiguous; make it unique by targeting the last occurrence's
+        // context instead in a second call below. Here the first item
+        // alone exercises replace_all and the second must reject.
+        let err = ex.edit_file_multi("a.txt", &edits).unwrap_err();
+        assert!(err.to_string().contains("edits[1]"), "got: {err}");
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "dup keep dup keep dup",
+            "ambiguous item must reject the whole batch"
+        );
+
+        let edits = vec![
+            ("dup".to_string(), "D".to_string(), true),
+            ("keep".to_string(), "KEEP".to_string(), true),
+        ];
+        ex.edit_file_multi("a.txt", &edits).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "D KEEP D KEEP D");
+    }
+
+    // Per-item `replace_all` through the JSON form: the flag is threaded
+    // from `execute_parsed`, not just the direct Rust call.
+    #[test]
+    fn edit_file_batch_replace_all_via_execute_parsed() {
+        let (root, _guard) = test_root("edit_multi_item_replace_all_json");
+        let file = root.join("a.txt");
+        fs::write(&file, "foo bar foo baz foo\n").unwrap();
+        let ex = executor(&root);
+        let args = serde_json::json!({
+            "path": "a.txt",
+            "edits": [
+                {"old_string": "foo", "new_string": "qux", "replace_all": true},
+                {"old_string": "baz", "new_string": "BAZ"}
+            ]
+        });
+        ex.execute_parsed("edit_file", &args).unwrap();
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "qux bar qux BAZ qux\n"
+        );
+    }
+
+    // A `replace_all` item whose matches collide with another item's
+    // span rejects the batch atomically (overlap across items).
+    #[test]
+    fn edit_file_multi_replace_all_overlapping_across_items_rejected() {
+        let (root, _guard) = test_root("edit_multi_replace_all_overlap");
+        let file = root.join("a.txt");
+        let original = "abc def";
+        fs::write(&file, original).unwrap();
+        let ex = executor(&root);
+        let edits = vec![
+            ("ab".to_string(), "X".to_string(), true),
+            ("bc".to_string(), "Y".to_string(), false),
+        ];
+        let err = ex.edit_file_multi("a.txt", &edits).unwrap_err();
+        assert!(err.to_string().contains("overlap"), "got: {err}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), original);
+    }
+
+    // The batch ambiguous hint names the per-item flag, not the top-level
+    // one (which is rejected alongside `edits`).
+    #[test]
+    fn edit_file_multi_ambiguous_hint_names_per_item_replace_all() {
+        let (root, _guard) = test_root("edit_multi_ambig_hint");
+        let file = root.join("a.txt");
+        fs::write(&file, "x\ny\nx\n").unwrap();
+        let ex = executor(&root);
+        let edits = vec![("x".to_string(), "Z".to_string(), false)];
+        let err = ex.edit_file_multi("a.txt", &edits).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("set edits[0].replace_all: true."),
+            "got: {err}"
+        );
     }
 
     // Overlapping spans reject the batch atomically.
@@ -2449,8 +2650,8 @@ mod tests {
         let ex = executor(&root);
         // `abc` ends at byte 3; `cde` starts at byte 2 - the spans overlap.
         let edits = vec![
-            ("abc".to_string(), "X".to_string()),
-            ("cde".to_string(), "Y".to_string()),
+            ("abc".to_string(), "X".to_string(), false),
+            ("cde".to_string(), "Y".to_string(), false),
         ];
         let err = ex.edit_file_multi("a.txt", &edits).unwrap_err();
         assert!(err.to_string().contains("overlap"), "got: {err}");
@@ -2467,7 +2668,7 @@ mod tests {
         let ex = executor(&root);
         // Target carries curly double quotes; the file carries ASCII ones.
         let curly = "say “hello” now";
-        let edits = vec![(curly.to_string(), "say 'hello' now".to_string())];
+        let edits = vec![(curly.to_string(), "say 'hello' now".to_string(), false)];
         ex.edit_file_multi("a.txt", &edits).unwrap();
         assert_eq!(fs::read_to_string(&file).unwrap(), "say 'hello' now");
     }
@@ -2484,7 +2685,7 @@ mod tests {
         let ex = executor(&root);
         let edits = vec![(
             "say \"hello\" now".to_string(),
-            "say 'hello' now".to_string(),
+            "say 'hello' now".to_string(), false,
         )];
         ex.edit_file_multi("a.txt", &edits).unwrap();
         assert_eq!(fs::read_to_string(&file).unwrap(), "say 'hello' now");
@@ -2515,7 +2716,7 @@ mod tests {
         let ex = executor(&root);
         let edits = vec![(
             "fn ok() {}".to_string(),
-            "fn ok() { let x = ;;; }".to_string(),
+            "fn ok() { let x = ;;; }".to_string(), false,
         )];
         let err = ex.edit_file_multi("lib.rs", &edits).unwrap_err();
         assert!(
@@ -3916,8 +4117,8 @@ fn main() {
         fs::write(&file, "alpha\nbeta\ngamma\n").unwrap();
         let ex = executor(&root);
         let edits = vec![
-            ("alpha".to_string(), "ALPHA".to_string()),
-            ("gammma".to_string(), "GAMMA".to_string()),
+            ("alpha".to_string(), "ALPHA".to_string(), false),
+            ("gammma".to_string(), "GAMMA".to_string(), false),
         ];
         let err = ex.edit_file_multi("a.txt", &edits).unwrap_err();
         let msg = err.to_string();
@@ -3950,7 +4151,7 @@ fn main() {
         let file = root.join("a.txt");
         fs::write(&file, "x\ny\nx\n").unwrap();
         let ex = executor(&root);
-        let edits = vec![("x".to_string(), "Z".to_string())];
+        let edits = vec![("x".to_string(), "Z".to_string(), false)];
         let err = ex.edit_file_multi("a.txt", &edits).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("edits[0]"), "{msg}");
@@ -3993,11 +4194,12 @@ fn main() {
         let edits = vec![
             (
                 "fn ok() {}".to_string(),
-                "fn ok() { let x = ;;; }".to_string(),
+                "fn ok() { let x = ;;; }".to_string(), false,
             ),
             (
                 "fn fine() {}".to_string(),
                 "fn fine() { /* fine */ }".to_string(),
+                false,
             ),
         ];
         let err = ex.edit_file_multi("lib.rs", &edits).unwrap_err();
@@ -4113,8 +4315,8 @@ fn main() {
         fs::write(&file, original).unwrap();
         let ex = executor(&root);
         let edits = vec![
-            ("alpha();".to_string(), "alpha_v2();".to_string()),
-            ("beta();".to_string(), "beta_v2();".to_string()),
+            ("alpha();".to_string(), "alpha_v2();".to_string(), false),
+            ("beta();".to_string(), "beta_v2();".to_string(), false),
         ];
         ex.edit_file_multi("a.txt", &edits).unwrap();
         assert_eq!(
@@ -4134,10 +4336,11 @@ fn main() {
         fs::write(&file, original).unwrap();
         let ex = executor(&root);
         let edits = vec![
-            ("alpha();".to_string(), "alpha_v2();".to_string()),
+            ("alpha();".to_string(), "alpha_v2();".to_string(), false),
             (
                 "let s = \"target\";".to_string(),
                 "let s = \"other\";".to_string(),
+                false,
             ),
         ];
         ex.edit_file_multi("a.txt", &edits).unwrap();
@@ -4206,15 +4409,17 @@ fn main() {
         let edits = vec![
             (
                 "/// Exact per-request timing.".to_string(),
-                "/// Exact per-request timing for Seppia.".to_string(),
+                "/// Exact per-request timing for Seppia.".to_string(), false,
             ),
             (
                 "pub fn apply_seppia_timing()".to_string(),
                 "pub fn apply_seppia_timing_v2()".to_string(),
+                false,
             ),
             (
                 "    // Enrich a completion\u{2019}s record.".to_string(),
                 "    // Enrich the completion record.".to_string(),
+                false,
             ),
         ];
         ex.edit_file_multi("provider.rs", &edits).unwrap();
@@ -4298,6 +4503,68 @@ fn main() {
         assert!(after.contains("let x = 2;"), "{after}");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(feature = "ast")]
+    #[test]
+    fn cuda_edit_succeeds_with_warning_despite_baseline_cpp_parse_errors() {
+        // CUDA parsed as C++ carries a false baseline error (`__global__`),
+        // so an edit to a `.cu` file must commit and carry a non-blocking
+        // AST warning instead of a hard SyntaxValidationError rejection.
+        let (root, _guard) = test_root("edit_cuda");
+        let file = root.join("kernel.cu");
+        let original =
+            "__global__ void kernel(float *x) { x[threadIdx.x] = x[threadIdx.x] + 1.0f; }\n";
+        fs::write(&file, original).unwrap();
+        let ex = executor(&root);
+
+        let out = ex
+            .edit_file("kernel.cu", "+ 1.0f", "+ 2.0f", false)
+            .expect("CUDA edit must not be hard-rejected by the C++ parse");
+        assert!(out.contains("[AST warning:"), "expected AST warning, got: {out}");
+        assert!(
+            fs::read_to_string(&file).unwrap().contains("+ 2.0f"),
+            "CUDA edit must be committed"
+        );
+
+        // `.cuh` is exempt the same way.
+        let header = root.join("kernel.cuh");
+        fs::write(&header, "__device__ float scale(float v) { return v * 2.0f; }\n").unwrap();
+        let out = ex
+            .edit_file("kernel.cuh", "* 2.0f", "* 3.0f", false)
+            .expect(".cuh edit must not be hard-rejected");
+        assert!(out.contains("[AST warning:"), "expected AST warning, got: {out}");
+        assert!(fs::read_to_string(&header).unwrap().contains("* 3.0f"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(feature = "ast")]
+    #[test]
+    fn pure_deletion_does_not_trigger_false_syntax_validation_error() {
+        // Deleting the `;` synthesizes only a MISSING expected token in
+        // the post-edit parse; a pure deletion (`new_string == ""`) must
+        // not be rejected for that MISSING-only increment.
+        let (root, _guard) = test_root("edit_pure_deletion_missing");
+        let file = root.join("lib.rs");
+        let original = "fn f() {\n    let x = 1;\n}\n";
+        fs::write(&file, original).unwrap();
+        let ex = executor(&root);
+
+        ex.edit_file("lib.rs", ";", "", false).unwrap();
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "fn f() {\n    let x = 1\n}\n"
+        );
+
+        // A batch item with an explicit empty new_string deleting a whole
+        // line must also commit cleanly.
+        fs::write(&file, original).unwrap();
+        let edits = vec![("    let x = 1;\n".to_string(), "".to_string(), false)];
+        ex.edit_file_multi("lib.rs", &edits).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "fn f() {\n}\n");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[cfg(feature = "ast")]
@@ -4487,8 +4754,8 @@ fn main() {
         ex.edit_file_multi(
             "a.txt",
             &[
-                ("one".to_string(), "1".to_string()),
-                ("three".to_string(), "3".to_string()),
+                ("one".to_string(), "1".to_string(), false),
+                ("three".to_string(), "3".to_string(), false),
             ],
         )
         .unwrap();

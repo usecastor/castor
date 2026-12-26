@@ -640,8 +640,59 @@ fn is_flag(token: &str) -> bool {
     WIN_FLAGS.contains(&token.to_ascii_lowercase().as_str())
 }
 
+/// Shell variable names Castor pins itself for sandboxed children
+/// (`src/tools/sandbox/env.rs`: `TMP` / `TEMP` / `TMPDIR` all point at the
+/// workspace scratch temp dir). References to exactly these names are the
+/// one unexpanded form the scanner tolerates; every other `$VAR`, backtick,
+/// or `$(...)` substitution stays a refusal.
+const PINNED_TEMP_VARS: &[&str] = &["TMP", "TEMP", "TMPDIR"];
+
 fn has_unexpanded_ref(operand: &str) -> bool {
-    operand.contains('$') || operand.contains('`')
+    if operand.contains('`') {
+        return true;
+    }
+    let bytes = operand.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'$' {
+            i += 1;
+            continue;
+        }
+        // `$(...)` command substitution is never an allowed reference.
+        if bytes.get(i + 1) == Some(&b'(') {
+            return true;
+        }
+        if bytes.get(i + 1) == Some(&b'{') {
+            // `${NAME}` form: the name must be exactly a pinned temp var
+            // with no default/operator suffix, and must not be glued to a
+            // following name character (`${TMP}foo` is a concatenation).
+            let Some(close) = operand[i + 2..].find('}') else {
+                return true;
+            };
+            let name = &operand[i + 2..i + 2 + close];
+            if !PINNED_TEMP_VARS.contains(&name)
+                || bytes
+                    .get(i + 2 + close + 1)
+                    .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            {
+                return true;
+            }
+            i += 2 + close + 1;
+            continue;
+        }
+        // `$NAME` form: the name is the maximal run of name characters,
+        // so `$TMPFOO` parses as `TMPFOO` (not `TMP`) and is rejected.
+        let start = i + 1;
+        let mut end = start;
+        while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+            end += 1;
+        }
+        if end == start || !PINNED_TEMP_VARS.iter().any(|v| **v == operand[start..end]) {
+            return true;
+        }
+        i = end;
+    }
+    false
 }
 
 /// Does this `git clean` flag carry a destructive action (`-f` force, `-d`
@@ -2073,5 +2124,56 @@ mod tests {
             check("cmd ///c echo hi", SandboxLevel::Standard),
             Err(ShellPolicyError::ProhibitedPattern(_))
         ));
+    }
+
+    // -- Sandbox-pinned temp vars ($TMP / $TEMP / $TMPDIR) ---------------------
+
+    #[test]
+    fn pinned_temp_var_subpaths_are_allowed() {
+        for cmd in [
+            "rm -rf $TMP/foo",
+            "rm -rf $TMP",
+            "rm ${TMP}/foo",
+            "rm -rf ${TEMP}/bar",
+            "rm $TEMP/bar",
+            "rm -rf $TMPDIR/x",
+            "rm ${TMPDIR}/x",
+            "echo hi > $TMP/out",
+            r#"echo hi > "$TEMP/bar""#,
+            r#"cat $TMPDIR/x"#,
+        ] {
+            assert!(
+                check(cmd, SandboxLevel::Standard).is_ok(),
+                "pinned temp reference must pass: {cmd}"
+            );
+        }
+        assert!(!has_unexpanded_ref("$TMP/foo"));
+        assert!(!has_unexpanded_ref("${TEMP}/bar"));
+        assert!(!has_unexpanded_ref("$TMPDIR/x"));
+    }
+
+    #[test]
+    fn unpinned_refs_still_reject_as_unexpanded_reference() {
+        for cmd in [
+            "rm -rf $UNKNOWN/foo",
+            "rm $UNKNOWN",
+            "rm $(cmd)",
+            "rm $TMPFOO/bar",
+            "rm $TMP/$UNKNOWN",
+            "rm ${TMP:-/tmp}/x",
+            "echo hi > $OUT/log",
+        ] {
+            assert!(
+                matches!(
+                    check(cmd, SandboxLevel::Standard),
+                    Err(ShellPolicyError::UnexpandedReference(_))
+                ),
+                "expected UnexpandedReference for: {cmd}"
+            );
+        }
+        assert!(has_unexpanded_ref("$UNKNOWN/foo"));
+        assert!(has_unexpanded_ref("$(cmd)"));
+        assert!(has_unexpanded_ref("`cmd`"));
+        assert!(has_unexpanded_ref("$TMP/`cmd`"));
     }
 }

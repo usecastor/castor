@@ -252,7 +252,12 @@ mod tests {
             crate::tools::BASH_TIMEOUT_MS_MAX
         );
         assert_eq!(crate::tools::BASH_TIMEOUT_MS_MAX, 300_000);
-        assert_eq!(super::super::local::BASH_TEST_TIMEOUT_CEILING_MS, 120_000);
+        assert_eq!(super::super::local::BASH_TEST_TIMEOUT_CEILING_MS, 300_000);
+        assert_eq!(
+            super::super::local::BASH_TEST_TIMEOUT_CEILING_MS,
+            crate::tools::BASH_TIMEOUT_MS_MAX,
+            "bash contract ceiling must track the live clamp ceiling"
+        );
         assert_eq!(crate::tools::fs::MAX_READ_OUTPUT_BYTES, 10_240);
         assert_eq!(crate::tools::fs::MAX_TOTAL_READ_BYTES, 12_288);
         assert_eq!(crate::runner::skeleton::SPILL_THRESHOLD_BYTES, 16_384);

@@ -136,6 +136,28 @@ pub(crate) fn models_url(config: &Config) -> Option<String> {
     None
 }
 
+/// Candidate URLs for the `/props` probe: engines serve it at the server
+/// root and/or under the API prefix; probe every location until one answers.
+pub(crate) fn props_candidates(config: &Config) -> Vec<String> {
+    let base = match config
+        .base_url
+        .as_deref()
+        .map(|b| b.trim_end_matches('/'))
+        .filter(|b| !b.is_empty())
+    {
+        Some(b) => b.to_string(),
+        None => return Vec::new(),
+    };
+    let mut out = Vec::new();
+    if let Some(root) = server_root(&base) {
+        out.push(format!("{root}/props"));
+    }
+    if !out.iter().any(|u| u == &format!("{base}/props")) {
+        out.push(format!("{base}/props"));
+    }
+    out
+}
+
 /// Candidate URLs for the `/version` probe.
 fn version_candidates(config: &Config) -> Vec<String> {
     let base = match config
@@ -165,6 +187,62 @@ fn version_candidates(config: &Config) -> Vec<String> {
 /// model when the config requests `None`/`"auto"`. A configured
 /// `max_context` is capped by the engine-reported window so the budget gates
 /// never exceed the context the engine can actually serve.
+#[derive(Clone, Debug, Default, PartialEq)]
+/// Runtime health telemetry opportunistically probed from `/health`
+/// (falling back to `/props`). Every field is wire-observed and optional:
+/// engines that omit it report `None`, never a fabricated value.
+pub struct EngineHealth {
+    /// Discovered slot capacity (`max_slots` / `total_slots` / `slots_total`).
+    pub max_slots: Option<usize>,
+    /// Engine-reported active sequences, when published.
+    pub active_seqs: Option<u64>,
+    /// Engine-reported free VRAM in GiB, when published.
+    pub vram_free_gb: Option<f64>,
+    /// Engine-reported context window (`max_ctx`), when published.
+    pub max_ctx: Option<u32>,
+}
+
+/// Extract a positive slot capacity from a generic JSON payload.
+///
+/// Accepts `max_slots`, `total_slots`, and `slots_total` (in that order) so
+/// any OpenAI-compatible engine is discovered identically — no engine-product
+/// branching. Zero, negative, non-integer, and absent values yield `None`.
+pub fn max_slots_from_json(value: &Value) -> Option<usize> {
+    for key in ["max_slots", "total_slots", "slots_total"] {
+        if let Some(n) = value.get(key).and_then(Value::as_u64).filter(|n| *n > 0) {
+            return usize::try_from(n).ok();
+        }
+    }
+    None
+}
+
+/// Parse health telemetry from a generic JSON payload (see
+/// [`max_slots_from_json`] for the slot-field convention).
+pub fn health_from_json(value: &Value) -> EngineHealth {
+    EngineHealth {
+        max_slots: max_slots_from_json(value),
+        active_seqs: value.get("active_seqs").and_then(Value::as_u64),
+        vram_free_gb: value
+            .get("vram_free_gb")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite()),
+        max_ctx: value
+            .get("max_ctx")
+            .and_then(Value::as_u64)
+            .filter(|n| *n > 0)
+            .and_then(|n| u32::try_from(n).ok()),
+    }
+}
+
+/// The effective hard concurrency ceiling:
+/// `config_cap.min(discovered_or_configured_slots.unwrap_or(1))`.
+///
+/// Fail-safe: when slot capacity is unknown, admission is serial (`1`), never
+/// unbounded.
+pub fn effective_hard_ceiling(config_cap: u32, slots: Option<usize>) -> usize {
+    (config_cap as usize).min(slots.unwrap_or(1)).max(1)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct EngineProfile {
     /// The canonical model id bound to the running engine.
@@ -177,6 +255,22 @@ pub struct EngineProfile {
     /// Whether Castor manages the engine process: strictly whether a
     /// `launch_command` is configured — never an engine product name.
     pub is_managed: bool,
+    /// Discovered slot capacity (`/health` → `/props` → `/v1/models`), when
+    /// the engine publishes one. `None` means unknown (fail-safe ceiling `1`).
+    pub max_slots: Option<usize>,
+    /// Runtime health telemetry from `/health`, when published.
+    pub active_seqs: Option<u64>,
+    /// Runtime health telemetry from `/health`: free VRAM in GiB.
+    pub vram_free_gb: Option<f64>,
+    /// Runtime health telemetry from `/health`: engine-reported `max_ctx`.
+    pub max_ctx: Option<u32>,
+}
+
+impl EngineProfile {
+    /// Hard concurrency ceiling for this profile against a configured cap.
+    pub fn effective_hard_ceiling(&self, config_cap: u32) -> usize {
+        effective_hard_ceiling(config_cap, self.max_slots)
+    }
 }
 
 impl EngineProfile {
@@ -200,6 +294,39 @@ impl EngineProfile {
                 models_json = Some(json);
                 break;
             }
+        }
+
+        // Slot capacity / health telemetry, opportunistically: `/health`
+        // first (all field spellings), then `/props`, then the top-level
+        // `/v1/models` payload. A failed or field-less probe never gates
+        // discovery — unknown capacity is handled fail-safe downstream.
+        let mut health: Option<EngineHealth> = None;
+        for url in health_candidates(config) {
+            if let Ok(json) = fetch_json(client, config, &url).await {
+                let parsed = health_from_json(&json);
+                if parsed.max_slots.is_some()
+                    || parsed.active_seqs.is_some()
+                    || parsed.vram_free_gb.is_some()
+                    || parsed.max_ctx.is_some()
+                {
+                    health = Some(parsed);
+                    break;
+                }
+            }
+        }
+        let mut max_slots = health.as_ref().and_then(|h| h.max_slots);
+        if max_slots.is_none() {
+            for url in props_candidates(config) {
+                if let Ok(json) = fetch_json(client, config, &url).await
+                    && let Some(slots) = max_slots_from_json(&json)
+                {
+                    max_slots = Some(slots);
+                    break;
+                }
+            }
+        }
+        if max_slots.is_none() {
+            max_slots = models_json.as_ref().and_then(max_slots_from_json);
         }
 
         let mut version = None;
@@ -265,6 +392,10 @@ impl EngineProfile {
             max_context: effective_context_window(config.max_context, reported_context),
             engine_version: version,
             is_managed: config.effective_launch_command().is_some(),
+            max_slots,
+            active_seqs: health.as_ref().and_then(|h| h.active_seqs),
+            vram_free_gb: health.as_ref().and_then(|h| h.vram_free_gb),
+            max_ctx: health.as_ref().and_then(|h| h.max_ctx),
         })
     }
 }
@@ -538,6 +669,97 @@ mod tests {
             health_candidates(&cfg),
             vec!["http://127.0.0.1:18020/v1/health".to_string()]
         );
+    }
+
+    #[test]
+    fn max_slots_parses_all_generic_field_spellings() {
+        assert_eq!(max_slots_from_json(&json!({"max_slots": 4})), Some(4));
+        assert_eq!(max_slots_from_json(&json!({"total_slots": 8})), Some(8));
+        assert_eq!(max_slots_from_json(&json!({"slots_total": 2})), Some(2));
+        assert_eq!(
+            max_slots_from_json(&json!({"max_slots": 3, "total_slots": 9})),
+            Some(3),
+            "max_slots takes precedence"
+        );
+        assert_eq!(max_slots_from_json(&json!({"max_slots": 0})), None);
+        assert_eq!(max_slots_from_json(&json!({"max_slots": "4"})), None);
+        assert_eq!(max_slots_from_json(&json!({"status": "ok"})), None);
+    }
+
+    #[test]
+    fn health_telemetry_parses_optional_fields() {
+        let h = health_from_json(&json!({
+            "max_slots": 4, "active_seqs": 2, "vram_free_gb": 12.5, "max_ctx": 262144
+        }));
+        assert_eq!(h.max_slots, Some(4));
+        assert_eq!(h.active_seqs, Some(2));
+        assert_eq!(h.vram_free_gb, Some(12.5));
+        assert_eq!(h.max_ctx, Some(262144));
+        assert_eq!(health_from_json(&json!({"status": "ok"})), EngineHealth::default());
+    }
+
+    #[test]
+    fn effective_hard_ceiling_clamps_to_slots_and_fails_safe_to_one() {
+        assert_eq!(effective_hard_ceiling(8, Some(4)), 4);
+        assert_eq!(effective_hard_ceiling(2, Some(8)), 2);
+        assert_eq!(effective_hard_ceiling(8, None), 1, "unknown slots fail safe to 1");
+        assert_eq!(effective_hard_ceiling(0, Some(4)), 1);
+    }
+
+    #[tokio::test]
+    async fn discover_reads_max_slots_and_telemetry_from_health() {
+        let base = serve(
+            Router::new()
+                .route("/v1/models", get(|| async { Json(models_json()) }))
+                .route(
+                    "/health",
+                    get(|| async {
+                        Json(json!({
+                            "status": "ok", "max_slots": 4, "active_seqs": 1,
+                            "vram_free_gb": 9.5, "max_ctx": 131072
+                        }))
+                    }),
+                ),
+        )
+        .await;
+        let cfg = test_config(Some(format!("{base}/v1")), Some("qwen3.8-27b".into()));
+        let profile = EngineProfile::discover(&cfg, &reqwest::Client::new())
+            .await
+            .unwrap();
+        assert_eq!(profile.max_slots, Some(4));
+        assert_eq!(profile.active_seqs, Some(1));
+        assert_eq!(profile.vram_free_gb, Some(9.5));
+        assert_eq!(profile.max_ctx, Some(131072));
+        assert_eq!(profile.effective_hard_ceiling(8), 4);
+    }
+
+    #[tokio::test]
+    async fn discover_falls_back_to_props_total_slots() {
+        let base = serve(
+            Router::new()
+                .route("/v1/models", get(|| async { Json(models_json()) }))
+                .route("/props", get(|| async { Json(json!({"total_slots": 6})) })),
+        )
+        .await;
+        let cfg = test_config(Some(format!("{base}/v1")), Some("qwen3.8-27b".into()));
+        let profile = EngineProfile::discover(&cfg, &reqwest::Client::new())
+            .await
+            .unwrap();
+        assert_eq!(profile.max_slots, Some(6), "no /health: /props total_slots wins");
+    }
+
+    #[tokio::test]
+    async fn discover_unknown_slots_stay_none_and_ceiling_is_one() {
+        let base = serve(
+            Router::new().route("/v1/models", get(|| async { Json(models_json()) })),
+        )
+        .await;
+        let cfg = test_config(Some(format!("{base}/v1")), Some("qwen3.8-27b".into()));
+        let profile = EngineProfile::discover(&cfg, &reqwest::Client::new())
+            .await
+            .unwrap();
+        assert_eq!(profile.max_slots, None);
+        assert_eq!(profile.effective_hard_ceiling(16), 1);
     }
 
     /// The single-source models-URL resolution: configured base URL first,

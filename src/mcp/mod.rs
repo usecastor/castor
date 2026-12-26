@@ -38,13 +38,51 @@ pub const TOOL_SERVER: &str = "server";
 /// The three base tool names, in canonical order.
 pub const TOOL_BASE_NAMES: [&str; 3] = [TOOL_COWORKER, TOOL_TASK, TOOL_SERVER];
 
+/// One item of a batch `coworker` dispatch (`tasks`). `cwd` falls back to
+/// the top-level `cwd` when omitted; `read_only` is OR-ed with the
+/// top-level flag.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct BatchTaskItem {
+    /// Single-concern task for this item.
+    pub prompt: String,
+    /// Working directory for this item (must be an existing directory).
+    /// Falls back to the top-level `cwd` when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extensions: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skills: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    /// Restrict this item to read-only tools.
+    #[serde(default)]
+    pub read_only: bool,
+}
+
 /// Input schema for the `coworker` tool.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct CoworkerParams {
-    /// Single-concern task, inquiry, or architectural instruction for the local peer engineer — the only channel for repository work.
-    pub prompt: String,
-    /// Working directory for the peer's tools (must be an existing directory).
-    pub cwd: String,
+    /// Single-concern task, inquiry, or architectural instruction for the local peer engineer — the only channel for repository work. Required unless `tasks` is non-empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    /// Working directory for the peer's tools (must be an existing directory). Required unless every `tasks` item supplies its own `cwd`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Batch dispatch: 1..=8 tasks spawned concurrently in one call.
+    /// When non-empty, `prompt`/`cwd` are optional (`cwd` acts as the
+    /// per-item fallback) and each item spawns-and-detaches immediately.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tasks: Option<Vec<BatchTaskItem>>,
+    /// Restrict the dispatch to read-only tools (native + Code Mode).
+    #[serde(default)]
+    pub read_only: bool,
     /// Named persistent session ID (maintains KV-cache and conversation context across turns).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
@@ -88,12 +126,19 @@ pub struct TaskParams {
 /// Input schema for the `server` tool.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct ServerParams {
-    /// Lifecycle action (status, start, stop).
+    /// Lifecycle action (status, start, stop, restart, profiles,
+    /// switch_profile, set_concurrency).
     #[schemars(with = "ServerActionKind")]
     pub action: String,
     /// Force stop even if a task is actively executing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub force: Option<bool>,
+    /// Profile name (required for `switch_profile`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    /// New concurrency cap (required for `set_concurrency`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent_tasks: Option<usize>,
 }
 
 /// Valid `task` actions. The JSON Schema carries this as an explicit enum
@@ -102,7 +147,18 @@ pub const TASK_ACTIONS: [&str; 6] = ["status", "cancel", "cancel_all", "list", "
 
 /// Valid `server` lifecycle actions (explicit JSON Schema enum via
 /// [`ServerActionKind`]).
-pub const SERVER_ACTIONS: [&str; 3] = ["status", "start", "stop"];
+pub const SERVER_ACTIONS: [&str; 7] = [
+    "status",
+    "start",
+    "stop",
+    "restart",
+    "profiles",
+    "switch_profile",
+    "set_concurrency",
+];
+
+/// Maximum number of tasks in one batch `coworker` dispatch.
+pub const BATCH_MAX_TASKS: usize = 8;
 
 /// Schema-side enum view of [`TASK_ACTIONS`]. The `serde` renames pin the
 /// wire values to the snake_case action strings the dispatch match arms
@@ -136,6 +192,14 @@ pub enum ServerActionKind {
     Start,
     /// Stop the serving engine.
     Stop,
+    /// Stop and boot the serving engine.
+    Restart,
+    /// List configured profiles.
+    Profiles,
+    /// Switch the active profile and restart the engine.
+    SwitchProfile,
+    /// Change the live concurrency cap.
+    SetConcurrency,
 }
 
 /// Safe wall-clock bounds for a dispatch `timeout_ms` (10 s ..= 1 h).
@@ -154,13 +218,6 @@ pub fn clamp_timeout_ms(ms: u64) -> u64 {
 pub const TASK_LIST_LIMIT_MIN: usize = 1;
 pub const TASK_LIST_LIMIT_DEFAULT: usize = 10;
 pub const TASK_LIST_LIMIT_MAX: usize = 100;
-
-/// Sync window for the `coworker` tool: seconds to wait in-band for the
-/// worker before falling back to the background ack. `CASTOR_SYNC_TIMEOUT_SECS`
-/// overrides the default; `0` dispatches and acks immediately; the ceiling
-/// bounds how long one MCP call may block a client.
-pub const SYNC_TIMEOUT_DEFAULT_SECS: u64 = 3;
-pub const SYNC_TIMEOUT_MAX_SECS: u64 = 3600;
 
 /// Clamp a `list` `limit` into [`TASK_LIST_LIMIT_MIN`, [`TASK_LIST_LIMIT_MAX`]].
 pub fn clamp_task_list_limit(limit: usize) -> usize {
@@ -206,7 +263,68 @@ pub fn validate_cwd_dir(cwd: &str) -> Result<(), String> {
 /// line per task, and a footer when older terminal tasks are hidden. A task
 /// list can grow without bound; this bounds the response while keeping
 /// every task that still needs attention visible.
-fn format_task_list(tasks: &[crate::task::registry::TaskRecord], limit: usize) -> String {
+/// Live slot summary: `slots: {active}/{cwnd} (free: {free}, cap: {cap})`
+/// where `active` is executing tasks, `cwnd` the live AIMD window, and
+/// `cap` the configured `max_concurrent_tasks` ceiling.
+pub fn format_slots(active: usize, cwnd: usize, cap: usize) -> String {
+    format!(
+        "slots: {active}/{cwnd} (free: {}, cap: {cap})",
+        cwnd.saturating_sub(active)
+    )
+}
+
+/// Live slots line for `state`/`cap` (AIMD `cwnd` read from disk).
+pub async fn live_slots_text(
+    state: &StateDir,
+    registry: &crate::task::registry::TaskRegistry,
+    cap: usize,
+) -> String {
+    let cwnd = crate::task::semaphore::read_aimd(state, cap.max(1)).cwnd.max(1);
+    let active = registry.active_task_count().await;
+    format_slots(active, cwnd, cap.max(1))
+}
+
+/// Batch HTTP long-poll wait command for `ids` (all must finish).
+pub fn batch_wait_command(status_port: u16, ids: &[String]) -> String {
+    let curl = if cfg!(windows) { "curl.exe" } else { "curl" };
+    format!(
+        "{curl} -fsS --max-time 3600 --retry 10 --retry-delay 2 --retry-connrefused --retry-all-errors --keepalive-time 30 http://127.0.0.1:{status_port}/tasks/wait?ids={}&mode=all&timeout_s=3600",
+        ids.join(",")
+    )
+}
+
+/// Compact spawn-and-detach ack for one dispatch batch: task/session pairs,
+/// status, live slots, and exactly one HTTP long-poll curl command.
+pub fn format_dispatch_ack(
+    dispatched: &[(String, String)],
+    slots: &str,
+    status_port: u16,
+) -> String {
+    if dispatched.len() == 1 {
+        let (id, session) = &dispatched[0];
+        format!(
+            "task={id} session={session} status=queued {slots}\nwait: {}",
+            wait_command(status_port, id)
+        )
+    } else {
+        let pairs: Vec<String> = dispatched
+            .iter()
+            .map(|(id, session)| format!("{id}:{session}"))
+            .collect();
+        let ids: Vec<String> = dispatched.iter().map(|(id, _)| id.clone()).collect();
+        format!(
+            "tasks={} status=queued {slots}\nwait: {}",
+            pairs.join(","),
+            batch_wait_command(status_port, &ids)
+        )
+    }
+}
+
+fn format_task_list_with_slots(
+    tasks: &[crate::task::registry::TaskRecord],
+    limit: usize,
+    slots: Option<&str>,
+) -> String {
     use crate::task::registry::TaskStatus;
     if tasks.is_empty() {
         return "No tasks found.".to_string();
@@ -225,13 +343,22 @@ fn format_task_list(tasks: &[crate::task::registry::TaskRecord], limit: usize) -
         .collect();
     terminal.sort_by_key(|t| std::cmp::Reverse(recency(t)));
 
-    let mut out = String::from("Status | ID | Created (UTC)\n---|---|---\n");
+    let mut out = String::from(
+        "Status | ID | Created (UTC) | read_only | last_prompt_tokens | queue_reason\n---|---|---|---|---|---|---\n",
+    );
+    if let Some(slots) = slots {
+        out.push_str(&format!("{slots}\n"));
+    }
     let push_row = |t: &crate::task::registry::TaskRecord, out: &mut String| {
         out.push_str(&format!(
-            "{} | {} | {}\n",
+            "{} | {} | {} | {} | {} | {}\n",
             t.status,
             t.id,
-            crate::telemetry::iso_from_ms(t.created_at)
+            crate::telemetry::iso_from_ms(t.created_at),
+            t.read_only,
+            t.last_prompt_tokens
+                .map_or_else(|| "-".to_string(), |v| v.to_string()),
+            t.queue_reason.as_deref().unwrap_or("-")
         ));
     };
     for t in &active {
@@ -337,19 +464,6 @@ impl CastorMcpServer {
         ]
     }
 
-    /// Sync window for `coworker`: seconds to wait in-band for the worker
-    /// before falling back to the background ack. Read from
-    /// `CASTOR_SYNC_TIMEOUT_SECS` (default [`SYNC_TIMEOUT_DEFAULT_SECS`],
-    /// ceiling [`SYNC_TIMEOUT_MAX_SECS`]); an unparseable value falls back
-    /// to the default.
-    fn sync_timeout_secs() -> u64 {
-        std::env::var("CASTOR_SYNC_TIMEOUT_SECS")
-            .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .unwrap_or(SYNC_TIMEOUT_DEFAULT_SECS)
-            .min(SYNC_TIMEOUT_MAX_SECS)
-    }
-
     /// Process-wide config for the MCP handlers. The memoized
     /// `config::load` cache is fingerprinted on the `CASTOR_*` environment,
     /// so a handler racing a concurrent `CASTOR_STATE_DIR` mutation (a test
@@ -360,71 +474,67 @@ impl CastorMcpServer {
         crate::config::load_with(|key| std::env::var(key).ok())
     }
 
-    /// Parse and validate the `coworker` tool's JSON arguments.
+    /// Parse and validate the `coworker` tool's JSON arguments: single-task
+    /// (`prompt`/`cwd`) or batch (`tasks`, 1..=8). Normalizes batch items
+    /// (cwd fallback + validation, reasoning-tier validation, timeout
+    /// clamping) and single dispatches into a ready-to-spawn shape.
     fn parse_coworker_args(args: Option<Value>) -> Result<CoworkerParams, String> {
         let Some(v) = args else {
             return Err("Missing arguments for coworker tool".into());
         };
         let mut params: CoworkerParams =
             serde_json::from_value(v).map_err(|e| format!("Invalid coworker arguments: {e}"))?;
-        if params.prompt.trim().is_empty() {
+        if let Some(tasks) = &mut params.tasks {
+            if tasks.is_empty() {
+                return Err(
+                    "Error: 'tasks' must contain 1..=8 items when supplied.".to_string(),
+                );
+            }
+            if tasks.len() > BATCH_MAX_TASKS {
+                return Err(format!(
+                    "Error: batch 'tasks' has {} items; maximum is {BATCH_MAX_TASKS}.",
+                    tasks.len()
+                ));
+            }
+            for (i, item) in tasks.iter_mut().enumerate() {
+                if item.prompt.trim().is_empty() {
+                    return Err(format!("Error: tasks[{i}] prompt cannot be empty."));
+                }
+                validate_reasoning_effort(item.reasoning_effort.as_deref())
+                    .map_err(|e| format!("Error: tasks[{i}]: {e}"))?;
+                if let Some(ms) = item.timeout_ms {
+                    item.timeout_ms = Some(clamp_timeout_ms(ms));
+                }
+                let cwd = item.cwd.clone().or_else(|| params.cwd.clone());
+                let Some(cwd) = cwd else {
+                    return Err(format!(
+                        "Error: tasks[{i}] cwd is required (no item cwd and no top-level cwd)."
+                    ));
+                };
+                validate_cwd_dir(cwd.trim())?;
+                item.cwd = Some(cwd);
+                item.read_only = item.read_only || params.read_only;
+            }
+            return Ok(params);
+        }
+        let Some(prompt) = params.prompt.clone() else {
+            return Err(
+                "Error: 'prompt' is required unless 'tasks' is non-empty.".to_string(),
+            );
+        };
+        if prompt.trim().is_empty() {
             return Err("Error: Prompt cannot be empty.".into());
         }
-        // Fail fast on a bad reasoning tier: the served template would 400
-        // the whole session later, so reject at dispatch instead.
+        let Some(cwd) = params.cwd.clone() else {
+            return Err("Error: 'cwd' is required unless 'tasks' is non-empty.".to_string());
+        };
         validate_reasoning_effort(params.reasoning_effort.as_deref())
             .map_err(|e| format!("Error: {e}"))?;
-        // Fail fast on a missing/non-directory `cwd` before any worker spawn:
-        // a worker dispatched into a bad cwd dies on its first tool call and
-        // burns a task record for nothing.
-        validate_cwd_dir(params.cwd.trim())?;
-        // Clamp the wall-clock deadline into safe bounds (10 s ..= 1 h):
-        // a sub-10 s ceiling would kill any real session before its first
-        // turn completes; a >1 h ceiling hides wedged workers from the gate.
+        validate_cwd_dir(cwd.trim())?;
         if let Some(ms) = params.timeout_ms {
             params.timeout_ms = Some(clamp_timeout_ms(ms));
         }
         Ok(params)
-    }
-
-    /// Sync-window disk-flush grace: resolve a task record right after the
-    /// worker exited. A non-terminal (or absent) record can be a flush lag —
-    /// the worker's terminal transition writes the disk mirror just before
-    /// exit — so `read_disk` is retried briefly (5 x 50 ms) before the caller
-    /// concludes the worker died without recording an outcome.
-    async fn resolve_sync_window_record(
-        registry: &crate::task::registry::TaskRegistry,
-        task_id: &str,
-    ) -> Option<crate::task::registry::TaskRecord> {
-        let mut rec = registry
-            .get(task_id)
-            .await
-            .or_else(|| match registry.read_disk(task_id) {
-                crate::task::registry::DiskRead::Ok(r) => Some(*r),
-                _ => None,
-            });
-        if rec.as_ref().is_none_or(|r| !r.status.is_terminal()) {
-            for _ in 0..5 {
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                if let crate::task::registry::DiskRead::Ok(r) = registry.read_disk(task_id) {
-                    let terminal = r.status.is_terminal();
-                    rec = Some(*r);
-                    if terminal {
-                        break;
-                    }
-                }
-            }
-        }
-        // Last-resort direct mirror read: a sibling test thread (or a
-        // concurrently finishing worker) may have renamed the record file
-        // between this registry's reads, and the mirror is the source of
-        // truth for terminal records.
-        if rec.is_none()
-            && let crate::task::registry::DiskRead::Ok(r) = registry.read_disk(task_id)
-        {
-            rec = Some(*r);
-        }
-        rec
     }
 
     /// Compose the Ground-Truth Receipt for a completed task: sanitized
@@ -458,11 +568,10 @@ impl CastorMcpServer {
     }
 
     async fn handle_coworker(&self, args: Option<Value>) -> CallToolResult {
-        let mut params = match Self::parse_coworker_args(args) {
+        let params = match Self::parse_coworker_args(args) {
             Ok(p) => p,
             Err(e) => return CallToolResult::error(vec![ContentBlock::text(e)]),
         };
-
         let loaded = match Self::load_config_fresh() {
             Ok(c) => c,
             Err(e) => {
@@ -471,186 +580,103 @@ impl CastorMcpServer {
                 ))]);
             }
         };
-
         let state = crate::state::StateDir::from_config(&loaded.config);
         if let Err(e) = state.ensure() {
             return CallToolResult::error(vec![ContentBlock::text(format!(
                 "Failed to create state dir: {e}"
             ))]);
         }
-
         ensure_daemons_alive(&state, &loaded.config).await;
-
-        let cwd = params.cwd.trim().to_string();
-        if cwd.is_empty() {
-            return CallToolResult::error(vec![ContentBlock::text(
-                "Missing required parameter: cwd (working directory must be an explicit path)",
-            )]);
-        }
-
-        // Auto-generated ids carry a monotonic/atomic sequence suffix so two
-        // dispatches in the same millisecond never collide.
-        let session_id = params
-            .session_id
-            .clone()
-            .unwrap_or_else(generate_default_session_id);
-
         let registry = crate::task::registry::TaskRegistry::new(&state);
-        let task_id = match registry.create(&params.prompt, &cwd, &session_id).await {
-            Ok(id) => id,
-            Err(e) => {
-                return CallToolResult::error(vec![ContentBlock::text(format!(
-                    "Failed to register task: {e}"
-                ))]);
-            }
+
+        // Normalize to dispatch rows: single-task or batch items.
+        struct Row {
+            prompt: String,
+            cwd: String,
+            session_id: Option<String>,
+            reasoning_effort: Option<String>,
+            extensions: Option<Vec<String>>,
+            skills: Option<Vec<String>>,
+            test_command: Option<String>,
+            timeout_ms: Option<u64>,
+            read_only: bool,
+        }
+        let rows: Vec<Row> = match &params.tasks {
+            Some(tasks) => tasks
+                .iter()
+                .map(|item| Row {
+                    prompt: item.prompt.clone(),
+                    cwd: item.cwd.clone().unwrap_or_default(),
+                    session_id: item.session_id.clone(),
+                    reasoning_effort: item.reasoning_effort.clone(),
+                    extensions: item.extensions.clone(),
+                    skills: item.skills.clone(),
+                    test_command: item.test_command.clone(),
+                    timeout_ms: item.timeout_ms,
+                    read_only: item.read_only,
+                })
+                .collect(),
+            None => vec![Row {
+                prompt: params.prompt.clone().unwrap_or_default(),
+                cwd: params.cwd.clone().unwrap_or_default(),
+                session_id: params.session_id.clone(),
+                reasoning_effort: params.reasoning_effort.clone(),
+                extensions: params.extensions.clone(),
+                skills: params.skills.clone(),
+                test_command: params.test_command.clone(),
+                timeout_ms: params.timeout_ms,
+                read_only: params.read_only,
+            }],
         };
 
-        // Pre-dispatch baseline for the Ground-Truth Receipt: the untracked
-        // set (and repo flag) before the worker touches anything, so the
-        // completion receipt can tell what the task itself changed.
-        let baseline = tokio::task::spawn_blocking({
-            let cwd = PathBuf::from(&cwd);
-            move || receipt::Baseline::capture(&cwd)
-        })
-        .await
-        .unwrap_or_default();
-        params.baseline = Some(baseline.clone());
-
-        let spec = worker::JobSpec {
-            task_id: task_id.clone(),
-            prompt: params.prompt.clone(),
-            cwd: cwd.clone(),
-            session_id: session_id.clone(),
-            reasoning_effort: params.reasoning_effort.clone(),
-            extensions: params.extensions.take(),
-            skills: params.skills.take(),
-            test_command: params.test_command.clone(),
-            timeout_ms: params.timeout_ms,
-            overrides: Default::default(),
-        };
-
-        // Dispatch the job as an in-process worker task: no child process,
-        // no spec-file round-trip. The spawn registers the task's abort
-        // handle under its task id (cancel paths abort it by id), and the
-        // registry entry is removed when the task finishes.
-        let mut child = worker::spawn_in_process_worker(spec, baseline.clone());
-
-        // Stamp the task with this process's pid and namespace: an in-process
-        // worker has no child pid, and the pid/scope pair tells every reader
-        // (including a status server across the Windows/WSL boundary sharing
-        // this state dir) that this task lives in this process. The dispatch
-        // baseline rides along on the record so ANY terminal reader — sync
-        // completion, `wait`, or `status` — renders the receipt against the
-        // same pre-dispatch snapshot the worker used.
-        {
+        let mut dispatched: Vec<(String, String)> = Vec::with_capacity(rows.len());
+        for row in rows {
+            let session_id = row
+                .session_id
+                .unwrap_or_else(generate_default_session_id);
+            let task_id = match registry.create(&row.prompt, &row.cwd, &session_id).await {
+                Ok(id) => id,
+                Err(e) => {
+                    return CallToolResult::error(vec![ContentBlock::text(format!(
+                        "Failed to register task: {e}"
+                    ))]);
+                }
+            };
+            let baseline = tokio::task::spawn_blocking({
+                let cwd = PathBuf::from(&row.cwd);
+                move || receipt::Baseline::capture(&cwd)
+            })
+            .await
+            .unwrap_or_default();
+            let spec = worker::JobSpec {
+                task_id: task_id.clone(),
+                prompt: row.prompt,
+                cwd: row.cwd,
+                session_id: session_id.clone(),
+                reasoning_effort: row.reasoning_effort,
+                extensions: row.extensions,
+                skills: row.skills,
+                test_command: row.test_command,
+                timeout_ms: row.timeout_ms,
+                read_only: row.read_only,
+                overrides: Default::default(),
+            };
+            // Spawn-and-detach immediately: no blocking wait on the worker.
+            let _child = worker::spawn_in_process_worker(spec, baseline.clone());
             let pid = std::process::id();
             let scope = crate::platform::host_scope().to_string();
-            let baseline = baseline.clone();
+            let read_only = row.read_only;
             let _ = registry
                 .update(&task_id, |r| {
                     r.pid = Some(pid);
-                    r.pid_scope = Some(scope);
-                    r.baseline = Some(baseline);
+                    r.pid_scope = Some(scope.clone());
+                    r.baseline = Some(baseline.clone());
+                    r.read_only = read_only;
                 })
                 .await;
+            dispatched.push((task_id, session_id));
         }
 
-        // Zero-Turn Execution Contract: sync window for fast tasks.
-        // Configurable via CASTOR_SYNC_TIMEOUT_SECS (default 3, 0 =
-        // immediately background, ceiling 3600 s).
-        let sync_timeout_secs = Self::sync_timeout_secs();
-
-        if sync_timeout_secs > 0 {
-            let sync_dur = std::time::Duration::from_secs(sync_timeout_secs);
-            if let Ok(res) = tokio::time::timeout(sync_dur, &mut child).await {
-                let rec = Self::resolve_sync_window_record(&registry, &task_id).await;
-
-                // The worker finished inside the sync window: never fall
-                // through to the background ack below — that would
-                // report `queued` / `ACTIVELY EXECUTING` for an
-                // already-dead task.
-                if let Some(r) = rec {
-                    match r.status {
-                        crate::task::registry::TaskStatus::Completed
-                        | crate::task::registry::TaskStatus::CompletedWithSalvage => {
-                            let out = match res {
-                                Ok(Ok(out)) if !out.is_empty() => out,
-                                _ => r
-                                    .reason
-                                    .clone()
-                                    .unwrap_or_else(|| "Task completed successfully.".to_string()),
-                            };
-                            // Ground-Truth Receipt: same formatter used by
-                            // the HTTP long-poll wait response.
-                            let text =
-                                Self::format_receipt_text(&state, &params, &cwd, &session_id, &out)
-                                    .await;
-                            return CallToolResult::success(vec![ContentBlock::text(text)]);
-                        }
-                        crate::task::registry::TaskStatus::RejectedDecomposition => {
-                            let err = r.reason.unwrap_or_else(|| {
-                                "Task rejected by decomposition gatekeeper.".to_string()
-                            });
-                            return CallToolResult::error(vec![ContentBlock::text(format!(
-                                "Decomposition rejected: {err}"
-                            ))]);
-                        }
-                        crate::task::registry::TaskStatus::Failed => {
-                            let err = r.reason.unwrap_or_else(|| "Task failed.".to_string());
-                            return CallToolResult::error(vec![ContentBlock::text(format!(
-                                "Task failed: {err}"
-                            ))]);
-                        }
-                        crate::task::registry::TaskStatus::Cancelled => {
-                            return CallToolResult::success(vec![ContentBlock::text(format!(
-                                "Task '{task_id}' was cancelled."
-                            ))]);
-                        }
-                        // A terminal status we do not map above (or a
-                        // non-terminal one stamped by a worker that
-                        // already exited): report the record honestly
-                        // instead of claiming background execution.
-                        other => {
-                            let reason = r.reason.unwrap_or_else(|| {
-                                "Worker exited without a recorded outcome.".to_string()
-                            });
-                            return CallToolResult::error(vec![ContentBlock::text(format!(
-                                "Task '{task_id}' ended with status '{other}': {reason}"
-                            ))]);
-                        }
-                    }
-                }
-                // The worker finished but left no readable record: still
-                // terminal — fail honestly rather than pretend the
-                // task is running in the background.
-                if let Err(e) = res {
-                    let msg = format!("Worker task failed: {e}");
-                    let _ = registry
-                        .transition(
-                            &task_id,
-                            crate::task::registry::TaskStatus::Failed,
-                            Some(msg.clone()),
-                        )
-                        .await;
-                    return CallToolResult::error(vec![ContentBlock::text(msg)]);
-                }
-                let _ = registry
-                    .transition(
-                        &task_id,
-                        crate::task::registry::TaskStatus::Failed,
-                        Some("Worker exited before recording a task status.".into()),
-                    )
-                    .await;
-                return CallToolResult::error(vec![ContentBlock::text(format!(
-                    "Task '{task_id}' worker exited before recording a status."
-                ))]);
-            }
-            // Sync window elapsed: the worker keeps running in the
-            // background; `child` is detached here and its registry entry
-            // is removed by `run_job_spec` when it finishes.
-        }
-
-        // Re-verify the status server is healthy right before returning background wait URLs.
         if !daemons_disabled() {
             let active_status =
                 crate::task::wait::active_status_port(&state, loaded.config.ports.status);
@@ -666,24 +692,13 @@ impl CastorMcpServer {
             }
         }
         let status_port = crate::task::wait::active_status_port(&state, loaded.config.ports.status);
-        let wait_cmd = wait_command(status_port, &task_id);
-        let status_cmd = format!(
-            "{}_task(action: \"status\", task_id: \"{task_id}\")",
-            self.prefix
-        );
-        // Honest background ack: the task is queued for a worker slot, not
-        // "actively executing" - the ack must not contradict its own status
-        // line with a false live-execution claim. Waiting happens through
-        // the long-poll HTTP endpoint; this MCP tool never blocks.
-        let text = format!(
-            "### Castor Task Queued (Background)\n\
-             - task_id: {task_id} | session: {session_id} | status: queued\n\
-             - cwd: {cwd}\n\
-             The task starts when an execution slot is available.\n\
-             - Wait (HTTP long-poll): `{wait_cmd}`\n\
-             - Status: `{status_cmd}`"
-        );
-
+        let slots = live_slots_text(
+            &state,
+            &registry,
+            loaded.config.max_concurrent_tasks as usize,
+        )
+        .await;
+        let text = format_dispatch_ack(&dispatched, &slots, status_port);
         CallToolResult::success(vec![ContentBlock::text(text)])
     }
 
@@ -721,7 +736,15 @@ impl CastorMcpServer {
             "list" => {
                 let tasks = registry.list().await;
                 let limit = clamp_task_list_limit(params.limit.unwrap_or(TASK_LIST_LIMIT_DEFAULT));
-                CallToolResult::success(vec![ContentBlock::text(format_task_list(&tasks, limit))])
+                let slots = live_slots_text(
+                    &state,
+                    &registry,
+                    loaded.config.max_concurrent_tasks as usize,
+                )
+                .await;
+                CallToolResult::success(vec![ContentBlock::text(format_task_list_with_slots(
+                    &tasks, limit, Some(&slots),
+                ))])
             }
             "cancel_all" => {
                 let _ = gate.reap_slots();
@@ -777,7 +800,13 @@ impl CastorMcpServer {
                 };
                 let status_port =
                     crate::task::wait::active_status_port(&state, loaded.config.ports.status);
-                let text = status_text(&state, status_port, &rec).await;
+                let slots = live_slots_text(
+                    &state,
+                    &registry,
+                    loaded.config.max_concurrent_tasks as usize,
+                )
+                .await;
+                let text = status_text_with_slots(&state, status_port, &rec, Some(&slots)).await;
                 CallToolResult::success(vec![ContentBlock::text(text)])
             }
             "cancel" | "kill" => {
@@ -936,22 +965,75 @@ impl CastorMcpServer {
             ))]);
         }
 
-        match crate::cli::run_server(
-            &params.action,
-            &loaded.config,
-            &state,
-            params.force.unwrap_or(false),
-        )
-        .await
-        {
-            Ok((text, ok)) => {
-                if ok {
-                    CallToolResult::success(vec![ContentBlock::text(text)])
-                } else {
-                    CallToolResult::error(vec![ContentBlock::text(text)])
+        let force = params.force.unwrap_or(false);
+        match params.action.as_str() {
+            "status" | "start" | "stop" | "restart" => {
+                match crate::cli::run_server(&params.action, &loaded.config, &state, force).await {
+                    Ok((text, ok)) => {
+                        if ok {
+                            CallToolResult::success(vec![ContentBlock::text(text)])
+                        } else {
+                            CallToolResult::error(vec![ContentBlock::text(text)])
+                        }
+                    }
+                    Err(msg) => CallToolResult::error(vec![ContentBlock::text(msg)]),
                 }
             }
-            Err(msg) => CallToolResult::error(vec![ContentBlock::text(msg)]),
+            "profiles" => {
+                let profiles = crate::cli::profiles_report(&loaded.config);
+                if profiles.is_empty() {
+                    CallToolResult::success(vec![ContentBlock::text("no profiles configured")])
+                } else {
+                    let text = profiles
+                        .iter()
+                        .map(|p| {
+                            format!(
+                                "{} {} model={} max_context={} max_slots={} description={} launch={}",
+                                p.name,
+                                if p.active { "(active)" } else { "" },
+                                p.model.as_deref().unwrap_or("<unset>"),
+                                p.max_context.map_or("<unset>".to_string(), |v| v.to_string()),
+                                p.max_slots.map_or("<unset>".to_string(), |v| v.to_string()),
+                                p.description.as_deref().unwrap_or("<unset>"),
+                                p.launch_command.as_deref().unwrap_or("<unset>")
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    CallToolResult::success(vec![ContentBlock::text(text)])
+                }
+            }
+            "switch_profile" => {
+                let Some(profile) = params.profile.clone() else {
+                    return CallToolResult::error(vec![ContentBlock::text(
+                        "Error: 'profile' is required for switch_profile.",
+                    )]);
+                };
+                match crate::cli::switch_profile_and_restart(&profile, &loaded.config, &state, force)
+                    .await
+                {
+                    Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
+                    Err(msg) => CallToolResult::error(vec![ContentBlock::text(msg)]),
+                }
+            }
+            "set_concurrency" => {
+                let Some(n) = params.max_concurrent_tasks else {
+                    return CallToolResult::error(vec![ContentBlock::text(
+                        "Error: 'max_concurrent_tasks' is required for set_concurrency.",
+                    )]);
+                };
+                match crate::cli::set_concurrency_live(n as u32, &loaded.config, &state).await {
+                    Ok(snapshot) => CallToolResult::success(vec![ContentBlock::text(
+                        crate::cli::render_concurrency_snapshot(&snapshot),
+                    )]),
+                    Err(msg) => CallToolResult::error(vec![ContentBlock::text(msg)]),
+                }
+            }
+            other => CallToolResult::error(vec![ContentBlock::text(format!(
+                "Unknown action '{other}' for {}_server. Expected one of: {}.",
+                self.prefix,
+                SERVER_ACTIONS.join(", ")
+            ))]),
         }
     }
 }
@@ -1129,11 +1211,21 @@ fn ledger_tail(path: &std::path::Path, tail_bytes: u64) -> Option<Vec<u8>> {
 /// `castor_coworker` completion and the HTTP long-poll wait endpoint, so
 /// `## Workspace Diff` and `## Commands Executed` never drop on any terminal
 /// read.
-async fn status_text(
+async fn status_text_with_slots(
     state: &crate::state::StateDir,
     status_port: u16,
     rec: &crate::task::registry::TaskRecord,
+    slots: Option<&str>,
 ) -> String {
+    let header = format!(
+        "[task] id={} status={} read_only={} last_prompt_tokens={} queue_reason={}",
+        rec.id,
+        rec.status,
+        rec.read_only,
+        rec.last_prompt_tokens
+            .map_or_else(|| "-".to_string(), |v| v.to_string()),
+        rec.queue_reason.as_deref().unwrap_or("-")
+    );
     use crate::task::registry::TaskStatus;
     match rec.status {
         TaskStatus::Completed | TaskStatus::CompletedWithSalvage => {
@@ -1148,8 +1240,10 @@ async fn status_text(
             // command-ledger rendering as the sync completion and `wait`.
             let baseline = rec.baseline.clone().unwrap_or_default();
             let params = CoworkerParams {
-                prompt: rec.prompt.clone(),
-                cwd: rec.cwd.clone(),
+                prompt: Some(rec.prompt.clone()),
+                cwd: Some(rec.cwd.clone()),
+                tasks: None,
+                read_only: rec.read_only,
                 session_id: Some(rec.session_id.clone()),
                 reasoning_effort: None,
                 extensions: None,
@@ -1166,18 +1260,32 @@ async fn status_text(
                 body,
             )
             .await;
-            format!("[task] id={} status={}\n{}", rec.id, rec.status, text)
+            let mut out = format!("{header}\n{text}");
+            if let Some(slots) = slots {
+                out.push_str(&format!("\n{slots}"));
+            }
+            out
         }
-        TaskStatus::Failed | TaskStatus::RejectedDecomposition => format!(
-            "[task] id={} status={}\nReason: {}",
-            rec.id,
-            rec.status,
-            rec.reason.as_deref().unwrap_or("Unknown failure.")
-        ),
-        TaskStatus::Cancelled => format!("[task] id={} status=cancelled", rec.id),
+        TaskStatus::Failed | TaskStatus::RejectedDecomposition => {
+            let mut out = format!("{header}\nReason: {}", rec.reason.as_deref().unwrap_or("Unknown failure."));
+            if let Some(slots) = slots {
+                out.push_str(&format!("\n{slots}"));
+            }
+            out
+        }
+        TaskStatus::Cancelled => {
+            let mut out = header.to_string();
+            if let Some(slots) = slots {
+                out.push_str(&format!("\n{slots}"));
+            }
+            out
+        }
         TaskStatus::Queued | TaskStatus::Executing => {
             let wait = wait_command(status_port, &rec.id);
-            let mut text = format!("[task] id={} status={}", rec.id, rec.status);
+            let mut text = header;
+            if let Some(slots) = slots {
+                text.push_str(&format!("\n{slots}"));
+            }
             if let Some(live) = format_live_turn_status(state, rec) {
                 text.push('\n');
                 text.push_str(&live);
@@ -1351,6 +1459,9 @@ mod tests {
             pid: None,
             pid_scope: None,
             heartbeat: 0,
+            last_prompt_tokens: None,
+            queue_reason: None,
+            read_only: false,
             created_at: 0,
             started_at: None,
             ended_at: None,
@@ -1361,7 +1472,7 @@ mod tests {
         let dir = std::env::temp_dir().join("castor_status_text_test");
         let _ = std::fs::remove_dir_all(&dir);
         let state = crate::state::StateDir::new(dir);
-        let text = status_text(&state, 18021, &rec).await;
+        let text = status_text_with_slots(&state, 18021, &rec, None).await;
         assert!(
             text.contains("the full multi-paragraph final report"),
             "got: {text}"
@@ -1373,7 +1484,7 @@ mod tests {
         // With no `output`, the reason line remains the fallback.
         let mut no_output = rec.clone();
         no_output.output = None;
-        let text2 = status_text(&state, 18021, &no_output).await;
+        let text2 = status_text_with_slots(&state, 18021, &no_output, None).await;
         assert!(text2.contains("short reason"), "got: {text2}");
     }
 
@@ -1526,6 +1637,9 @@ mod tests {
             pid: None,
             pid_scope: None,
             heartbeat: 0,
+            last_prompt_tokens: None,
+            queue_reason: None,
+            read_only: false,
             created_at,
             started_at: None,
             ended_at: None,
@@ -1565,7 +1679,7 @@ mod tests {
         }));
 
         // Default window: both active tasks + the 10 newest terminal tasks.
-        let out = format_task_list(&tasks, TASK_LIST_LIMIT_DEFAULT);
+        let out = format_task_list_with_slots(&tasks, TASK_LIST_LIMIT_DEFAULT, None);
         let rows: Vec<&str> = out.lines().skip(2).take(12).collect();
         assert_eq!(rows.len(), 12, "expected 12 task rows, got: {out}");
         assert!(
@@ -1586,7 +1700,7 @@ mod tests {
         );
 
         // Explicit limit: respected within the bounds.
-        let out = format_task_list(&tasks, 25);
+        let out = format_task_list_with_slots(&tasks, 25, None);
         assert!(
             has_row(&out, "term_5") && has_row(&out, "term_29"),
             "limit=25 must show the 25 newest: {out}"
@@ -1598,7 +1712,7 @@ mod tests {
         );
 
         // A limit at or above the terminal count: every row, no footer.
-        let out = format_task_list(&tasks, 30);
+        let out = format_task_list_with_slots(&tasks, 30, None);
         assert!(
             has_row(&out, "term_0"),
             "limit=30 must reach the oldest terminal task: {out}"
@@ -1611,7 +1725,7 @@ mod tests {
         // Clamp bounds on the window parameter itself.
         assert_eq!(clamp_task_list_limit(0), 1);
         assert_eq!(clamp_task_list_limit(usize::MAX), 100);
-        let out = format_task_list(&tasks, clamp_task_list_limit(0));
+        let out = format_task_list_with_slots(&tasks, clamp_task_list_limit(0), None);
         assert!(
             out.contains("(showing 1 of 30 terminal tasks; pass limit=K for more)"),
             "limit=0 clamps up to 1: {out}"
@@ -1623,11 +1737,11 @@ mod tests {
 
         // Degenerate surfaces: empty registry and an all-active registry.
         assert_eq!(
-            format_task_list(&[], TASK_LIST_LIMIT_DEFAULT),
+            format_task_list_with_slots(&[], TASK_LIST_LIMIT_DEFAULT, None),
             "No tasks found."
         );
         let active_only = vec![seed_list_record("a", TaskStatus::Queued, 5)];
-        let out = format_task_list(&active_only, TASK_LIST_LIMIT_DEFAULT);
+        let out = format_task_list_with_slots(&active_only, TASK_LIST_LIMIT_DEFAULT, None);
         assert!(
             out.contains("a") && !out.contains("terminal tasks"),
             "active-only table carries no footer: {out}"
@@ -1752,11 +1866,14 @@ mod tests {
                 .map(|v| v.as_str().unwrap_or(""))
                 .collect::<Vec<_>>()
         });
+        // prompt/cwd are required only in single-task mode (schema-optional
+        // when `tasks` is non-empty); the batch field must be present.
+        let props = schema.get("properties").expect("coworker properties");
+        assert!(props.get("tasks").is_some(), "coworker schema must expose `tasks`");
+        assert!(props.get("read_only").is_some(), "coworker schema must expose `read_only`");
         assert!(
-            required
-                .as_ref()
-                .is_some_and(|r| r.contains(&"prompt") && r.contains(&"cwd")),
-            "coworker schema must require `prompt` and `cwd`, got {required:?}"
+            required.as_ref().is_none_or(|r| !r.contains(&"prompt") && !r.contains(&"cwd")),
+            "prompt/cwd must be schema-optional for batch mode, got {required:?}"
         );
 
         let task = &tools[1];
@@ -1832,6 +1949,9 @@ mod tests {
             session_id: session_id.into(),
             pid: None,
             heartbeat: 0,
+            last_prompt_tokens: None,
+            queue_reason: None,
+            read_only: false,
             pid_scope: None,
             created_at: 0,
             started_at: Some(0),
@@ -1937,58 +2057,6 @@ mod tests {
         assert_eq!(rec.status, crate::task::registry::TaskStatus::Cancelled);
     }
 
-    /// The sync-window record resolution must retry `read_disk` while the
-    /// record is still non-terminal: a worker whose terminal transition
-    /// landed on disk after the `child.wait()` return (flush lag) must be
-    /// observed as `completed`, never misreported as a no-record failure.
-    #[tokio::test]
-    async fn sync_window_retries_disk_until_terminal() {
-        let guard = crate::platform::TempDirGuard::new("castor-mcp-sync-flush");
-        let state = crate::state::StateDir::new(guard.path().to_path_buf());
-        state.ensure().unwrap();
-        let registry = crate::task::registry::TaskRegistry::new(&state);
-        let task_id = registry.create("p", "/tmp", "sess_sync").await.unwrap();
-
-        // Simulate the flush race: the disk mirror still reads non-terminal
-        // (`queued`) when the sync window first looks, then turns terminal a
-        // moment later — inside the 5x50ms retry budget.
-        let path = registry.task_path(&task_id);
-        let writer = {
-            let path = path.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-                let rec = crate::task::registry::TaskRecord {
-                    id: "t".into(),
-                    status: crate::task::registry::TaskStatus::Completed,
-                    reason: Some("done".into()),
-                    output: None,
-                    prompt: "p".into(),
-                    cwd: "/tmp".into(),
-                    session_id: "sess_sync".into(),
-                    pid: None,
-                    pid_scope: None,
-                    heartbeat: crate::platform::now_epoch_ms(),
-                    created_at: 0,
-                    started_at: None,
-                    ended_at: Some(crate::platform::now_epoch_ms()),
-                    baseline: None,
-                };
-                std::fs::write(&path, serde_json::to_string_pretty(&rec).unwrap()).unwrap();
-            })
-        };
-
-        let rec = CastorMcpServer::resolve_sync_window_record(&registry, &task_id)
-            .await
-            .expect("a record must be resolved");
-        writer.await.unwrap();
-
-        assert_eq!(
-            rec.status,
-            crate::task::registry::TaskStatus::Completed,
-            "the retry must catch the late terminal flush instead of reporting a no-record failure"
-        );
-    }
-
     // ------------------------------------------------------------------
     // Handler-surface tests: argument validation, task actions, server
     // actions, and the live-turn status renderer's edge cases.
@@ -2044,43 +2112,89 @@ mod tests {
         );
     }
 
-    /// `CASTOR_SYNC_TIMEOUT_SECS` parsing and ceiling: the default holds
-    /// when the variable is unset or unparseable, an explicit value wins up
-    /// to [`SYNC_TIMEOUT_MAX_SECS`], and nothing exceeds the ceiling.
     #[test]
-    fn sync_timeout_secs_parses_and_clamps() {
-        let saved = std::env::var("CASTOR_SYNC_TIMEOUT_SECS").ok();
-        struct Restore(Option<String>);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                match &self.0 {
-                    Some(v) => unsafe { std::env::set_var("CASTOR_SYNC_TIMEOUT_SECS", v) },
-                    None => unsafe { std::env::remove_var("CASTOR_SYNC_TIMEOUT_SECS") },
-                }
-            }
-        }
-        let _restore = Restore(saved);
+    fn parse_coworker_args_batch_and_read_only() {
+        let dir = std::env::temp_dir().to_string_lossy().into_owned();
+        // Batch without top-level prompt/cwd: item cwd used, read_only inherited.
+        let params = CastorMcpServer::parse_coworker_args(Some(json!({
+            "tasks": [
+                {"prompt": "inspect a", "cwd": dir, "read_only": true},
+                {"prompt": "inspect b", "cwd": dir, "timeout_ms": 1}
+            ],
+            "read_only": true
+        }))).expect("batch must parse");
+        let tasks = params.tasks.as_ref().unwrap();
+        assert_eq!(tasks.len(), 2);
+        assert!(tasks[0].read_only && tasks[1].read_only, "top-level read_only must propagate");
+        assert_eq!(tasks[1].timeout_ms, Some(TIMEOUT_MS_MIN));
+        // Item cwd falls back to top-level cwd.
+        let params = CastorMcpServer::parse_coworker_args(Some(json!({
+            "cwd": dir,
+            "tasks": [{"prompt": "x"}]
+        }))).expect("cwd fallback must parse");
+        assert_eq!(params.tasks.as_ref().unwrap()[0].cwd.as_deref(), Some(dir.as_str()));
+        // Empty and oversized batches are clear errors.
+        let err = CastorMcpServer::parse_coworker_args(Some(json!({"tasks": []}))).unwrap_err();
+        assert!(err.contains("1..=8"), "{err}");
+        let nine: Vec<_> = (0..9).map(|i| json!({"prompt": format!("t{i}"), "cwd": dir})).collect();
+        let err = CastorMcpServer::parse_coworker_args(Some(json!({"tasks": nine}))).unwrap_err();
+        assert!(err.contains("maximum is 8"), "{err}");
+        // Item without any cwd is a clear error; bad item tier names the index.
+        let err = CastorMcpServer::parse_coworker_args(Some(json!({"tasks": [{"prompt": "x"}]}))).unwrap_err();
+        assert!(err.contains("tasks[0]"), "{err}");
+        let err = CastorMcpServer::parse_coworker_args(Some(json!({"tasks": [{"prompt": "x", "cwd": dir, "reasoning_effort": "MAX"}]}))).unwrap_err();
+        assert!(err.contains("tasks[0]") && err.contains("MAX"), "{err}");
+        // Single dispatch missing prompt/cwd is a clear error.
+        let err = CastorMcpServer::parse_coworker_args(Some(json!({"cwd": dir}))).unwrap_err();
+        assert!(err.contains("'prompt' is required"), "{err}");
+        let err = CastorMcpServer::parse_coworker_args(Some(json!({"prompt": "x"}))).unwrap_err();
+        assert!(err.contains("'cwd' is required"), "{err}");
+        // Single dispatch read_only defaults false and parses.
+        let params = CastorMcpServer::parse_coworker_args(Some(json!({"prompt": "x", "cwd": dir}))).unwrap();
+        assert!(!params.read_only);
+    }
 
-        unsafe { std::env::remove_var("CASTOR_SYNC_TIMEOUT_SECS") };
-        assert_eq!(
-            CastorMcpServer::sync_timeout_secs(),
-            SYNC_TIMEOUT_DEFAULT_SECS
+    #[test]
+    fn dispatch_ack_and_slots_are_compact() {
+        assert_eq!(format_slots(1, 4, 4), "slots: 1/4 (free: 3, cap: 4)");
+        assert_eq!(format_slots(4, 2, 4), "slots: 4/2 (free: 0, cap: 4)");
+        let ack = format_dispatch_ack(&[("task_a".into(), "sess_a".into())], "slots: 0/4 (free: 4, cap: 4)", 18021);
+        assert!(ack.contains("task=task_a") && ack.contains("session=sess_a") && ack.contains("status=queued"));
+        assert!(ack.contains("slots: 0/4 (free: 4, cap: 4)"));
+        assert!(ack.contains("/task/task_a/wait?timeout_s=3600"));
+        assert_eq!(ack.matches("task_a").count(), 2, "id appears once in ack body and once in wait URL: {ack}");
+        let ack = format_dispatch_ack(
+            &[("task_a".into(), "sess_a".into()), ("task_b".into(), "sess_b".into())],
+            "slots: 0/4 (free: 4, cap: 4)",
+            18021,
         );
+        assert!(ack.contains("tasks=task_a:sess_a,task_b:sess_b"), "{ack}");
+        assert!(ack.contains("/tasks/wait?ids=task_a,task_b&mode=all&timeout_s=3600"), "{ack}");
+        assert!(!ack.contains("/task/task_a/wait"), "batch must use /tasks/wait only: {ack}");
+        assert_eq!(batch_wait_command(9000, &["x".into(), "y".into()]).matches("/tasks/wait").count(), 1);
+    }
 
-        unsafe { std::env::set_var("CASTOR_SYNC_TIMEOUT_SECS", "not-a-number") };
-        assert_eq!(
-            CastorMcpServer::sync_timeout_secs(),
-            SYNC_TIMEOUT_DEFAULT_SECS
-        );
+    #[test]
+    fn server_actions_include_new_capabilities() {
+        assert_eq!(SERVER_ACTIONS, ["status", "start", "stop", "restart", "profiles", "switch_profile", "set_concurrency"]);
+        let params: ServerParams = serde_json::from_value(json!({
+            "action": "switch_profile", "profile": "dev", "max_concurrent_tasks": 3, "force": true
+        })).unwrap();
+        assert_eq!(params.profile.as_deref(), Some("dev"));
+        assert_eq!(params.max_concurrent_tasks, Some(3));
+        let _ = ServerActionKind::SwitchProfile;
+        let _ = ServerActionKind::SetConcurrency;
+    }
 
-        unsafe { std::env::set_var("CASTOR_SYNC_TIMEOUT_SECS", "0") };
-        assert_eq!(CastorMcpServer::sync_timeout_secs(), 0);
-
-        unsafe { std::env::set_var("CASTOR_SYNC_TIMEOUT_SECS", "600") };
-        assert_eq!(CastorMcpServer::sync_timeout_secs(), 600);
-
-        unsafe { std::env::set_var("CASTOR_SYNC_TIMEOUT_SECS", "999999") };
-        assert_eq!(CastorMcpServer::sync_timeout_secs(), SYNC_TIMEOUT_MAX_SECS);
+    #[tokio::test]
+    async fn handle_server_new_actions_require_params() {
+        let server = CastorMcpServer::new(DEFAULT_TOOL_PREFIX);
+        let res = server.handle_server(Some(json!({"action": "switch_profile"}))).await;
+        assert_eq!(res.is_error, Some(true));
+        assert!(res.content[0].as_text().unwrap().text.contains("'profile' is required"));
+        let res = server.handle_server(Some(json!({"action": "set_concurrency"}))).await;
+        assert_eq!(res.is_error, Some(true));
+        assert!(res.content[0].as_text().unwrap().text.contains("'max_concurrent_tasks' is required"));
     }
 
     /// `handle_task` argument-validation and action surface: missing
@@ -2235,12 +2349,15 @@ mod tests {
             pid: None,
             pid_scope: None,
             heartbeat: 0,
+            last_prompt_tokens: None,
+            queue_reason: None,
+            read_only: false,
             created_at: crate::platform::now_epoch_ms(),
             started_at: None,
             ended_at: None,
             baseline: None,
         };
-        let text = status_text(&state, 18021, &rec).await;
+        let text = status_text_with_slots(&state, 18021, &rec, None).await;
         assert!(text.contains("status=queued"), "{text}");
         assert!(text.contains("turn=3"), "{text}");
         assert!(text.contains("prompt_tokens=1200"), "{text}");
@@ -2278,6 +2395,9 @@ mod tests {
             pid: None,
             pid_scope: None,
             heartbeat: 0,
+            last_prompt_tokens: None,
+            queue_reason: None,
+            read_only: false,
             created_at: crate::platform::now_epoch_ms(),
             started_at: Some(crate::platform::now_epoch_ms()),
             ended_at: None,
@@ -2336,6 +2456,9 @@ mod tests {
             pid: None,
             pid_scope: None,
             heartbeat: 0,
+            last_prompt_tokens: None,
+            queue_reason: None,
+            read_only: false,
             created_at: crate::platform::now_epoch_ms(),
             started_at: Some(crate::platform::now_epoch_ms()),
             ended_at: None,
@@ -2394,6 +2517,9 @@ mod tests {
             pid: None,
             pid_scope: None,
             heartbeat: 0,
+            last_prompt_tokens: None,
+            queue_reason: None,
+            read_only: false,
             created_at: crate::platform::now_epoch_ms(),
             started_at: Some(crate::platform::now_epoch_ms()),
             ended_at: None,
@@ -2460,6 +2586,9 @@ mod tests {
             pid: None,
             pid_scope: None,
             heartbeat: 0,
+            last_prompt_tokens: None,
+            queue_reason: None,
+            read_only: false,
             created_at: crate::platform::now_epoch_ms(),
             started_at: Some(crate::platform::now_epoch_ms()),
             ended_at: None,
@@ -2501,7 +2630,7 @@ mod tests {
             .await;
         assert_eq!(res.is_error, Some(true));
         let text = res.content[0].as_text().unwrap().text.clone();
-        assert!(text.contains("unknown action"), "{text}");
+        assert!(text.contains("Unknown action") && text.contains("reboot"), "{text}");
     }
 
     /// `format_live_turn_status` edge cases: an empty ledger yields `None`,
@@ -2531,6 +2660,9 @@ mod tests {
             pid: None,
             pid_scope: None,
             heartbeat: 0,
+            last_prompt_tokens: None,
+            queue_reason: None,
+            read_only: false,
             created_at: crate::platform::now_epoch_ms(),
             started_at: Some(crate::platform::now_epoch_ms()),
             ended_at: None,
@@ -2594,6 +2726,9 @@ mod tests {
             pid: None,
             pid_scope: None,
             heartbeat: 0,
+            last_prompt_tokens: None,
+            queue_reason: None,
+            read_only: false,
             created_at: crate::platform::now_epoch_ms(),
             started_at: None,
             ended_at: None,
@@ -2604,32 +2739,32 @@ mod tests {
         let mut rec = base();
         rec.status = crate::task::registry::TaskStatus::Failed;
         rec.reason = Some("boom".into());
-        let text = status_text(&state, 18021, &rec).await;
+        let text = status_text_with_slots(&state, 18021, &rec, None).await;
         assert!(text.contains("status=failed"), "{text}");
         assert!(text.contains("boom"), "{text}");
 
         // Failed without a reason: the canned fallback.
         let mut rec = base();
         rec.status = crate::task::registry::TaskStatus::Failed;
-        let text = status_text(&state, 18021, &rec).await;
+        let text = status_text_with_slots(&state, 18021, &rec, None).await;
         assert!(text.contains("Unknown failure"), "{text}");
 
         // Rejected decomposition.
         let mut rec = base();
         rec.status = crate::task::registry::TaskStatus::RejectedDecomposition;
         rec.reason = Some("gate".into());
-        let text = status_text(&state, 18021, &rec).await;
+        let text = status_text_with_slots(&state, 18021, &rec, None).await;
         assert!(text.contains("status=rejected_decomposition"), "{text}");
 
         // Cancelled: the one-liner.
         let mut rec = base();
         rec.status = crate::task::registry::TaskStatus::Cancelled;
-        let text = status_text(&state, 18021, &rec).await;
-        assert_eq!(text, "[task] id=task_shape status=cancelled", "{text}");
+        let text = status_text_with_slots(&state, 18021, &rec, None).await;
+        assert!(text.contains("[task] id=task_shape status=cancelled") && text.contains("read_only=false"), "{text}");
 
         // Queued: the live block with the wait command.
         let rec = base();
-        let text = status_text(&state, 18021, &rec).await;
+        let text = status_text_with_slots(&state, 18021, &rec, None).await;
         assert!(text.contains("status=queued"), "{text}");
         assert!(
             text.contains("/task/task_shape/wait?timeout_s=3600"),

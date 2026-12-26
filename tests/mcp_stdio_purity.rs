@@ -92,7 +92,7 @@ async fn read_jsonrpc_line(
 #[tokio::test]
 async fn stdio_purity_initialize_and_tools_list() {
     let (_state_guard, mut child, mut reader, mut stdin) =
-        spawn(&[("CASTOR_SYNC_TIMEOUT_SECS", "0")]);
+        spawn(&[]);
 
     // 1. initialize
     send_line(&mut stdin, INITIALIZE).await;
@@ -147,8 +147,10 @@ async fn stdio_purity_initialize_and_tools_list() {
         .as_str()
         .unwrap_or("");
     assert!(
-        text.contains("Castor Task Queued"),
-        "coworker dispatch must return the background ack, got: {text}"
+        text.contains("status=queued")
+            && text.contains("slots:")
+            && text.contains("/task/"),
+        "coworker dispatch must return the compact spawn-and-detach ack, got: {text}"
     );
 
     // Close stdin → server should exit cleanly.
@@ -209,7 +211,7 @@ async fn default_subcommand_is_mcp_server() {
 #[tokio::test]
 async fn stdio_task_status_and_cancel() {
     let (_state_guard, mut child, mut reader, mut stdin) =
-        spawn(&[("CASTOR_SYNC_TIMEOUT_SECS", "0")]);
+        spawn(&[]);
 
     send_line(&mut stdin, INITIALIZE).await;
     let _ = read_jsonrpc_line(&mut reader).await;
@@ -306,7 +308,7 @@ async fn stdio_purity_server_stop_never_leaks_child_output() {
     }
 
     let (state_guard, mut child, mut reader, mut stdin) =
-        spawn(&[("CASTOR_SYNC_TIMEOUT_SECS", "0")]);
+        spawn(&[]);
     let state_dir = state_guard.path().to_path_buf();
 
     // Record a live process as the engine so the stop path reaches the
