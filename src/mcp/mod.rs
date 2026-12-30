@@ -39,8 +39,7 @@ pub const TOOL_SERVER: &str = "server";
 pub const TOOL_BASE_NAMES: [&str; 3] = [TOOL_COWORKER, TOOL_TASK, TOOL_SERVER];
 
 /// One item of a batch `coworker` dispatch (`tasks`). `cwd` falls back to
-/// the top-level `cwd` when omitted; `read_only` is OR-ed with the
-/// top-level flag.
+/// the top-level `cwd` when omitted.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct BatchTaskItem {
     /// Single-concern task for this item.
@@ -61,9 +60,6 @@ pub struct BatchTaskItem {
     pub test_command: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
-    /// Restrict this item to read-only tools.
-    #[serde(default)]
-    pub read_only: bool,
 }
 
 /// Input schema for the `coworker` tool.
@@ -80,9 +76,6 @@ pub struct CoworkerParams {
     /// per-item fallback) and each item spawns-and-detaches immediately.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tasks: Option<Vec<BatchTaskItem>>,
-    /// Restrict the dispatch to read-only tools (native + Code Mode).
-    #[serde(default)]
-    pub read_only: bool,
     /// Named persistent session ID (maintains KV-cache and conversation context across turns).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
@@ -103,10 +96,6 @@ pub struct CoworkerParams {
     /// Task timeout in ms.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
-    /// Pre-dispatch git baseline for the completion receipt (populated by
-    /// `handle_coworker` before the worker spawns; not client input).
-    #[serde(default, skip)]
-    pub(crate) baseline: Option<receipt::Baseline>,
 }
 
 /// Input schema for the `task` tool.
@@ -284,11 +273,12 @@ pub async fn live_slots_text(
     format_slots(active, cwnd, cap.max(1))
 }
 
-/// Batch HTTP long-poll wait command for `ids` (all must finish).
+/// Batch HTTP long-poll wait command for `ids` (wakes on the first terminal
+/// task and returns `next_wait_url` for the rest).
 pub fn batch_wait_command(status_port: u16, ids: &[String]) -> String {
     let curl = if cfg!(windows) { "curl.exe" } else { "curl" };
     format!(
-        "{curl} -fsS --max-time 3600 --retry 10 --retry-delay 2 --retry-connrefused --retry-all-errors --keepalive-time 30 http://127.0.0.1:{status_port}/tasks/wait?ids={}&mode=all&timeout_s=3600",
+        "{curl} -fsS --max-time 3600 --retry 10 --retry-delay 2 --retry-connrefused --retry-all-errors --keepalive-time 30 http://127.0.0.1:{status_port}/tasks/wait?ids={}&mode=any&timeout_s=3600",
         ids.join(",")
     )
 }
@@ -344,18 +334,17 @@ fn format_task_list_with_slots(
     terminal.sort_by_key(|t| std::cmp::Reverse(recency(t)));
 
     let mut out = String::from(
-        "Status | ID | Created (UTC) | read_only | last_prompt_tokens | queue_reason\n---|---|---|---|---|---|---\n",
+        "Status | ID | Created (UTC) | last_prompt_tokens | queue_reason\n---|---|---|---|---\n",
     );
     if let Some(slots) = slots {
         out.push_str(&format!("{slots}\n"));
     }
     let push_row = |t: &crate::task::registry::TaskRecord, out: &mut String| {
         out.push_str(&format!(
-            "{} | {} | {} | {} | {} | {}\n",
+            "{} | {} | {} | {} | {}\n",
             t.status,
             t.id,
             crate::telemetry::iso_from_ms(t.created_at),
-            t.read_only,
             t.last_prompt_tokens
                 .map_or_else(|| "-".to_string(), |v| v.to_string()),
             t.queue_reason.as_deref().unwrap_or("-")
@@ -474,6 +463,35 @@ impl CastorMcpServer {
         crate::config::load_with(|key| std::env::var(key).ok())
     }
 
+    /// Reject the removed legacy `read_only` dispatch field explicitly instead
+    /// of silently accepting it as an unknown JSON key.
+    fn reject_legacy_coworker_fields(v: &Value) -> Result<(), String> {
+        let Some(obj) = v.as_object() else {
+            return Ok(());
+        };
+        if obj.contains_key("read_only") {
+            return Err(
+                "Error: 'read_only' is no longer supported; removal of read-only dispatch mode \
+                 means this field must be omitted."
+                    .to_string(),
+            );
+        }
+        if let Some(tasks) = obj.get("tasks").and_then(Value::as_array) {
+            for (i, item) in tasks.iter().enumerate() {
+                if item
+                    .as_object()
+                    .is_some_and(|task| task.contains_key("read_only"))
+                {
+                    return Err(format!(
+                        "Error: tasks[{i}]: 'read_only' is no longer supported; removal of \
+                         read-only dispatch mode means this field must be omitted."
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Parse and validate the `coworker` tool's JSON arguments: single-task
     /// (`prompt`/`cwd`) or batch (`tasks`, 1..=8). Normalizes batch items
     /// (cwd fallback + validation, reasoning-tier validation, timeout
@@ -482,6 +500,7 @@ impl CastorMcpServer {
         let Some(v) = args else {
             return Err("Missing arguments for coworker tool".into());
         };
+        Self::reject_legacy_coworker_fields(&v)?;
         let mut params: CoworkerParams =
             serde_json::from_value(v).map_err(|e| format!("Invalid coworker arguments: {e}"))?;
         if let Some(tasks) = &mut params.tasks {
@@ -513,7 +532,6 @@ impl CastorMcpServer {
                 };
                 validate_cwd_dir(cwd.trim())?;
                 item.cwd = Some(cwd);
-                item.read_only = item.read_only || params.read_only;
             }
             return Ok(params);
         }
@@ -535,36 +553,6 @@ impl CastorMcpServer {
             params.timeout_ms = Some(clamp_timeout_ms(ms));
         }
         Ok(params)
-    }
-
-    /// Compose the Ground-Truth Receipt for a completed task: sanitized
-    /// final text, the `## Workspace Diff` section (only when workspace
-    /// files changed), and the `## Commands Executed` ledger (only when
-    /// commands ran), shared with the HTTP long-poll wait response.
-    async fn format_receipt_text(
-        state: &StateDir,
-        params: &CoworkerParams,
-        cwd: &str,
-        session_id: &str,
-        final_text: &str,
-    ) -> String {
-        let baseline = params.baseline.clone().unwrap_or_default();
-        let diff = tokio::task::spawn_blocking({
-            let cwd = PathBuf::from(cwd);
-            move || receipt::build_workspace_diff_section(&cwd, &baseline)
-        })
-        .await
-        .unwrap_or_default();
-        let commands = tokio::task::spawn_blocking({
-            let state = state.clone();
-            let session_id = session_id.to_string();
-            let test_command = params.test_command.clone();
-            move || receipt::collect_commands(&state, &session_id, test_command.as_deref())
-        })
-        .await
-        .unwrap_or_default();
-        let commands = receipt::format_commands_section(&commands);
-        receipt::format_completion(final_text, &diff, &commands)
     }
 
     async fn handle_coworker(&self, args: Option<Value>) -> CallToolResult {
@@ -599,7 +587,6 @@ impl CastorMcpServer {
             skills: Option<Vec<String>>,
             test_command: Option<String>,
             timeout_ms: Option<u64>,
-            read_only: bool,
         }
         let rows: Vec<Row> = match &params.tasks {
             Some(tasks) => tasks
@@ -613,7 +600,6 @@ impl CastorMcpServer {
                     skills: item.skills.clone(),
                     test_command: item.test_command.clone(),
                     timeout_ms: item.timeout_ms,
-                    read_only: item.read_only,
                 })
                 .collect(),
             None => vec![Row {
@@ -625,7 +611,6 @@ impl CastorMcpServer {
                 skills: params.skills.clone(),
                 test_command: params.test_command.clone(),
                 timeout_ms: params.timeout_ms,
-                read_only: params.read_only,
             }],
         };
 
@@ -658,20 +643,17 @@ impl CastorMcpServer {
                 skills: row.skills,
                 test_command: row.test_command,
                 timeout_ms: row.timeout_ms,
-                read_only: row.read_only,
                 overrides: Default::default(),
             };
             // Spawn-and-detach immediately: no blocking wait on the worker.
             let _child = worker::spawn_in_process_worker(spec, baseline.clone());
             let pid = std::process::id();
             let scope = crate::platform::host_scope().to_string();
-            let read_only = row.read_only;
             let _ = registry
                 .update(&task_id, |r| {
                     r.pid = Some(pid);
                     r.pid_scope = Some(scope.clone());
                     r.baseline = Some(baseline.clone());
-                    r.read_only = read_only;
                 })
                 .await;
             dispatched.push((task_id, session_id));
@@ -1218,10 +1200,9 @@ async fn status_text_with_slots(
     slots: Option<&str>,
 ) -> String {
     let header = format!(
-        "[task] id={} status={} read_only={} last_prompt_tokens={} queue_reason={}",
+        "[task] id={} status={} last_prompt_tokens={} queue_reason={}",
         rec.id,
         rec.status,
-        rec.read_only,
         rec.last_prompt_tokens
             .map_or_else(|| "-".to_string(), |v| v.to_string()),
         rec.queue_reason.as_deref().unwrap_or("-")
@@ -1236,30 +1217,10 @@ async fn status_text_with_slots(
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| rec.reason.as_deref().unwrap_or("Task completed."));
-            // Single receipt-rendering path: same baseline, diff, and
-            // command-ledger rendering as the sync completion and `wait`.
-            let baseline = rec.baseline.clone().unwrap_or_default();
-            let params = CoworkerParams {
-                prompt: Some(rec.prompt.clone()),
-                cwd: Some(rec.cwd.clone()),
-                tasks: None,
-                read_only: rec.read_only,
-                session_id: Some(rec.session_id.clone()),
-                reasoning_effort: None,
-                extensions: None,
-                skills: None,
-                test_command: None,
-                timeout_ms: None,
-                baseline: Some(baseline),
-            };
-            let text = CastorMcpServer::format_receipt_text(
-                state,
-                &params,
-                &rec.cwd,
-                &rec.session_id,
-                body,
-            )
-            .await;
+            // Single receipt-rendering path: the receipt persisted on the
+            // record at completion (never recomputed from the live workspace
+            // or ledger), matching the worker's completion receipt.
+            let text = receipt::format_record_receipt(rec, body);
             let mut out = format!("{header}\n{text}");
             if let Some(slots) = slots {
                 out.push_str(&format!("\n{slots}"));
@@ -1268,6 +1229,14 @@ async fn status_text_with_slots(
         }
         TaskStatus::Failed | TaskStatus::RejectedDecomposition => {
             let mut out = format!("{header}\nReason: {}", rec.reason.as_deref().unwrap_or("Unknown failure."));
+            if let Some(output) = rec
+                .output
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                out.push_str("\n\n");
+                out.push_str(&receipt::format_record_receipt(rec, output));
+            }
             if let Some(slots) = slots {
                 out.push_str(&format!("\n{slots}"));
             }
@@ -1461,11 +1430,11 @@ mod tests {
             heartbeat: 0,
             last_prompt_tokens: None,
             queue_reason: None,
-            read_only: false,
             created_at: 0,
             started_at: None,
             ended_at: None,
             baseline: None,
+            receipt: None,
         };
         // `status_text` only touches the record for terminal statuses; a
         // throwaway state dir is never read.
@@ -1486,6 +1455,44 @@ mod tests {
         no_output.output = None;
         let text2 = status_text_with_slots(&state, 18021, &no_output, None).await;
         assert!(text2.contains("short reason"), "got: {text2}");
+    }
+
+    #[tokio::test]
+    async fn status_text_sanitizes_failed_and_rejected_output() {
+        use crate::task::registry::TaskStatus;
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::state::StateDir::new(dir.path());
+        for status in [TaskStatus::Failed, TaskStatus::RejectedDecomposition] {
+            let rec = crate::task::registry::TaskRecord {
+                id: "task_sanitize".into(),
+                status,
+                reason: Some("boom".into()),
+                output: Some(
+                    "visible report\n<thinking>secret plans</thinking>\nstill visible \
+                     <reasoning>hidden</reasoning>"
+                        .into(),
+                ),
+                prompt: "p".into(),
+                cwd: dir.path().to_string_lossy().into_owned(),
+                session_id: "s".into(),
+                pid: None,
+                pid_scope: None,
+                heartbeat: 0,
+                last_prompt_tokens: None,
+                queue_reason: None,
+                created_at: 0,
+                started_at: None,
+                ended_at: None,
+                baseline: None,
+                receipt: None,
+            };
+            let text = status_text_with_slots(&state, 18021, &rec, None).await;
+            assert!(text.contains("visible report"), "{text}");
+            assert!(text.contains("still visible"), "{text}");
+            assert!(!text.contains("secret plans"), "{text}");
+            assert!(!text.contains("hidden"), "{text}");
+            assert!(!text.contains("<thinking>"), "{text}");
+        }
     }
 
     #[test]
@@ -1639,11 +1646,11 @@ mod tests {
             heartbeat: 0,
             last_prompt_tokens: None,
             queue_reason: None,
-            read_only: false,
             created_at,
             started_at: None,
             ended_at: None,
             baseline: None,
+            receipt: None,
         }
     }
 
@@ -1680,6 +1687,16 @@ mod tests {
 
         // Default window: both active tasks + the 10 newest terminal tasks.
         let out = format_task_list_with_slots(&tasks, TASK_LIST_LIMIT_DEFAULT, None);
+        // Header, separator, and rows all have exactly 5 columns.
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines[0].split(" | ").count(), 5, "{}", lines[0]);
+        assert_eq!(lines[1], "---|---|---|---|---");
+        assert_eq!(
+            lines[1].split('|').count(),
+            5,
+            "separator must have 5 columns"
+        );
+        assert_eq!(lines[2].split(" | ").count(), 5, "{}", lines[2]);
         let rows: Vec<&str> = out.lines().skip(2).take(12).collect();
         assert_eq!(rows.len(), 12, "expected 12 task rows, got: {out}");
         assert!(
@@ -1870,7 +1887,10 @@ mod tests {
         // when `tasks` is non-empty); the batch field must be present.
         let props = schema.get("properties").expect("coworker properties");
         assert!(props.get("tasks").is_some(), "coworker schema must expose `tasks`");
-        assert!(props.get("read_only").is_some(), "coworker schema must expose `read_only`");
+        assert!(
+            props.get("read_only").is_none(),
+            "coworker schema must not expose `read_only`"
+        );
         assert!(
             required.as_ref().is_none_or(|r| !r.contains(&"prompt") && !r.contains(&"cwd")),
             "prompt/cwd must be schema-optional for batch mode, got {required:?}"
@@ -1951,12 +1971,12 @@ mod tests {
             heartbeat: 0,
             last_prompt_tokens: None,
             queue_reason: None,
-            read_only: false,
             pid_scope: None,
             created_at: 0,
             started_at: Some(0),
             ended_at: None,
             baseline: None,
+            receipt: None,
         };
 
         let line = format_live_turn_status(&state, &rec).expect("live status line");
@@ -2113,19 +2133,17 @@ mod tests {
     }
 
     #[test]
-    fn parse_coworker_args_batch_and_read_only() {
+    fn parse_coworker_args_batch() {
         let dir = std::env::temp_dir().to_string_lossy().into_owned();
-        // Batch without top-level prompt/cwd: item cwd used, read_only inherited.
+        // Batch without top-level prompt/cwd: item cwd used, timeout clamped.
         let params = CastorMcpServer::parse_coworker_args(Some(json!({
             "tasks": [
-                {"prompt": "inspect a", "cwd": dir, "read_only": true},
+                {"prompt": "inspect a", "cwd": dir},
                 {"prompt": "inspect b", "cwd": dir, "timeout_ms": 1}
-            ],
-            "read_only": true
+            ]
         }))).expect("batch must parse");
         let tasks = params.tasks.as_ref().unwrap();
         assert_eq!(tasks.len(), 2);
-        assert!(tasks[0].read_only && tasks[1].read_only, "top-level read_only must propagate");
         assert_eq!(tasks[1].timeout_ms, Some(TIMEOUT_MS_MIN));
         // Item cwd falls back to top-level cwd.
         let params = CastorMcpServer::parse_coworker_args(Some(json!({
@@ -2149,9 +2167,71 @@ mod tests {
         assert!(err.contains("'prompt' is required"), "{err}");
         let err = CastorMcpServer::parse_coworker_args(Some(json!({"prompt": "x"}))).unwrap_err();
         assert!(err.contains("'cwd' is required"), "{err}");
-        // Single dispatch read_only defaults false and parses.
-        let params = CastorMcpServer::parse_coworker_args(Some(json!({"prompt": "x", "cwd": dir}))).unwrap();
-        assert!(!params.read_only);
+        // Single dispatch parses.
+        let params = CastorMcpServer::parse_coworker_args(Some(json!({"prompt": "x", "cwd": dir})))
+            .unwrap();
+        assert_eq!(params.prompt.as_deref(), Some("x"));
+    }
+
+    #[test]
+    fn parse_coworker_args_rejects_legacy_read_only() {
+        let dir = std::env::temp_dir().to_string_lossy().into_owned();
+        // Single dispatch: `read_only` is rejected for any value.
+        for value in [json!(true), json!(false), json!("yes")] {
+            let err = CastorMcpServer::parse_coworker_args(Some(json!({
+                "prompt": "x",
+                "cwd": dir,
+                "read_only": value,
+            })))
+            .unwrap_err();
+            assert!(err.contains("read_only"), "{err}");
+            assert!(err.contains("no longer supported"), "{err}");
+        }
+        // Batch top-level `read_only` is rejected.
+        let err = CastorMcpServer::parse_coworker_args(Some(json!({
+            "tasks": [{"prompt": "x", "cwd": dir}],
+            "read_only": true,
+        })))
+        .unwrap_err();
+        assert!(err.contains("read_only"), "{err}");
+        assert!(err.contains("no longer supported"), "{err}");
+        // Batch item `read_only` is rejected and names the offending index.
+        let err = CastorMcpServer::parse_coworker_args(Some(json!({
+            "tasks": [
+                {"prompt": "x", "cwd": dir},
+                {"prompt": "y", "cwd": dir, "read_only": true},
+            ],
+        })))
+        .unwrap_err();
+        assert!(err.contains("tasks[1]"), "{err}");
+        assert!(err.contains("read_only"), "{err}");
+        assert!(err.contains("no longer supported"), "{err}");
+
+        // All other optional parameters still parse.
+        let params = CastorMcpServer::parse_coworker_args(Some(json!({
+            "prompt": "x",
+            "cwd": dir,
+            "session_id": "sess_ok",
+            "reasoning_effort": "low",
+            "timeout_ms": 1,
+            "extensions": ["ext"],
+            "skills": ["skill"],
+            "test_command": "cargo test",
+        })))
+        .expect("valid dispatch must still parse");
+        assert_eq!(params.session_id.as_deref(), Some("sess_ok"));
+        assert_eq!(params.reasoning_effort.as_deref(), Some("low"));
+        assert_eq!(params.test_command.as_deref(), Some("cargo test"));
+        assert_eq!(params.timeout_ms, Some(TIMEOUT_MS_MIN));
+        let batch = CastorMcpServer::parse_coworker_args(Some(json!({
+            "cwd": dir,
+            "tasks": [{"prompt": "x", "session_id": "s1"}],
+        })))
+        .expect("valid batch must still parse");
+        assert_eq!(
+            batch.tasks.unwrap()[0].session_id.as_deref(),
+            Some("s1")
+        );
     }
 
     #[test]
@@ -2169,7 +2249,7 @@ mod tests {
             18021,
         );
         assert!(ack.contains("tasks=task_a:sess_a,task_b:sess_b"), "{ack}");
-        assert!(ack.contains("/tasks/wait?ids=task_a,task_b&mode=all&timeout_s=3600"), "{ack}");
+        assert!(ack.contains("/tasks/wait?ids=task_a,task_b&mode=any&timeout_s=3600"), "{ack}");
         assert!(!ack.contains("/task/task_a/wait"), "batch must use /tasks/wait only: {ack}");
         assert_eq!(batch_wait_command(9000, &["x".into(), "y".into()]).matches("/tasks/wait").count(), 1);
     }
@@ -2351,11 +2431,11 @@ mod tests {
             heartbeat: 0,
             last_prompt_tokens: None,
             queue_reason: None,
-            read_only: false,
             created_at: crate::platform::now_epoch_ms(),
             started_at: None,
             ended_at: None,
             baseline: None,
+            receipt: None,
         };
         let text = status_text_with_slots(&state, 18021, &rec, None).await;
         assert!(text.contains("status=queued"), "{text}");
@@ -2397,11 +2477,11 @@ mod tests {
             heartbeat: 0,
             last_prompt_tokens: None,
             queue_reason: None,
-            read_only: false,
             created_at: crate::platform::now_epoch_ms(),
             started_at: Some(crate::platform::now_epoch_ms()),
             ended_at: None,
             baseline: None,
+            receipt: None,
         };
 
         let sess = state.sessions().join("sess_tail");
@@ -2458,11 +2538,11 @@ mod tests {
             heartbeat: 0,
             last_prompt_tokens: None,
             queue_reason: None,
-            read_only: false,
             created_at: crate::platform::now_epoch_ms(),
             started_at: Some(crate::platform::now_epoch_ms()),
             ended_at: None,
             baseline: None,
+            receipt: None,
         };
         let sess = state.sessions().join("sess_zst");
         std::fs::create_dir_all(&sess).unwrap();
@@ -2519,11 +2599,11 @@ mod tests {
             heartbeat: 0,
             last_prompt_tokens: None,
             queue_reason: None,
-            read_only: false,
             created_at: crate::platform::now_epoch_ms(),
             started_at: Some(crate::platform::now_epoch_ms()),
             ended_at: None,
             baseline: None,
+            receipt: None,
         };
         let sess = state.sessions().join("sess_zst_tail");
         std::fs::create_dir_all(&sess).unwrap();
@@ -2588,11 +2668,11 @@ mod tests {
             heartbeat: 0,
             last_prompt_tokens: None,
             queue_reason: None,
-            read_only: false,
             created_at: crate::platform::now_epoch_ms(),
             started_at: Some(crate::platform::now_epoch_ms()),
             ended_at: None,
             baseline: None,
+            receipt: None,
         };
         let sess = state.sessions().join("sess_tr");
         std::fs::create_dir_all(&sess).unwrap();
@@ -2662,11 +2742,11 @@ mod tests {
             heartbeat: 0,
             last_prompt_tokens: None,
             queue_reason: None,
-            read_only: false,
             created_at: crate::platform::now_epoch_ms(),
             started_at: Some(crate::platform::now_epoch_ms()),
             ended_at: None,
             baseline: None,
+            receipt: None,
         };
 
         // No ledger at all → None.
@@ -2728,11 +2808,11 @@ mod tests {
             heartbeat: 0,
             last_prompt_tokens: None,
             queue_reason: None,
-            read_only: false,
             created_at: crate::platform::now_epoch_ms(),
             started_at: None,
             ended_at: None,
             baseline: None,
+            receipt: None,
         };
 
         // Failed with a reason.
@@ -2760,7 +2840,7 @@ mod tests {
         let mut rec = base();
         rec.status = crate::task::registry::TaskStatus::Cancelled;
         let text = status_text_with_slots(&state, 18021, &rec, None).await;
-        assert!(text.contains("[task] id=task_shape status=cancelled") && text.contains("read_only=false"), "{text}");
+        assert!(text.contains("[task] id=task_shape status=cancelled"), "{text}");
 
         // Queued: the live block with the wait command.
         let rec = base();

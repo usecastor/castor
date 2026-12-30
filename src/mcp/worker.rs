@@ -20,8 +20,8 @@
 //! 2. Acquires a [`SessionLease`] and then an execution slot from the FIFO
 //!    [`TaskGate`] (sized to the live AIMD `cwnd`), recording `queue_reason`
 //!    while waiting — before any DGI or engine-canary probe.
-//! 3. Runs the DGI gatekeeper classification (bypassed for `read_only`
-//!    dispatches); a rejected dispatch fails fast with the slot released.
+//! 3. Runs the DGI gatekeeper classification; a rejected dispatch fails
+//!    fast with the slot released.
 //! 4. Transitions the task status to `Executing` in [`TaskRegistry`] and records its PID.
 //! 5. Sets up the session [`EventLogger`], indexes relevant skills, and prepares [`CompositeExecutor`].
 //! 6. Drives [`crate::runner::run_session`].
@@ -65,9 +65,6 @@ pub struct JobSpec {
     pub skills: Option<Vec<String>>,
     pub test_command: Option<String>,
     pub timeout_ms: Option<u64>,
-    /// Read-only dispatch: native tools and Code Mode `execute` are
-    /// restricted to read-only operations and DGI is bypassed.
-    pub read_only: bool,
     /// In-memory-only config overrides applied on top of the loaded config
     /// for this dispatch (never written back to user config). `None` fields
     /// keep the loaded value.
@@ -522,22 +519,53 @@ impl Drop for TerminalTransitionGuard {
         let registry = self.registry.clone();
         let task_id = self.task_id.clone();
         tokio::spawn(async move {
-            let terminal = registry
-                .get(&task_id)
-                .await
-                .map(|rec| rec.status.is_terminal())
-                .unwrap_or(true);
-            if !terminal {
-                let _ = registry
-                    .transition(
-                        &task_id,
-                        TaskStatus::Failed,
-                        Some("Worker aborted before completing the task.".to_string()),
-                    )
-                    .await;
+            let Some(rec) = registry.get(&task_id).await else {
+                return;
+            };
+            if rec.status.is_terminal() {
+                return;
             }
+            let logger = EventLogger::new(registry.state_dir(), &rec.session_id);
+            fail_task_with_final_event(
+                &registry,
+                &logger,
+                &task_id,
+                "Worker aborted before completing the task.",
+            )
+            .await;
         });
     }
+}
+
+/// Build a `final` ledger event carrying the dispatching task id.
+fn final_event(task_id: &str, status: &str, reason: &str) -> serde_json::Value {
+    json!({
+        "type": "final",
+        "taskId": task_id,
+        "status": status,
+        "reason": reason,
+    })
+}
+
+/// Transition a non-terminal task to `failed` and append a `taskId`-bearing
+/// `final` event recording the resulting status. When the record is already
+/// terminal (for example cancelled while queued), the terminal status is
+/// preserved and reported verbatim.
+async fn fail_task_with_final_event(
+    registry: &TaskRegistry,
+    logger: &EventLogger,
+    task_id: &str,
+    reason: &str,
+) {
+    let status = match registry
+        .transition(task_id, TaskStatus::Failed, Some(reason.to_string()))
+        .await
+    {
+        Ok(rec) => rec.status,
+        Err(crate::task::registry::RegistryError::AlreadyTerminal { status, .. }) => status,
+        Err(_) => TaskStatus::Failed,
+    };
+    let _ = logger.append(final_event(task_id, &status.to_string(), reason));
 }
 
 /// Execute a job specification as an in-process worker task. The caller must
@@ -584,7 +612,18 @@ pub fn spawn_in_process_worker(
 /// runs inside the MCP server, so there is no spawner-supplied context).
 pub async fn run_job(spec: &JobSpec, baseline: &receipt::Baseline) -> Result<String, String> {
     let job_start = std::time::Instant::now();
-    let loaded = crate::config::load().map_err(|e| format!("Config error: {e}"))?;
+    let loaded = match crate::config::load() {
+        Ok(loaded) => loaded,
+        Err(e) => {
+            let err_msg = format!("Config error: {e}");
+            let (state_dir, _) = crate::config::resolve_state_dir();
+            let state = StateDir::new(state_dir);
+            let registry = TaskRegistry::new(&state);
+            let logger = EventLogger::new(&state, &spec.session_id);
+            fail_task_with_final_event(&registry, &logger, &spec.task_id, &err_msg).await;
+            return Err(err_msg);
+        }
+    };
     let mut config = loaded.config;
     spec.overrides.apply(&mut config);
     let state = StateDir::from_config(&config);
@@ -611,9 +650,7 @@ pub async fn run_job(spec: &JobSpec, baseline: &receipt::Baseline) -> Result<Str
     let acquired = match acquire_slot(&state, spec, config.max_concurrent_tasks as usize).await {
         Ok(acquired) => acquired,
         Err(e) => {
-            let _ = registry
-                .transition(&spec.task_id, TaskStatus::Failed, Some(e.clone()))
-                .await;
+            fail_task_with_final_event(&registry, &boot_logger, &spec.task_id, &e).await;
             return Err(e);
         }
     };
@@ -644,6 +681,12 @@ pub async fn run_job(spec: &JobSpec, baseline: &receipt::Baseline) -> Result<Str
                     ));
                     let err_msg =
                         format!("Engine auto-boot failed: {e}; wedge heal failed: {heal_err}");
+                    let _ = boot_logger.append(json!({
+                        "type": "final",
+                        "taskId": spec.task_id,
+                        "status": "failed",
+                        "reason": err_msg,
+                    }));
                     let _ = registry
                         .transition(&spec.task_id, TaskStatus::Failed, Some(err_msg.clone()))
                         .await;
@@ -653,6 +696,12 @@ pub async fn run_job(spec: &JobSpec, baseline: &receipt::Baseline) -> Result<Str
         } else {
             let _ = boot_logger.append(dispatch_boot_event(&boot, &spec.session_id, &spec.task_id));
             let err_msg = format!("Engine auto-boot failed: {e}");
+            let _ = boot_logger.append(json!({
+                "type": "final",
+                "taskId": spec.task_id,
+                "status": "failed",
+                "reason": err_msg,
+            }));
             let _ = registry
                 .transition(&spec.task_id, TaskStatus::Failed, Some(err_msg.clone()))
                 .await;
@@ -679,6 +728,12 @@ pub async fn run_job(spec: &JobSpec, baseline: &receipt::Baseline) -> Result<Str
         Ok(eng) => Arc::new(eng),
         Err(e) => {
             let err_msg = e.to_string();
+            let _ = boot_logger.append(json!({
+                "type": "final",
+                "taskId": spec.task_id,
+                "status": "failed",
+                "reason": err_msg,
+            }));
             let _ = registry
                 .transition(&spec.task_id, TaskStatus::Failed, Some(err_msg.clone()))
                 .await;
@@ -766,13 +821,19 @@ pub async fn run_job_with_engine(
     // first (the `run_job` path acquired it before the canary instead), then
     // run the core. The terminal guard only guards the acquisition itself;
     // the core installs its own guard for the session phases.
-    let _guard = TerminalTransitionGuard::new(
+    let mut terminal_guard = TerminalTransitionGuard::new(
         TaskRegistry::new(state),
         spec.task_id.clone(),
     );
     let acquired = match acquire_slot(state, spec, config.max_concurrent_tasks as usize).await {
         Ok(acquired) => acquired,
-        Err(e) => return Err(e),
+        Err(e) => {
+            let registry = TaskRegistry::new(state);
+            let logger = EventLogger::new(state, &spec.session_id);
+            fail_task_with_final_event(&registry, &logger, &spec.task_id, &e).await;
+            terminal_guard.write();
+            return Err(e);
+        }
     };
     run_job_with_engine_core(
         spec,
@@ -786,8 +847,8 @@ pub async fn run_job_with_engine(
     .await
 }
 
-/// Core runner with the slot already acquired. Steps: DGI (bypassed for
-/// `read_only`), prompt build, Executing stamp, executor, session.
+/// Core runner with the slot already acquired. Steps: DGI, prompt build,
+/// Executing stamp, executor, session.
 pub async fn run_job_with_engine_core(
     spec: &JobSpec,
     state: &StateDir,
@@ -817,7 +878,7 @@ pub async fn run_job_with_engine_core(
     //    rejected or failed probe fails fast with the unadulterated error
     //    (no heuristic fallback), and an admitted dispatch proceeds with the
     //    raw prompt — the DGI injects no advisory text into the worker
-    //    prompt. `read_only` dispatches bypass DGI deterministically.
+    //    prompt.
     //    The EventLogger is created BEFORE the gate so rejected dispatches
     //    and probe errors also land a `dgi` event in the session ledger —
     //    the ledger must explain every terminal state, including gate
@@ -825,7 +886,7 @@ pub async fn run_job_with_engine_core(
     let logger = EventLogger::new(state, &spec.session_id);
     let mut dgi_telemetry: Option<crate::mcp::dgi::DgiEvaluation> = None;
     let dgi_start = std::time::Instant::now();
-    if !spec.read_only && config.dgi_enabled && config.base_url.is_some() {
+    if config.dgi_enabled && config.base_url.is_some() {
         // The DGI cache key, warm-bypass check, and probe all pin the
         // *effective* serving model: the pinned config model when set, else
         // the live engine profile's model id.
@@ -856,6 +917,12 @@ pub async fn run_job_with_engine_core(
                     "error": err_msg,
                 }));
                 if !config.dgi_fail_open {
+                    let _ = logger.append(json!({
+                        "type": "final",
+                        "taskId": spec.task_id,
+                        "status": "failed",
+                        "reason": err_msg,
+                    }));
                     let _ = registry
                         .transition(&spec.task_id, TaskStatus::Failed, Some(err_msg.clone()))
                         .await;
@@ -918,6 +985,12 @@ pub async fn run_job_with_engine_core(
                                 "source": "probe_error",
                                 "error": err,
                             }));
+                            let _ = logger.append(json!({
+                                "type": "final",
+                                "taskId": spec.task_id,
+                                "status": "failed",
+                                "reason": err_msg,
+                            }));
                             let _ = registry
                                 .transition(
                                     &spec.task_id,
@@ -952,6 +1025,12 @@ pub async fn run_job_with_engine_core(
                 "reject_margin": config.dgi_reject_margin,
                 "source": dgi.source,
             }));
+            let _ = logger.append(json!({
+                "type": "final",
+                "taskId": spec.task_id,
+                "status": "rejected_decomposition",
+                "reason": reject_msg,
+            }));
             let _ = registry
                 .transition(
                     &spec.task_id,
@@ -980,6 +1059,10 @@ pub async fn run_job_with_engine_core(
     // `sandbox_extra_write_paths`.
     let workspace_root =
         dunce::canonicalize(&host_raw_path).unwrap_or_else(|_| host_raw_path.clone());
+
+    // Dispatch setup: ensure `<workspace>/.scratch` exists with its
+    // self-ignoring `.gitignore` and prune stale Castor-owned scratch entries.
+    runner::skeleton::prepare_scratch(&workspace_root);
 
     // Discover and index skills (the highest-churn part of the prefix).
     let skill_dirs = [
@@ -1081,16 +1164,18 @@ pub async fn run_job_with_engine_core(
                     r.started_at = Some(now);
                     r.heartbeat = now;
                     r.queue_reason = None;
-                    r.read_only = spec.read_only;
                 }
             })
             .await
             .map(|r| r.status == TaskStatus::Cancelled)
             .unwrap_or(false);
         if cancelled {
+            let reason = "Task was cancelled before the worker started.";
+            let _ = logger.append(final_event(&spec.task_id, "cancelled", reason));
+            terminal_guard.write();
             guard.release();
             let _ = gate.reap_slots();
-            return Err("Task was cancelled before the worker started.".to_string());
+            return Err(reason.to_string());
         }
     }
 
@@ -1184,7 +1269,6 @@ pub async fn run_job_with_engine_core(
             // is a no-op relative to the prior behavior.
             exec.with_cwd(host_raw_path.clone())
                 .with_web_search_timeout(config.web_search_timeout_secs)
-                .with_read_only(spec.read_only)
         }
         Err(e) => {
             let err_msg = format!("failed to initialize executor: {e}");
@@ -1194,6 +1278,7 @@ pub async fn run_job_with_engine_core(
             // error exit.
             let _ = logger.append(json!({
                 "type": "final",
+                "taskId": spec.task_id,
                 "status": "failed",
                 "reason": err_msg.clone(),
             }));
@@ -1210,10 +1295,10 @@ pub async fn run_job_with_engine_core(
 
     let tools = executor.tool_schemas();
 
-    // Terminal artifacts (the reasoning-ceiling salvage report) are persisted
-    // under the state dir's `.scratch/`. The per-session reasoning-effort
-    // tier (validated at dispatch) is threaded into the runner so every
-    // engine call in the session carries it.
+    // Terminal artifacts (the reasoning-ceiling salvage report) and spilled
+    // tool outputs live under the workspace root's `.scratch/`. The
+    // per-session reasoning-effort tier (validated at dispatch) is threaded
+    // into the runner so every engine call in the session carries it.
     let mut options = runner::SessionOptions::with_state(state.clone())
         .with_reasoning_tags(
             config.reasoning_open_tag.clone(),
@@ -1273,6 +1358,7 @@ pub async fn run_job_with_engine_core(
                 );
                 let _ = logger.append(json!({
                     "type": "final",
+                    "taskId": spec.task_id,
                     "status": "failed",
                     "reason": reason.clone(),
                 }));
@@ -1309,21 +1395,13 @@ pub async fn run_job_with_engine_core(
             let terminal_status = if session_res.status == "completed" {
                 TaskStatus::Completed
             } else if session_res.status == "reasoning_budget_exhausted" {
-                let salvage_path = state
-                    .root()
-                    .join(".scratch")
-                    .join(format!("salvage_{}.md", spec.session_id));
                 let ws_salvage_path = workspace_root
                     .join(".scratch")
                     .join(format!("salvage_{}.md", spec.session_id));
-                let has_salvage = (salvage_path.exists()
-                    && std::fs::metadata(&salvage_path)
+                let has_salvage = ws_salvage_path.exists()
+                    && std::fs::metadata(&ws_salvage_path)
                         .map(|m| m.len() > 0)
-                        .unwrap_or(false))
-                    || (ws_salvage_path.exists()
-                        && std::fs::metadata(&ws_salvage_path)
-                            .map(|m| m.len() > 0)
-                            .unwrap_or(false));
+                        .unwrap_or(false);
                 if has_salvage {
                     TaskStatus::CompletedWithSalvage
                 } else {
@@ -1338,17 +1416,51 @@ pub async fn run_job_with_engine_core(
                 } else {
                     session_res.final_text.clone()
                 };
+            // Ground-Truth Receipt: workspace diff (only when files changed)
+            // + executed-command ledger, rendered once here with the
+            // dispatch `test_command` and persisted on the record so every
+            // async reader gets the exact completion receipt and historical
+            // results stay immutable after later workspace changes.
+            let task_receipt = {
+                let state_for_diff = state.clone();
+                let cwd = spec.cwd.clone();
+                let session_id = spec.session_id.clone();
+                let test_command = spec.test_command.clone();
+                let baseline = baseline.clone();
+                tokio::task::spawn_blocking(move || {
+                    receipt::build_task_receipt(
+                        &state_for_diff,
+                        std::path::Path::new(&cwd),
+                        &session_id,
+                        &baseline,
+                        test_command.as_deref(),
+                    )
+                })
+                .await
+                .unwrap_or_default()
+            };
+            let receipt_text = receipt::format_completion(
+                &session_res.final_text,
+                &task_receipt.diff,
+                &task_receipt.commands,
+            );
             // Persist the worker's full final report alongside the short
-            // reason line: async `wait`/`status` readers get the complete
-            // response even when the model wrote outside a structured
-            // summary field.
+            // reason line and the rendered receipt sections: async
+            // `wait`/`status` readers get the complete response even when the
+            // model wrote outside a structured summary field.
             let output = if session_res.final_text.is_empty() {
                 None
             } else {
                 Some(session_res.final_text.clone())
             };
             let _ = registry
-                .transition_with_output(&spec.task_id, terminal_status, Some(reason), output)
+                .transition_with_output_and_receipt(
+                    &spec.task_id,
+                    terminal_status,
+                    Some(reason),
+                    output,
+                    Some(task_receipt),
+                )
                 .await;
             // AIMD completion hook: clean completions may additively
             // increase `cwnd` when KV pressure is low (cached ratio is not
@@ -1364,34 +1476,6 @@ pub async fn run_job_with_engine_core(
             // The RAII guard releases the slot on scope exit; sweep any
             // other stale slot this worker left behind.
             let _ = gate.reap_slots();
-            // Ground-Truth Receipt: workspace diff (only when files changed)
-            // + executed-command ledger, appended to the final text.
-            let receipt_text = {
-                let state_for_diff = state.clone();
-                let cwd = spec.cwd.clone();
-                let session_id = spec.session_id.clone();
-                let test_command = spec.test_command.clone();
-                let baseline = baseline.clone();
-                let final_text = session_res.final_text.clone();
-                tokio::task::spawn_blocking(move || {
-                    let diff = receipt::build_workspace_diff_section(
-                        std::path::Path::new(&cwd),
-                        &baseline,
-                    );
-                    let commands = receipt::collect_commands(
-                        &state_for_diff,
-                        &session_id,
-                        test_command.as_deref(),
-                    );
-                    receipt::format_completion(
-                        &final_text,
-                        &diff,
-                        &receipt::format_commands_section(&commands),
-                    )
-                })
-                .await
-                .unwrap_or(session_res.final_text.clone())
-            };
             // Refresh `telemetry/stats.json` from the final session ledger so
             // the stats file stays current after every completed or failed
             // session (best-effort: a write failure never breaks the worker).
@@ -1409,11 +1493,7 @@ pub async fn run_job_with_engine_core(
             // `final` / `failed` event here — the event ledger must never end
             // without a terminal event. Written before `derive_stats` so the
             // stats rollup sees it.
-            let _ = logger.append(json!({
-                "type": "final",
-                "status": "failed",
-                "reason": err_msg.clone(),
-            }));
+            let _ = logger.append(final_event(&spec.task_id, "failed", &err_msg));
             let _ = registry
                 .transition(&spec.task_id, TaskStatus::Failed, Some(err_msg.clone()))
                 .await;
@@ -1649,7 +1729,6 @@ mod tests {
             skills: None,
             test_command: None,
             timeout_ms: None,
-            read_only: false,
             overrides: Default::default(),
         };
 
@@ -1701,6 +1780,255 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A completed worker persists its rendered receipt on the record. All
+    /// async readers render that exact receipt and later workspace edits do
+    /// not mutate it.
+    #[tokio::test]
+    async fn run_job_persists_completion_receipt_immutably() {
+        let (state, dir, _guard) = tmp_state();
+        let registry = TaskRegistry::new(&state);
+        let workspace = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(workspace.path())
+                .args(args)
+                .output()
+                .expect("git available");
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "t@t"]);
+        git(&["config", "user.name", "t"]);
+        std::fs::write(workspace.path().join("base.txt"), "base\n").unwrap();
+        git(&["add", "base.txt"]);
+        git(&["commit", "-qm", "init"]);
+        let baseline = receipt::Baseline::capture(workspace.path());
+        std::fs::write(workspace.path().join("base.txt"), "task edit\n").unwrap();
+
+        let task_id = registry
+            .create("receipt task", workspace.path().to_str().unwrap(), "sess_receipt")
+            .await
+            .unwrap();
+        let spec = JobSpec {
+            task_id: task_id.clone(),
+            prompt: "receipt task".into(),
+            cwd: workspace.path().to_string_lossy().into_owned(),
+            session_id: "sess_receipt".into(),
+            reasoning_effort: None,
+            extensions: None,
+            skills: None,
+            test_command: None,
+            timeout_ms: None,
+            overrides: Default::default(),
+        };
+        let engine = ScriptedEngine {
+            responses: tokio::sync::Mutex::new(VecDeque::from(vec![finish_completion(
+                "final answer",
+            )])),
+        };
+        let config = hermetic_non_dgi_config(&dir);
+        let res = run_job_with_engine(
+            &spec,
+            &state,
+            &config,
+            &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>),
+            None,
+            &baseline,
+        )
+        .await
+        .unwrap();
+        assert!(res.contains("final answer"), "{res}");
+        assert!(res.contains("## Workspace Diff"), "{res}");
+        assert!(res.contains("+task edit"), "{res}");
+
+        let rec = registry.get(&task_id).await.unwrap();
+        assert_eq!(rec.status, TaskStatus::Completed);
+        assert!(rec.receipt.is_some(), "receipt must be persisted on the record");
+        let output = rec.output.as_deref().unwrap();
+        assert_eq!(receipt::format_record_receipt(&rec, output), res);
+
+        // Later workspace edits must not leak into the persisted receipt.
+        std::fs::write(workspace.path().join("base.txt"), "later edit\n").unwrap();
+        std::fs::write(workspace.path().join("later.txt"), "later file\n").unwrap();
+        assert_eq!(receipt::format_record_receipt(&rec, output), res);
+        assert!(!res.contains("later file"));
+    }
+
+    /// Config-load failure in `run_job` still writes a `taskId`-bearing final
+    /// ledger event and flips the record to `failed`.
+    #[tokio::test]
+    async fn run_job_config_load_failure_logs_task_id_final_event() {
+        let (state, dir, _guard) = tmp_state();
+        let registry = TaskRegistry::new(&state);
+        let task_id = registry
+            .create("bad config", dir.to_str().unwrap(), "sess_bad_cfg")
+            .await
+            .unwrap();
+        std::fs::write(dir.join("config.json"), "{ not valid json").unwrap();
+
+        let _lock = state_dir_env_lock().lock().await;
+        // SAFETY: the lock serializes env mutation; no concurrent test reads
+        // the environment while the pin is held.
+        let prev = std::env::var("CASTOR_STATE_DIR").ok();
+        unsafe { std::env::set_var("CASTOR_STATE_DIR", &dir) };
+        let spec = JobSpec {
+            task_id: task_id.clone(),
+            prompt: "bad config".into(),
+            cwd: dir.to_string_lossy().into_owned(),
+            session_id: "sess_bad_cfg".into(),
+            reasoning_effort: None,
+            extensions: None,
+            skills: None,
+            test_command: None,
+            timeout_ms: None,
+            overrides: Default::default(),
+        };
+        let res = run_job(&spec, &receipt::Baseline::default()).await;
+        match prev {
+            Some(v) => unsafe { std::env::set_var("CASTOR_STATE_DIR", v) },
+            None => unsafe { std::env::remove_var("CASTOR_STATE_DIR") },
+        }
+        assert!(res.unwrap_err().contains("Config error"));
+
+        let rec = registry.get(&task_id).await.unwrap();
+        assert_eq!(rec.status, TaskStatus::Failed);
+        assert!(rec.reason.as_deref().unwrap_or("").contains("Config error"));
+        let events = EventLogger::new(&state, "sess_bad_cfg").read_all();
+        let final_ev = events
+            .iter()
+            .rev()
+            .find(|e| e["type"] == "final")
+            .expect("final event must be logged");
+        assert_eq!(final_ev["taskId"], task_id);
+        assert_eq!(final_ev["status"], "failed");
+        assert!(
+            final_ev["reason"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Config error")
+        );
+    }
+
+    /// Break the lock directory so `acquire_slot` fails deterministically.
+    fn break_locks(state: &StateDir) {
+        let _ = std::fs::remove_dir_all(state.locks());
+        std::fs::write(state.locks(), "not a directory").unwrap();
+    }
+
+    /// Acquire-slot failure in `run_job` logs a `taskId` final event and
+    /// transitions the queued record to `failed`.
+    #[tokio::test]
+    async fn run_job_acquire_slot_failure_logs_task_id_final_event() {
+        let (state, dir, _guard) = tmp_state();
+        let registry = TaskRegistry::new(&state);
+        let task_id = registry
+            .create("slot fail", dir.to_str().unwrap(), "sess_slot_fail")
+            .await
+            .unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"launch_command": null, "base_url": "http://127.0.0.1:1/v1", "dgi_enabled": false}"#,
+        )
+        .unwrap();
+        break_locks(&state);
+
+        let _lock = state_dir_env_lock().lock().await;
+        // SAFETY: the lock serializes env mutation; no concurrent test reads
+        // the environment while the pin is held.
+        let prev = std::env::var("CASTOR_STATE_DIR").ok();
+        unsafe { std::env::set_var("CASTOR_STATE_DIR", &dir) };
+        let spec = JobSpec {
+            task_id: task_id.clone(),
+            prompt: "slot fail".into(),
+            cwd: dir.to_string_lossy().into_owned(),
+            session_id: "sess_slot_fail".into(),
+            reasoning_effort: None,
+            extensions: None,
+            skills: None,
+            test_command: None,
+            timeout_ms: None,
+            overrides: Default::default(),
+        };
+        let res = run_job(&spec, &receipt::Baseline::default()).await;
+        match prev {
+            Some(v) => unsafe { std::env::set_var("CASTOR_STATE_DIR", v) },
+            None => unsafe { std::env::remove_var("CASTOR_STATE_DIR") },
+        }
+        let err = res.unwrap_err();
+        assert!(err.contains("session lease"), "{err}");
+
+        let rec = registry.get(&task_id).await.unwrap();
+        assert_eq!(rec.status, TaskStatus::Failed);
+        assert_eq!(rec.reason.as_deref(), Some(err.as_str()));
+        let events = EventLogger::new(&state, "sess_slot_fail").read_all();
+        let final_ev = events
+            .iter()
+            .rev()
+            .find(|e| e["type"] == "final")
+            .expect("final event must be logged");
+        assert_eq!(final_ev["taskId"], task_id);
+        assert_eq!(final_ev["status"], "failed");
+        assert!(final_ev["reason"].as_str().unwrap_or("").contains("session lease"));
+    }
+
+    /// Acquire-slot failure in `run_job_with_engine` logs a `taskId` final
+    /// event and transitions the queued record to `failed`.
+    #[tokio::test]
+    async fn run_job_with_engine_acquire_slot_failure_logs_task_id_final_event() {
+        let (state, dir, _guard) = tmp_state();
+        let registry = TaskRegistry::new(&state);
+        let task_id = registry
+            .create("slot fail direct", dir.to_str().unwrap(), "sess_slot_fail_direct")
+            .await
+            .unwrap();
+        break_locks(&state);
+
+        let spec = JobSpec {
+            task_id: task_id.clone(),
+            prompt: "slot fail direct".into(),
+            cwd: dir.to_string_lossy().into_owned(),
+            session_id: "sess_slot_fail_direct".into(),
+            reasoning_effort: None,
+            extensions: None,
+            skills: None,
+            test_command: None,
+            timeout_ms: None,
+            overrides: Default::default(),
+        };
+        let engine = ScriptedEngine {
+            responses: tokio::sync::Mutex::new(VecDeque::new()),
+        };
+        let config = hermetic_non_dgi_config(&dir);
+        let err = run_job_with_engine(
+            &spec,
+            &state,
+            &config,
+            &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>),
+            None,
+            &receipt::Baseline::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("session lease"), "{err}");
+
+        let rec = registry.get(&task_id).await.unwrap();
+        assert_eq!(rec.status, TaskStatus::Failed);
+        assert_eq!(rec.reason.as_deref(), Some(err.as_str()));
+        let events = EventLogger::new(&state, "sess_slot_fail_direct").read_all();
+        let final_ev = events
+            .iter()
+            .rev()
+            .find(|e| e["type"] == "final")
+            .expect("final event must be logged");
+        assert_eq!(final_ev["taskId"], task_id);
+        assert_eq!(final_ev["status"], "failed");
+    }
+
     /// Regression: a task cancelled while its worker is still booting (before
     /// the Executing stamp) must NOT be resurrected to `executing` by the
     /// worker. The worker must observe the terminal `cancelled` record, release
@@ -1734,7 +2062,6 @@ mod tests {
             skills: None,
             test_command: None,
             timeout_ms: None,
-            read_only: false,
             overrides: Default::default(),
         };
 
@@ -1795,7 +2122,6 @@ mod tests {
             skills: None,
             test_command: None,
             timeout_ms: None,
-            read_only: false,
             overrides: Default::default(),
         };
 
@@ -1857,7 +2183,6 @@ mod tests {
             skills: None,
             test_command: None,
             timeout_ms: None,
-            read_only: false,
             overrides: Default::default(),
         };
 
@@ -1916,7 +2241,6 @@ mod tests {
             skills: None,
             test_command: None,
             timeout_ms: None,
-            read_only: false,
             overrides: Default::default(),
         };
 
@@ -2026,7 +2350,6 @@ mod tests {
             skills: None,
             test_command: None,
             timeout_ms: None,
-            read_only: false,
             overrides: Default::default(),
         };
 
@@ -2132,7 +2455,6 @@ mod tests {
             skills: None,
             test_command: None,
             timeout_ms: Some(10_000),
-            read_only: false,
             overrides: Default::default(),
         };
 
@@ -2198,7 +2520,6 @@ mod tests {
             skills: None,
             test_command: None,
             timeout_ms: Some(10_000),
-            read_only: false,
             overrides: Default::default(),
         };
 
@@ -2345,7 +2666,7 @@ mod tests {
     /// The standing `Security & Authority` invariant must be present in the
     /// static (low-churn) persona block: it makes tool denials *binding*,
     /// forbids the `bash`/path bypass, and defines the escalation path to the
-    /// cloud peer / operator. This is the normative half of the denial protocol
+    /// caller or operator. This is the normative half of the denial protocol
     /// (the other half is the directive carried by each denial message).
     #[test]
     fn system_prompt_defines_binding_denial_authority() {
@@ -2361,7 +2682,7 @@ mod tests {
             "Never route around",
             "`bash`/`cat`/`cp`/`mv`/`tee`",
             "report the constraint",
-            "your cloud peer or the operator",
+            "your caller or the operator",
         ] {
             assert!(
                 prompt.contains(needle),
@@ -2399,7 +2720,6 @@ mod tests {
             skills: None,
             test_command: None,
             timeout_ms: None,
-            read_only: false,
             overrides: Default::default(),
         };
 
@@ -2481,7 +2801,6 @@ mod tests {
             skills: None,
             test_command: None,
             timeout_ms: None,
-            read_only: false,
             overrides: Default::default(),
         };
 
@@ -2544,7 +2863,6 @@ mod tests {
             skills: None,
             test_command: None,
             timeout_ms: None,
-            read_only: false,
             overrides: Default::default(),
         };
 
@@ -2649,7 +2967,6 @@ mod tests {
             skills: None,
             test_command: None,
             timeout_ms: None,
-            read_only: false,
             overrides: Default::default(),
         };
 
@@ -2711,7 +3028,6 @@ mod tests {
             skills: None,
             test_command: None,
             timeout_ms: None,
-            read_only: false,
             overrides: Default::default(),
         };
 
@@ -2754,60 +3070,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A `read_only` dispatch bypasses DGI deterministically: even with
-    /// `dgi_enabled=true` and a dead base_url, the mock engine runs and the
-    /// record carries `read_only=true`.
-    #[tokio::test]
-    async fn read_only_dispatch_bypasses_dgi() {
-        let (state, dir, _guard) = tmp_state();
-        let registry = TaskRegistry::new(&state);
-        let task_id = registry
-            .create("read only inspect", dir.to_str().unwrap(), "sess_ro")
-            .await
-            .unwrap();
-        let spec = JobSpec {
-            task_id: task_id.clone(),
-            prompt: "inspect the code".to_string(),
-            cwd: dir.to_str().unwrap().to_string(),
-            session_id: "sess_ro".to_string(),
-            reasoning_effort: None,
-            extensions: None,
-            skills: None,
-            test_command: None,
-            timeout_ms: None,
-            read_only: true,
-            overrides: Default::default(),
-        };
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let closed_port = listener.local_addr().unwrap().port();
-        drop(listener);
-        let mut config = hermetic_non_dgi_config(&dir);
-        config.base_url = Some(format!("http://127.0.0.1:{closed_port}/v1"));
-        config.model = Some("test-model".to_string());
-        config.dgi_enabled = true;
-        config.dgi_fail_open = false;
-        let engine = ScriptedEngine {
-            responses: tokio::sync::Mutex::new(VecDeque::from(vec![finish_completion(
-                "inspected read-only",
-            )])),
-        };
-        let res = run_job_with_engine(
-            &spec,
-            &state,
-            &config,
-            &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>),
-            None,
-            &receipt::Baseline::default(),
-        )
-        .await
-        .expect("read_only must bypass DGI even when enabled");
-        assert_eq!(res, "inspected read-only");
-        let rec = registry.get(&task_id).await.unwrap();
-        assert!(rec.read_only, "record must stamp read_only");
-        assert_eq!(rec.status, TaskStatus::Completed);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     /// With no serving model resolvable (`model = None` and the engine
     /// profile unreachable) and `dgi_fail_open = true`, the gate logs the
     /// `PROBE_ERROR` event but ADMITS the dispatch: the mock engine runs and
@@ -2832,7 +3094,6 @@ mod tests {
             skills: None,
             test_command: None,
             timeout_ms: None,
-            read_only: false,
             overrides: Default::default(),
         };
 
@@ -2898,7 +3159,6 @@ mod tests {
             skills: None,
             test_command: None,
             timeout_ms: None,
-            read_only: false,
             overrides: Default::default(),
         };
 
@@ -3182,7 +3442,6 @@ mod tests {
             skills: None,
             test_command: None,
             timeout_ms: None,
-            read_only: false,
             overrides: Default::default(),
         };
         assert_eq!(resolve_deadline(&spec), None);
@@ -3221,7 +3480,6 @@ mod tests {
             // value verbatim into the failure reason, which the assertion
             // below pins exactly.
             timeout_ms: Some(200),
-            read_only: false,
             overrides: Default::default(),
         };
 

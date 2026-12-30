@@ -948,7 +948,7 @@ async fn chat_turn_with_sse_retry(
 /// care about the in-band [`SessionResult`] (e.g. the offline eval replay).
 /// When present and the session terminates at its reasoning ceiling, the
 /// salvage pass writes a plain-text report to
-/// `<state_or_workspace>/.scratch/salvage_<session_id>.md` (see
+/// `<workspace>/.scratch/salvage_<session_id>.md` (see
 /// [`SessionOptions`] and the deliberation-ceiling salvage path below).
 /// Turn telemetry: record prompt tokens on the task record and adjust the
 /// live AIMD window. No-op when the session is not tied to a task record
@@ -1008,6 +1008,12 @@ pub async fn run_session(
     // Deref shim: per-call engine uses take `&dyn ChatEngine`.
     let engine: &dyn ChatEngine = engine.as_ref();
     let session_id = logger.session_id();
+
+    // Session setup: ensure the workspace scratch root exists with its
+    // self-ignoring `.gitignore` and stale entries pruned.
+    if let Some(workspace) = options.and_then(|o| o.workspace.as_deref()) {
+        crate::runner::skeleton::prepare_scratch(workspace);
+    }
 
     // Wall-clock start: the `final` event reports `duration_ms` (the total
     // session runtime) so the telemetry duration series has a source.
@@ -1928,13 +1934,13 @@ pub async fn run_session(
                     (outcome.text.clone(), None)
                 };
 
-            let scratch_root = options.and_then(|o| o.scratch_root());
+            let workspace_root = options.and_then(|o| o.workspace_root());
             let spill_threshold = options.and_then(|o| o.tool_spill_bytes);
             let (tool_content, spilled) = spill_tool_output(
                 &raw_tool_content,
                 session_id,
                 &tc.id,
-                scratch_root.as_deref(),
+                workspace_root.as_deref(),
                 spill_threshold,
             );
             if let Some((bytes, path)) = spilled {
@@ -2242,16 +2248,20 @@ impasse, state your findings and ask for alignment rather than continuing to re-
         persist_and_record_turn(options, session_id, &messages, &mut pending_save);
     }
 
-    // Record the final event.
+    // Record the final event (including the dispatching task id when known).
     let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+    let mut final_event = serde_json::json!({
+        "type": "final",
+        "turn": turns,
+        "status": status,
+        "final_text": final_text,
+        "duration_ms": elapsed_ms,
+    });
+    if let Some(task_id) = options.and_then(|o| o.task_id.as_deref()) {
+        final_event["taskId"] = serde_json::json!(task_id);
+    }
     logger
-        .append(serde_json::json!({
-            "type": "final",
-            "turn": turns,
-            "status": status,
-            "final_text": final_text,
-            "duration_ms": elapsed_ms,
-        }))
+        .append(final_event)
         .map_err(RunnerError::Io)?;
 
     // Normal completion: persist the final sanitized history so a later dispatch

@@ -13,35 +13,36 @@ produces: [../objects/session-lease.md, ../objects/task-gate-aimd.md]
 
 A `castor_coworker` call with one dispatch or a batch of items
 (single or `tasks: [...]`). The caller supplies prompt, `cwd`,
-optional `session_id` / `read_only`, and effort; the server
-normalizes this to dispatch rows before spawning
-(`src/mcp/mod.rs:604`).
+optional `session_id`, `reasoning_effort`, `extensions`, `skills`,
+`test_command`, and `timeout_ms`; the server normalizes this to
+dispatch rows before spawning (`src/mcp/mod.rs:580`). A legacy
+`read_only` field is rejected explicitly (`src/mcp/mod.rs:474`).
 
 ## Movement
 
 1. Parse arguments and load config fresh; ensure the state dir
-   (`src/mcp/mod.rs:571`, `src/mcp/mod.rs:583`).
+   (`src/mcp/mod.rs:499`, `src/mcp/mod.rs:563`,
+   `src/mcp/mod.rs:571`).
 2. Normalize single or batch input into rows, auto-generating a
-   `session_id` when omitted (`src/mcp/mod.rs:604`,
-   `src/mcp/mod.rs:634`).
+   `session_id` when omitted (`src/mcp/mod.rs:591`,
+   `src/mcp/mod.rs:618`).
 3. Register each task record and spawn-and-detach an in-process
    worker immediately — no blocking wait on the worker
-   (`src/mcp/mod.rs:637`, `src/mcp/mod.rs:664`).
+   (`src/mcp/mod.rs:623`, `src/mcp/mod.rs:649`).
 4. Inside the worker, acquire the per-session lease first
    (cancel-aware queue), then read the live AIMD `cwnd` and size
-   the gate to it (`src/mcp/worker.rs:242`,
-   `src/mcp/worker.rs:264`).
+   the gate to it (`src/mcp/worker.rs:239`,
+   `src/mcp/worker.rs:268`).
 5. Acquire a FIFO slot with `TaskGate::new(state, cwnd)` and
    `gate.acquire(task_id)`; terminal-while-queued aborts without
-   holding (`src/mcp/worker.rs:271`,
+   holding (`src/mcp/worker.rs:270`,
    `src/task/semaphore.rs:140`).
 6. Ensure the status server if it is down, using
    `probe_status_port_for_state` then `ensure_status_server`
-   (`src/mcp/mod.rs:683`, `src/mcp/mod.rs:691`).
+   (`src/mcp/mod.rs:665`, `src/mcp/mod.rs:673`).
 7. Return exactly one ack: live `slots:` text plus one wait
-   command — `/task/{id}/wait` for one task, `/tasks/wait?...&mode=all`
-   for a batch (`src/mcp/mod.rs:298`,
-   `src/mcp/mod.rs:288`).
+   command — `/task/{id}/wait` for one task, `/tasks/wait?...&mode=any`
+   for a batch (`src/mcp/mod.rs:288`, `src/mcp/mod.rs:278`).
 8. The caller runs that HTTP long-poll; the status server wakes on
    terminal transition or disk-mirror poll, and batch `mode=any`
    returns a `next_wait_url` for pending ids

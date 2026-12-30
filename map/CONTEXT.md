@@ -39,7 +39,8 @@ open the card that owns the fact.
 
 - Engine-/model-agnostic: profiles are data over any OpenAI-compatible
   endpoint; discovery is generic (`src/engine/backend.rs:210`).
-- `read_only` and sandbox refusals are binding policy, not transient
-  failures (`src/tools/sandbox/mod.rs:95`).
+- `AccessClass::ReadOnly` path classification and sandbox refusals are
+  binding policy, not transient failures (`src/tools/sandbox/mod.rs:95`,
+  `src/tools/sandbox/mod.rs:115`).
 - A fresh binary from a live swap is picked up only on the next MCP
   server restart (`scripts/dev_swap_binary.ps1:25`).

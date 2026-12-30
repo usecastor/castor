@@ -20,8 +20,8 @@ pub enum ShellPolicyError {
          The command was not run. This is a binding security decision, not a transient failure. \
          Do NOT bypass it with privilege escalation, backgrounding, or shell wrappers \
          (e.g. `sudo`, `nohup`, `env`, `sh -c`). If the task genuinely cannot proceed without \
-         this operation, stop and report the constraint in your final report to the cloud \
-         peer / operator."
+         this operation, stop and report the constraint in your final report to the caller \
+         or operator."
     )]
     ProhibitedPattern(String),
     #[error(
@@ -29,7 +29,7 @@ pub enum ShellPolicyError {
          The command was not run. Expand the reference to a concrete, in-workspace path and retry \
          — do not substitute an absolute out-of-workspace path or another tool to reach the same \
          target; if the target is outside the workspace, stop and report the constraint to the \
-         cloud peer / operator."
+         caller or operator."
     )]
     UnexpandedReference(String),
     #[error(
@@ -38,8 +38,8 @@ pub enum ShellPolicyError {
          operations; this is a binding security decision, not a transient failure. \
          Do NOT bypass it (no privilege escalation, backgrounding, wrappers, or an alternative \
          command targeting the same protected path). If the task cannot proceed without touching \
-         that path, stop and report the constraint in your final report to the cloud \
-         peer / operator."
+         that path, stop and report the constraint in your final report to the caller \
+         or operator."
     )]
     ProtectedRoot(String, String),
     #[error(
@@ -49,7 +49,7 @@ pub enum ShellPolicyError {
          security decision, not a transient failure. Do NOT bypass it with privilege escalation, \
          backgrounding, shell wrappers, or alternative detachment tricks. If the task genuinely \
          cannot proceed without this operation, stop and report the constraint in your final \
-         report to the cloud peer / operator. Run ordinary work in the foreground instead — the \
+         report to the caller or operator. Run ordinary work in the foreground instead — the \
          executor terminates the entire process tree on exit and timeout."
     )]
     DetachedProcess(String),
@@ -57,11 +57,11 @@ pub enum ShellPolicyError {
         "CommandSecurityError: Execution blocked. Command references '{0}', which the {1} sandbox policy protects from writes. \
          The command was not run. This is a binding security decision, not a transient failure. \
          Do NOT bypass it with privilege escalation, backgrounding, or shell wrappers. \
-         If the task genuinely cannot proceed without this operation, stop and report the constraint in your final report to the cloud peer / operator."
+         If the task genuinely cannot proceed without this operation, stop and report the constraint in your final report to the caller or operator."
     )]
     ProtectedSandboxTarget(String, String),
     #[error(
-        "FatalDeadManFuseError: Execution halted by dead-man fuse (synthetic canary tripped). The command was not run. Do not retry this command — report the trigger to the cloud peer / operator."
+        "FatalDeadManFuseError: Execution halted by dead-man fuse (synthetic canary tripped). The command was not run. Do not retry this command — report the trigger to the caller or operator."
     )]
     DeadManFuse,
 }

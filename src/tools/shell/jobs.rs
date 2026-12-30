@@ -739,7 +739,11 @@ pub async fn spawn_background(
     super::scanner::validate_with_context(cmd, &resolved, home, sandbox_cfg.level)
         .map_err(|e| io::Error::other(e.to_string()))?;
 
-    let scratch_tmp = resolved.join(".scratch").join("tmp");
+    let scratch_tmp = crate::tools::sandbox::SandboxPolicy::workspace_only_with_config(
+        &resolved,
+        sandbox_cfg,
+    )
+    .scratch_tmp_dir();
     let _ = std::fs::create_dir_all(&scratch_tmp);
     let mut child_env = crate::tools::sandbox::env::scrubbed_child_env(
         sandbox_cfg,

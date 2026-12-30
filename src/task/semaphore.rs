@@ -857,12 +857,12 @@ mod tests {
             heartbeat: now_ms(),
             last_prompt_tokens: None,
             queue_reason: None,
-            read_only: false,
             pid_scope: None,
             created_at: now_ms(),
             started_at: None,
             ended_at: None,
             baseline: None,
+            receipt: None,
         };
         fs::write(
             state.tasks().join("waiter.json"),

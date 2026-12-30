@@ -386,6 +386,35 @@ fn normalize_post_ids(raw: Option<Vec<String>>) -> Result<Vec<String>, String> {
     dedup_wait_ids(ids)
 }
 
+/// Render a task's output through the shared completion receipt. Completed
+/// statuses use the receipt sections persisted at terminal transition; failed
+/// and rejected statuses run through the same completion sanitizer (stripping
+/// reasoning spill), using a persisted receipt when present. Historical records
+/// are never recomputed from the mutable workspace or session ledger.
+fn receipt_output(rec: &TaskRecord, output: &str) -> String {
+    #[cfg(feature = "mcp")]
+    {
+        match rec.status {
+            TaskStatus::Completed | TaskStatus::CompletedWithSalvage => {
+                crate::mcp::receipt::format_record_receipt(rec, output)
+            }
+            TaskStatus::Failed | TaskStatus::RejectedDecomposition => {
+                if rec.receipt.is_some() {
+                    crate::mcp::receipt::format_record_receipt(rec, output)
+                } else {
+                    crate::mcp::receipt::sanitize_final_text(output)
+                }
+            }
+            _ => output.to_string(),
+        }
+    }
+    #[cfg(not(feature = "mcp"))]
+    {
+        let _ = rec;
+        output.to_string()
+    }
+}
+
 /// Concise receipt for one completed (terminal) task in a batch response:
 /// only the fields a caller needs to render a receipt, never the prompt.
 fn completed_receipt(rec: &TaskRecord) -> serde_json::Value {
@@ -396,7 +425,7 @@ fn completed_receipt(rec: &TaskRecord) -> serde_json::Value {
         "elapsed_s": elapsed_seconds(rec, now_ms()),
     });
     if let Some(output) = &rec.output {
-        body["output"] = json!(output);
+        body["output"] = json!(receipt_output(rec, output));
     }
     if let Some(reason) = &rec.reason {
         body["error"] = json!(reason);
@@ -425,7 +454,10 @@ fn batch_body(
     };
     let mut body = json!({
         "mode": mode.as_str(),
-        "completed": completed.iter().map(completed_receipt).collect::<Vec<_>>(),
+        "completed": completed
+            .iter()
+            .map(completed_receipt)
+            .collect::<Vec<_>>(),
         "pending": pending,
         "slots_free": slots_free,
         "timed_out": timed_out,
@@ -1066,7 +1098,7 @@ fn task_body(rec: &TaskRecord) -> serde_json::Value {
         body["reason"] = json!(reason);
     }
     if let Some(output) = &rec.output {
-        body["output"] = json!(output);
+        body["output"] = json!(receipt_output(rec, output));
     }
     body
 }
@@ -1845,11 +1877,11 @@ mod tests {
             heartbeat: 0,
             last_prompt_tokens: None,
             queue_reason: None,
-            read_only: false,
             created_at: 0,
             started_at: None,
             ended_at: None,
             baseline: None,
+            receipt: None,
         };
         let (_, body) = task_response(&rec);
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -1880,11 +1912,11 @@ mod tests {
             heartbeat: 0,
             last_prompt_tokens: None,
             queue_reason: None,
-            read_only: false,
             created_at: 0,
             started_at: None,
             ended_at: None,
             baseline: None,
+            receipt: None,
         };
         let (_, body) = task_response(&rec);
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -1893,6 +1925,99 @@ mod tests {
             v.get("output").is_none(),
             "failed wait payload must omit null output: {body}"
         );
+    }
+
+    /// Failed and rejected task output flows through the shared completion
+    /// sanitizer: reasoning-tag spill is stripped while the visible output is
+    /// preserved.
+    #[test]
+    fn task_response_sanitizes_failed_and_rejected_output() {
+        for status in [
+            crate::task::registry::TaskStatus::Failed,
+            crate::task::registry::TaskStatus::RejectedDecomposition,
+        ] {
+            let rec = crate::task::registry::TaskRecord {
+                id: "t_sanitize".into(),
+                status,
+                reason: Some("boom".into()),
+                output: Some(
+                    "visible report\n<thinking>secret plans</thinking>\nstill visible \
+                     <reasoning>hidden</reasoning>"
+                        .into(),
+                ),
+                prompt: "p".into(),
+                cwd: "/tmp".into(),
+                session_id: "s".into(),
+                pid: None,
+                pid_scope: None,
+                heartbeat: 0,
+                last_prompt_tokens: None,
+                queue_reason: None,
+                created_at: 0,
+                started_at: None,
+                ended_at: None,
+                baseline: None,
+                receipt: None,
+            };
+            let (_, body) = task_response(&rec);
+            let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+            let out = v["output"].as_str().expect("output preserved");
+            assert!(out.contains("visible report"), "{body}");
+            assert!(out.contains("still visible"), "{body}");
+            assert!(!out.contains("secret plans"), "{body}");
+            assert!(!out.contains("hidden"), "{body}");
+            assert!(!out.contains("<thinking>"), "{body}");
+            // The batch receipt uses the same sanitizer path.
+            let batch = completed_receipt(&rec);
+            let batch_out = batch["output"].as_str().expect("batch output preserved");
+            assert!(batch_out.contains("visible report"), "{batch}");
+            assert!(!batch_out.contains("secret plans"), "{batch}");
+            assert!(!batch_out.contains("<thinking>"), "{batch}");
+        }
+    }
+
+    /// Wait and batch readers render the persisted completion receipt
+    /// verbatim instead of recomputing from the workspace/ledger; later
+    /// workspace changes do not mutate the output.
+    #[test]
+    fn wait_and_batch_use_persisted_receipt_without_recompute() {
+        use crate::task::registry::{TaskReceipt, TaskStatus};
+        let tmp = tempfile::tempdir().unwrap();
+        let rec = crate::task::registry::TaskRecord {
+            id: "t_receipt".into(),
+            status: TaskStatus::Completed,
+            reason: None,
+            output: Some("final answer".into()),
+            prompt: "p".into(),
+            cwd: tmp.path().to_string_lossy().into_owned(),
+            session_id: "s".into(),
+            pid: None,
+            pid_scope: None,
+            heartbeat: 0,
+            last_prompt_tokens: None,
+            queue_reason: None,
+            created_at: 0,
+            started_at: None,
+            ended_at: None,
+            baseline: Some(crate::mcp::receipt::Baseline::default()),
+            receipt: Some(TaskReceipt {
+                diff: "## Workspace Diff\noriginal diff".into(),
+                commands: "## Commands Executed\n- `cargo test` → ok".into(),
+            }),
+        };
+        let expected = crate::mcp::receipt::format_record_receipt(&rec, "final answer");
+        assert!(expected.contains("original diff"));
+        assert!(expected.contains("cargo test"));
+        let (_, body) = task_response(&rec);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["output"], serde_json::json!(expected));
+        let batch = completed_receipt(&rec);
+        assert_eq!(batch["output"], serde_json::json!(expected));
+
+        std::fs::write(tmp.path().join("later.txt"), "later change").unwrap();
+        let (_, body2) = task_response(&rec);
+        let v2: serde_json::Value = serde_json::from_str(&body2).unwrap();
+        assert_eq!(v2["output"], serde_json::json!(expected));
     }
 
     /// End-to-end contract over HTTP: a completed `/task/:id/wait` JSON

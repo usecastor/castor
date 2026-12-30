@@ -134,7 +134,7 @@ fn command_security_denials_carry_binding_directive() {
             "was not run",
             "binding security decision",
             "Do NOT bypass",
-            "cloud peer / operator",
+            "caller or operator",
         ] {
             assert!(msg.contains(needle), "refusal missing '{needle}': {msg}");
         }
@@ -144,7 +144,7 @@ fn command_security_denials_carry_binding_directive() {
         "was not run",
         "Expand the reference to a concrete, in-workspace path",
         "do not substitute an absolute out-of-workspace path",
-        "cloud peer / operator",
+        "caller or operator",
     ] {
         assert!(
             unexpanded.contains(needle),
@@ -156,7 +156,7 @@ fn command_security_denials_carry_binding_directive() {
         .to_string();
     assert!(fuse.contains("was not run"), "{fuse}");
     assert!(fuse.contains("Do not retry this command"), "{fuse}");
-    assert!(fuse.contains("cloud peer / operator"), "{fuse}");
+    assert!(fuse.contains("caller or operator"), "{fuse}");
 }
 
 #[test]
@@ -1725,7 +1725,7 @@ mod orphaned_grandchild_tests {
                 "was not run",
                 "binding security decision",
                 "Do NOT bypass",
-                "cloud peer / operator",
+                "caller or operator",
             ] {
                 assert!(
                     msg.contains(needle),

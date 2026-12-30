@@ -382,7 +382,9 @@ pub async fn execute(
     };
     // The scratch tmp dir every child temp file lands in: the one sanctioned
     // temp location (the global temp dir is never a sandbox root).
-    let scratch_tmp = cwd.join(".scratch").join("tmp");
+    let scratch_tmp =
+        crate::tools::sandbox::SandboxPolicy::workspace_only_with_config(cwd, sandbox_cfg)
+            .scratch_tmp_dir();
     let _ = std::fs::create_dir_all(&scratch_tmp);
     let mut child_env = crate::tools::sandbox::env::scrubbed_child_env(
         sandbox_cfg,

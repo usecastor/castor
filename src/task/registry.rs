@@ -65,6 +65,19 @@ impl std::fmt::Display for TaskStatus {
     }
 }
 
+/// Bounded Ground-Truth Receipt sections rendered when a task completes.
+///
+/// Persisting the diff and command sections (rather than a duplicate copy of
+/// the full final report) keeps records compact while making every terminal
+/// reader byte-identical and immune to later workspace/ledger changes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskReceipt {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub diff: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub commands: String,
+}
+
 /// A single task record (in-memory and on-disk shape).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskRecord {
@@ -108,11 +121,6 @@ pub struct TaskRecord {
     /// `"session_lease"` | `"aimd_kv_pressure"` | `"slot_cap"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue_reason: Option<String>,
-    /// Dispatch was `read_only`: native tools and Code Mode are restricted to
-    /// read-only operations. `#[serde(default)]` so records written before
-    /// the field existed deserialize as writable (the historical default).
-    #[serde(default)]
-    pub read_only: bool,
     /// Epoch ms of the last heartbeat.
     #[serde(default)]
     pub heartbeat: u64,
@@ -131,6 +139,11 @@ pub struct TaskRecord {
     #[cfg(feature = "mcp")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baseline: Option<crate::mcp::receipt::Baseline>,
+    /// Rendered completion receipt sections persisted at terminal transition.
+    /// `None` on active records and on legacy records written before the
+    /// field existed; terminal readers never recompute a receipt when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<TaskReceipt>,
 }
 
 /// Errors from registry operations.
@@ -375,13 +388,13 @@ impl TaskRegistry {
             pid_scope: None,
             last_prompt_tokens: None,
             queue_reason: None,
-            read_only: false,
             heartbeat: now,
             created_at: now,
             started_at: None,
             ended_at: None,
             #[cfg(feature = "mcp")]
             baseline: None,
+            receipt: None,
         };
         self.save_to_disk(&rec)?;
         self.inner
@@ -557,9 +570,13 @@ impl TaskRegistry {
         };
         // A non-terminal transition never clears a previously recorded
         // `output` (e.g. a salvaged report folded in before a follow-up
-        // status stamp); only the terminal transition finalizes the record.
-        if new.is_terminal() {
+        // status stamp); a failed terminal transition keeps any output that
+        // was recorded (failed tasks keep their report when available).
+        if new.is_terminal() && new != TaskStatus::Failed {
             rec.output = None;
+        }
+        if new.is_terminal() {
+            rec.receipt = None;
         }
         rec.heartbeat = now;
         if new == TaskStatus::Executing && rec.started_at.is_none() {
@@ -601,6 +618,22 @@ impl TaskRegistry {
         reason: Option<String>,
         output: Option<String>,
     ) -> Result<TaskRecord, RegistryError> {
+        self.transition_with_output_and_receipt(id, new, reason, output, None)
+            .await
+    }
+
+    /// Terminal transition that persists both the worker's full final report
+    /// and its rendered completion receipt sections. Readers render the stored
+    /// receipt verbatim so historical results never mutate when the workspace
+    /// or session ledger changes later.
+    pub async fn transition_with_output_and_receipt(
+        &self,
+        id: &str,
+        new: TaskStatus,
+        reason: Option<String>,
+        output: Option<String>,
+        receipt: Option<TaskReceipt>,
+    ) -> Result<TaskRecord, RegistryError> {
         let now = now_ms();
         let mut map = self.inner.tasks.lock().await;
         if let Ok(raw) = fs::read_to_string(self.task_path(id))
@@ -629,7 +662,12 @@ impl TaskRegistry {
             (TaskStatus::CompletedWithSalvage, _) => None,
             (_, r) => r,
         };
-        rec.output = output;
+        if output.is_some() || new != TaskStatus::Failed {
+            rec.output = output;
+        }
+        if new.is_terminal() {
+            rec.receipt = receipt;
+        }
         rec.heartbeat = now;
         if new == TaskStatus::Executing && rec.started_at.is_none() {
             rec.started_at = Some(now);
@@ -1030,6 +1068,34 @@ mod tests {
         assert_eq!(from_disk.output.as_deref(), Some(report));
     }
 
+    #[tokio::test]
+    async fn transition_with_output_and_receipt_persists_receipt_roundtrip() {
+        let (state, _guard) = tmp_state();
+        let reg = TaskRegistry::new(&state);
+        let id = reg.create("p", "/tmp", "s").await.unwrap();
+        let receipt = TaskReceipt {
+            diff: "## Workspace Diff\nD".into(),
+            commands: "## Commands Executed\nC".into(),
+        };
+        let rec = reg
+            .transition_with_output_and_receipt(
+                &id,
+                TaskStatus::Completed,
+                None,
+                Some("report".into()),
+                Some(receipt.clone()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rec.receipt, Some(receipt.clone()));
+
+        // Fresh registry reads the disk mirror: receipt survives verbatim.
+        let reg2 = TaskRegistry::new(&state);
+        let from_disk = reg2.get(&id).await.unwrap();
+        assert_eq!(from_disk.receipt, Some(receipt));
+        assert_eq!(from_disk.output.as_deref(), Some("report"));
+    }
+
     /// A non-terminal transition must never wipe an already-recorded
     /// `output`: only the terminal transition finalizes (and clears) the
     /// field. `transition_with_output` on a terminal status keeps its own
@@ -1258,11 +1324,11 @@ mod tests {
                 heartbeat: old,
                 last_prompt_tokens: None,
                 queue_reason: None,
-                read_only: false,
                 created_at: old,
                 started_at: None,
                 ended_at: None,
                 baseline: None,
+                receipt: None,
             },
         );
         assert_eq!(reg.reap_orphans_disk().await, 1);
@@ -1301,12 +1367,12 @@ mod tests {
                 heartbeat: now,
                 last_prompt_tokens: None,
                 queue_reason: None,
-                read_only: false,
                 // Freshly created: well inside the 5-minute stale-queue grace.
                 created_at: now,
                 started_at: None,
                 ended_at: None,
                 baseline: None,
+                receipt: None,
             },
         );
 
@@ -1352,11 +1418,11 @@ mod tests {
                 heartbeat: now - 10 * 60_000,
                 last_prompt_tokens: None,
                 queue_reason: None,
-                read_only: false,
                 created_at: now - 10 * 60_000,
                 started_at: None,
                 ended_at: None,
                 baseline: None,
+                receipt: None,
             },
         );
         let n = reg.reap_orphans_disk().await;
@@ -1407,12 +1473,12 @@ mod tests {
                 heartbeat: old,
                 last_prompt_tokens: None,
                 queue_reason: None,
-                read_only: false,
                 pid_scope: None,
                 created_at: old,
                 started_at: Some(old),
                 ended_at: None,
                 baseline: None,
+                receipt: None,
             },
         );
         write_raw_task(
@@ -1430,12 +1496,12 @@ mod tests {
                 heartbeat: old,
                 last_prompt_tokens: None,
                 queue_reason: None,
-                read_only: false,
                 pid_scope: None,
                 created_at: old,
                 started_at: None,
                 ended_at: None,
                 baseline: None,
+                receipt: None,
             },
         );
         write_raw_task(
@@ -1453,12 +1519,12 @@ mod tests {
                 heartbeat: now,
                 last_prompt_tokens: None,
                 queue_reason: None,
-                read_only: false,
                 pid_scope: None,
                 created_at: now,
                 started_at: None,
                 ended_at: None,
                 baseline: None,
+                receipt: None,
             },
         );
         write_raw_task(
@@ -1476,12 +1542,12 @@ mod tests {
                 heartbeat: now,
                 last_prompt_tokens: None,
                 queue_reason: None,
-                read_only: false,
                 pid_scope: None,
                 created_at: now,
                 started_at: Some(now),
                 ended_at: None,
                 baseline: None,
+                receipt: None,
             },
         );
         write_raw_task(
@@ -1499,12 +1565,12 @@ mod tests {
                 heartbeat: old,
                 last_prompt_tokens: None,
                 queue_reason: None,
-                read_only: false,
                 pid_scope: None,
                 created_at: old,
                 started_at: Some(old),
                 ended_at: Some(old),
                 baseline: None,
+                receipt: None,
             },
         );
 
@@ -1576,12 +1642,12 @@ mod tests {
                 heartbeat: now,
                 last_prompt_tokens: None,
                 queue_reason: None,
-                read_only: false,
                 pid_scope: None,
                 created_at: now,
                 started_at: Some(now),
                 ended_at: None,
                 baseline: None,
+                receipt: None,
             },
         );
 
@@ -1607,12 +1673,12 @@ mod tests {
                 heartbeat: stale,
                 last_prompt_tokens: None,
                 queue_reason: None,
-                read_only: false,
                 pid_scope: None,
                 created_at: stale,
                 started_at: Some(stale),
                 ended_at: None,
                 baseline: None,
+                receipt: None,
             },
         );
 

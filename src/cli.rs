@@ -595,7 +595,6 @@ async fn build_run_spec(args: &RunArgs) -> Result<(state::StateDir, mcp::worker:
         skills: None,
         test_command: None,
         timeout_ms: args.timeout_secs.map(|s| s.saturating_mul(1000)),
-        read_only: false,
         overrides,
     };
     Ok((state, spec))
@@ -2649,12 +2648,12 @@ mod tests {
             heartbeat: 0,
             last_prompt_tokens: None,
             queue_reason: None,
-            read_only: false,
             created_at: 0,
             started_at: None,
             ended_at: None,
             #[cfg(feature = "mcp")]
             baseline: None,
+            receipt: None,
         };
         let summary = ledger_summary(&logger, &rec, "sess_sum", "t1", 1234, Some(56), None);
         assert_eq!(summary["session_id"], serde_json::json!("sess_sum"));
@@ -3291,12 +3290,12 @@ mod tests {
             heartbeat: now,
             last_prompt_tokens: None,
             queue_reason: None,
-            read_only: false,
             created_at: now,
             started_at: Some(now),
             ended_at: Some(now),
             #[cfg(feature = "mcp")]
             baseline: None,
+            receipt: None,
         };
         std::fs::create_dir_all(state.tasks()).unwrap();
         std::fs::write(
@@ -3695,12 +3694,12 @@ mod tests {
             heartbeat: now,
             last_prompt_tokens: None,
             queue_reason: None,
-            read_only: false,
             created_at: now,
             started_at: Some(now),
             ended_at: Some(now),
             #[cfg(feature = "mcp")]
             baseline: None,
+            receipt: None,
         };
         std::fs::create_dir_all(state.tasks()).unwrap();
         std::fs::write(

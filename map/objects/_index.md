@@ -6,4 +6,4 @@
 - [Job Registry](job-registry.md) - Per-session background child registry that promotes timed-out foreground shells and delivers exits proactively. (verified)
 - [SessionLease](session-lease.md) - One active task per session_id, enforced with a cross-process lockfile via Locks::acquire. (verified)
 - [TaskGate and AIMD](task-gate-aimd.md) - Cross-process slot gate plus persisted AIMD window that caps concurrent tasks by engine slots and KV pressure. (verified)
-- [Tool Sandbox](tool-sandbox.md) - Shared sandbox policy and read_only enforcement across native tools, shell, and Code Mode. (verified)
+- [Tool Sandbox](tool-sandbox.md) - Shared sandbox policy and AccessClass path classification across native tools, shell, and Code Mode. (verified)

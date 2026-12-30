@@ -51,10 +51,10 @@ pub(crate) fn is_reasoning_ceiling(completion: &Completion) -> bool {
 }
 
 pub(crate) fn salvage_report_path(
-    scratch_root: Option<&Path>,
+    workspace_root: Option<&Path>,
     session_id: &str,
 ) -> Option<PathBuf> {
-    let base = scratch_root?;
+    let base = workspace_root?;
     Some(
         base.join(".scratch")
             .join(format!("salvage_{session_id}.md")),
@@ -133,7 +133,7 @@ async fn bounded_salvage_call(
 ///
 /// Preserves accumulated conversation history intact, empowers the peer
 /// engineer with full tools to inspect scratchpads or verify test outputs,
-/// logs all salvage events, optionally persists a `.scratch/salvage_<session_id>.md`
+/// logs all salvage events, optionally persists `<workspace>/.scratch/salvage_<session_id>.md`
 /// report, and returns the honest `reasoning_budget_exhausted` outcome.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_reasoning_ceiling_salvage(
@@ -269,13 +269,13 @@ pub(crate) async fn run_reasoning_ceiling_salvage(
                         Ok(o) => o,
                         Err(e) => ToolOutcome::error(format!("Error: {e}")),
                     };
-                    let scratch_root = options.and_then(|o| o.scratch_root());
+                    let workspace_root = options.and_then(|o| o.workspace_root());
                     let spill_threshold = options.and_then(|o| o.tool_spill_bytes);
                     let (tool_content, spilled) = spill_tool_output(
                         &outcome.text,
                         session_id,
                         &tc.id,
-                        scratch_root.as_deref(),
+                        workspace_root.as_deref(),
                         spill_threshold,
                     );
                     if let Some((bytes, path)) = spilled {
@@ -388,7 +388,7 @@ pub(crate) async fn run_reasoning_ceiling_salvage(
             } else {
                 // 4. Persist the salvage report to .scratch/.
                 let written_path = match salvage_report_path(
-                    options.and_then(|o| o.scratch_root()).as_deref(),
+                    options.and_then(|o| o.workspace_root()).as_deref(),
                     session_id,
                 ) {
                     Some(p) => match write_salvage_report(&p, session_id, turns, trimmed) {
@@ -404,7 +404,7 @@ pub(crate) async fn run_reasoning_ceiling_salvage(
                     None => {
                         warn!(
                             session = %session_id,
-                            "no state/workspace available for the salvage report"
+                            "no workspace available for the salvage report"
                         );
                         None
                     }

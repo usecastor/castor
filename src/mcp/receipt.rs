@@ -581,6 +581,41 @@ fn find_sub(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
         .map(|p| from + p)
 }
 
+/// Build the bounded completion receipt sections rendered for a task at
+/// terminal transition. `test_command` is honored here, exactly once, so the
+/// persisted command ledger keeps the verification command's output.
+pub fn build_task_receipt(
+    state: &crate::state::StateDir,
+    cwd: &std::path::Path,
+    session_id: &str,
+    baseline: &Baseline,
+    test_command: Option<&str>,
+) -> crate::task::registry::TaskReceipt {
+    let diff = build_workspace_diff_section(cwd, baseline);
+    let commands = collect_commands(state, session_id, test_command);
+    crate::task::registry::TaskReceipt {
+        diff,
+        commands: format_commands_section(&commands),
+    }
+}
+
+/// Compose a completed task's receipt from its persisted receipt sections:
+/// sanitized final text plus the stored workspace-diff and executed-command
+/// sections. Never recomputes from the live workspace or session ledger, so
+/// every wait/status/batch reader sees the worker's exact completion receipt
+/// and historical completed results cannot mutate after later workspace
+/// changes. Legacy records without a persisted receipt render sanitized final
+/// text only.
+pub fn format_record_receipt(
+    rec: &crate::task::registry::TaskRecord,
+    final_text: &str,
+) -> String {
+    match rec.receipt.as_ref() {
+        Some(receipt) => format_completion(final_text, &receipt.diff, &receipt.commands),
+        None => format_completion(final_text, "", ""),
+    }
+}
+
 /// Format a completed task's return: sanitized final text, then the
 /// workspace-diff and command sections when non-empty. Single formatter for
 /// both the sync `castor_coworker` completion and the HTTP long-poll wait
@@ -918,5 +953,109 @@ mod tests {
         assert!(!got.iter().any(|d| d == "ERROR: repeated failure 3"));
         assert_eq!(got.len(), DIAGNOSTIC_MAX_LINES);
         assert!(got.iter().all(|d| d != "ERROR: repeated failure 3"));
+    }
+
+    #[test]
+    fn stored_receipt_is_immutable_and_preserves_test_command() {
+        use crate::task::registry::{TaskReceipt, TaskRecord, TaskStatus};
+
+        let (_dir, root) = init_repo();
+        let baseline = Baseline::capture(&root);
+        std::fs::write(root.join("base.txt"), "task change\n").unwrap();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let state = crate::state::StateDir::new(tmp.path().join("state"));
+        let sess = state.sessions().join("s1");
+        std::fs::create_dir_all(&sess).unwrap();
+        let lines = [
+            serde_json::json!({
+                "type": "dispatch",
+                "tool_calls": [
+                    {"id": "c0", "name": "bash", "arguments": "{\"command\":\"cargo test\"}"},
+                    {"id": "c1", "name": "bash", "arguments": "{\"command\":\"echo after\"}"}
+                ]
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "tool_result",
+                "tool_call_id": "c0",
+                "name": "bash",
+                "is_error": false,
+                "output": "TESTS PASSED"
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "tool_result",
+                "tool_call_id": "c1",
+                "name": "bash",
+                "is_error": false,
+                "output": "after"
+            })
+            .to_string(),
+        ];
+        std::fs::write(sess.join("events.jsonl"), lines.join("\n")).unwrap();
+
+        let task_receipt = build_task_receipt(&state, &root, "s1", &baseline, Some("cargo test"));
+        assert!(
+            task_receipt.diff.contains("+task change"),
+            "{}",
+            task_receipt.diff
+        );
+        assert!(
+            task_receipt.commands.contains("TESTS PASSED"),
+            "test_command tail must be captured even when it is not the last command: {}",
+            task_receipt.commands
+        );
+
+        let rec = TaskRecord {
+            id: "task_receipt".into(),
+            status: TaskStatus::Completed,
+            reason: None,
+            output: Some("final answer".into()),
+            prompt: "p".into(),
+            cwd: root.to_string_lossy().into_owned(),
+            session_id: "s1".into(),
+            pid: None,
+            pid_scope: None,
+            heartbeat: 0,
+            last_prompt_tokens: None,
+            queue_reason: None,
+            created_at: 0,
+            started_at: None,
+            ended_at: None,
+            baseline: Some(baseline),
+            receipt: Some(task_receipt.clone()),
+        };
+        let rendered = format_record_receipt(&rec, "final answer");
+        assert!(rendered.contains("final answer"), "{rendered}");
+        assert!(rendered.contains("## Workspace Diff"), "{rendered}");
+        assert!(rendered.contains("+task change"), "{rendered}");
+        assert!(rendered.contains("## Commands Executed"), "{rendered}");
+        assert!(rendered.contains("TESTS PASSED"), "{rendered}");
+        assert_eq!(
+            rendered,
+            format_completion(
+                "final answer",
+                &task_receipt.diff,
+                &task_receipt.commands
+            )
+        );
+
+        // Later workspace changes must not mutate the rendered receipt.
+        std::fs::write(root.join("base.txt"), "later edit\n").unwrap();
+        std::fs::write(root.join("later.txt"), "later file\n").unwrap();
+        assert_eq!(format_record_receipt(&rec, "final answer"), rendered);
+
+        // The receipt survives serde round-trips; legacy JSON without the
+        // field deserializes to None and renders sanitized text only.
+        let value = serde_json::to_value(&rec).unwrap();
+        let round: TaskRecord = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(round.receipt, Some(task_receipt));
+        let mut legacy_value = value;
+        legacy_value.as_object_mut().unwrap().remove("receipt");
+        let legacy: TaskRecord = serde_json::from_value(legacy_value).unwrap();
+        assert_eq!(legacy.receipt, None);
+        assert_eq!(format_record_receipt(&legacy, "final answer"), "final answer");
+        let _ = TaskReceipt::default();
     }
 }

@@ -1154,7 +1154,7 @@ fn policy_symlink_within_workspace_is_allowed() {
 //
 // The binding security refusals (`PathEscape`, `SymlinkEscape`) must
 // carry the anti-bypass + escalation directive verbatim, so the coworker
-// reports the constraint to the cloud peer / operator instead of routing
+// reports the constraint to the caller or operator instead of routing
 // around the denial with `bash`. These lock that text in place.
 // ========================================================================
 
@@ -1176,7 +1176,7 @@ fn path_escape_denial_carries_binding_directive() {
         "Do NOT attempt to bypass",
         "`bash`",
         "report the constraint",
-        "cloud peer / operator",
+        "caller or operator",
         "allowed root or permission",
     ] {
         assert!(msg.contains(needle), "denial missing '{needle}': {msg}");
@@ -1215,7 +1215,7 @@ fn symlink_escape_denial_carries_binding_directive() {
         "Do NOT attempt to bypass",
         "`bash`",
         "report the constraint",
-        "cloud peer / operator",
+        "caller or operator",
     ] {
         assert!(msg.contains(needle), "denial missing '{needle}': {msg}");
     }

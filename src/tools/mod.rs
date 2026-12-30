@@ -93,36 +93,6 @@ pub fn canonicalize_tool_name(name: &str) -> String {
 /// its name so the schema, the session loop, and the salvage pass all agree.
 pub const FINISH_TOOL_NAME: &str = "finish";
 
-/// Whether a tool name is permitted under a `read_only` dispatch. The
-/// allowed set is exactly `read_file`, `list_dir`, `search_code`, `web`
-/// (plus its `web_search`/`web_fetch` aliases), `finish`, `execute`, and
-/// `bash` (whose command must additionally classify as read-only).
-pub fn is_read_only_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "read_file" | "list_dir" | "search_code" | "web" | "web_search" | "web_fetch" | FINISH_TOOL_NAME | codemode::TOOL_NAME | "bash"
-    )
-}
-
-/// Typed rejection for a non-read-only tool under a `read_only` dispatch.
-pub fn read_only_tool_error(name: &str) -> ToolError {
-    ToolError::Execute {
-        name: name.to_string(),
-        message: format!(
-            "read_only: tool '{name}' is not permitted in a read-only dispatch; allowed tools are read_file, list_dir, search_code, web, finish, execute, and read-only bash"
-        ),
-    }
-}
-
-/// Typed rejection for a mutating / background `bash` command under a
-/// `read_only` dispatch.
-pub fn read_only_bash_error(command: &str, reason: &str) -> ToolError {
-    ToolError::Execute {
-        name: "bash".to_string(),
-        message: format!("read_only: bash command '{command}' rejected ({reason}); only read-only bash commands are permitted"),
-    }
-}
-
 /// The aggregate tool executor providing all built-in capabilities and extensions.
 pub struct CompositeExecutor {
     workspace_root: PathBuf,
@@ -152,9 +122,6 @@ pub struct CompositeExecutor {
     /// The sandbox knobs every child spawn (shell, codemode) scrubs its
     /// environment with (config `sandbox_*` keys).
     sandbox_cfg: SandboxConfig,
-    /// Read-only dispatch: restrict to `read_file`, `list_dir`,
-    /// `search_code`, `web`, `finish`, and read-only `bash` commands.
-    read_only: bool,
 }
 
 impl CompositeExecutor {
@@ -220,7 +187,6 @@ impl CompositeExecutor {
             bash_timeout_ms,
             bash_bg_promote_on_timeout,
             sandbox_cfg,
-            read_only: false,
         })
     }
 
@@ -255,21 +221,6 @@ impl CompositeExecutor {
             .unwrap_or_else(|| self.workspace_root.clone())
     }
 
-    /// Enable read-only mode: native dispatch and Code Mode `execute`
-    /// proxies are restricted to read-only tools (see
-    /// [`is_read_only_tool`]); `bash` is limited to commands classified
-    /// read-only by [`shell::readonly::is_read_only_bash_command`].
-    pub fn with_read_only(mut self, read_only: bool) -> Self {
-        self.read_only = read_only;
-        self.codemode = self.codemode.with_read_only(read_only);
-        self
-    }
-
-    /// Whether this executor is in read-only mode.
-    pub fn is_read_only(&self) -> bool {
-        self.read_only
-    }
-
     /// Set an explicit WebClient (useful for testing with mock base URLs).
     pub fn with_web_client(mut self, web: WebClient) -> Self {
         self.web = web;
@@ -302,9 +253,6 @@ impl CompositeExecutor {
             .filter(|_| !self.web_search_advertised())
         {
             schemas[i] = web_tool_schema(false);
-        }
-        if self.read_only {
-            schemas.retain(|s| matches!(s.name.as_str(), "read_file" | "list_dir" | "search_code" | "web" | "bash" | codemode::TOOL_NAME | FINISH_TOOL_NAME));
         }
         if let Some(ref ext) = self.extensions {
             let mut ext_schemas = ext.tool_schemas();
@@ -747,7 +695,7 @@ pub fn builtin_tool_schemas() -> Vec<ToolSchema> {
         Codemode::tool_schema(),
         ToolSchema {
             name: FINISH_TOOL_NAME.to_string(),
-            description: "Complete the task and return your final grounded summary to your cloud peer. Always call this tool once all required work and verification are done; do not end with plain text alone.".to_string(),
+            description: "Complete the task and return your final grounded summary to your caller. Always call this tool once all required work and verification are done; do not end with plain text alone.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -788,24 +736,6 @@ impl ToolExecutor for CompositeExecutor {
             name: name.to_string(),
             message: format!("invalid JSON args: {e}"),
         })?;
-
-        if self.read_only {
-            match name {
-                "bash" => {
-                    let Some(cmd) = args.get("command").and_then(Value::as_str) else {
-                        return Err(read_only_tool_error(name));
-                    };
-                    if args.get("run_in_background").and_then(Value::as_bool).unwrap_or(false) {
-                        return Err(read_only_bash_error(cmd, "run_in_background is not read-only"));
-                    }
-                    if !shell::readonly::is_read_only_bash_command(cmd) {
-                        return Err(read_only_bash_error(cmd, "command is not classified read-only"));
-                    }
-                }
-                _ if !is_read_only_tool(name) => return Err(read_only_tool_error(name)),
-                _ => {}
-            }
-        }
 
         match name {
             // Filesystem tools
@@ -1168,41 +1098,6 @@ mod tests {
         job.kill();
     }
 
-    #[test]
-    fn read_only_tool_allowlist_is_exact() {
-        for ok in ["read_file", "list_dir", "search_code", "web", "web_search", "web_fetch", "finish", "execute", "bash"] {
-            assert!(is_read_only_tool(ok), "{ok} must be read-only allowed");
-        }
-        for bad in ["write_file", "edit_file", "job", "job_kill", "ast_search", "ast_replace", "unknown_tool"] {
-            assert!(!is_read_only_tool(bad), "{bad} must be rejected in read_only mode");
-        }
-    }
-
-    #[tokio::test]
-    async fn read_only_executor_rejects_writes_and_mutating_bash() {
-        let (ws, _guard) = temp_workspace();
-        std::fs::write(ws.join("a.txt"), "hello").unwrap();
-        let exec = CompositeExecutor::new(&ws, None).unwrap().with_read_only(true);
-        assert!(exec.is_read_only());
-        let names: Vec<_> = exec.tool_schemas().iter().map(|s| s.name.clone()).collect();
-        assert!(names.contains(&"read_file".to_string()));
-        assert!(!names.contains(&"write_file".to_string()));
-        assert!(!names.contains(&"job".to_string()));
-        let ok = exec.execute("read_file", &json!({"path": ws.join("a.txt").to_string_lossy()}).to_string()).await.unwrap();
-        assert!(ok.text.contains("hello"), "{:?}", ok.text);
-        let err = exec.execute("write_file", &json!({"path": "new.txt", "content": "x"}).to_string()).await.unwrap_err();
-        assert!(err.to_string().contains("read_only"), "{err}");
-        let err = exec.execute("bash", &json!({"command": "echo hi > out.txt"}).to_string()).await.unwrap_err();
-        assert!(err.to_string().contains("read_only"), "{err}");
-        let err = exec.execute("bash", &json!({"command": "ls", "run_in_background": true}).to_string()).await.unwrap_err();
-        assert!(err.to_string().contains("read_only"), "{err}");
-        let err = exec.execute("job", &json!({}).to_string()).await.unwrap_err();
-        assert!(err.to_string().contains("read_only"), "{err}");
-        // Read-only bash passes the classifier.
-        let out = exec.execute("bash", &json!({"command": "ls"}).to_string()).await.unwrap();
-        assert!(out.text.contains("a.txt"), "{:?}", out.text);
-    }
-
     /// The `bash` tool schema must carry the boundary clause: the shell is for
     /// its sanctioned uses (builds, git, Python, CLIs), never a workaround for
     /// a denied file/path operation. This is the routing-side reinforcement of
@@ -1218,7 +1113,7 @@ mod tests {
             "Do NOT use bash for reading files",
             "Do NOT use it to re-run a file or path operation that a dedicated tool refused",
             "binding sandbox decisions",
-            "your cloud peer or the operator",
+            "your caller or the operator",
         ] {
             assert!(
                 bash.description.contains(needle),
