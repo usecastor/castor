@@ -50,7 +50,7 @@ scanner enforcement instead of trusting the Python worker
   read lane (`src/runner/session.rs:353`); background spawns stay on the
   serialized barrier. This is a scheduling optimization, not an
   authorization gate: mutations are governed by the sandbox policy.
-- Code Mode exposes `PROXY_TOOLS` (`src/tools/codemode.rs:125`) and
+- Code Mode exposes `PROXY_TOOLS` (`src/tools/codemode.rs:125`; `delegate` is deliberately not proxied - it is a native worker tool) and
   routes every proxy call through the Rust executor; the Python worker
   installs an audit hook before user code runs, enforcing writes,
   `.env`/credential reads, and network denial inside the worker

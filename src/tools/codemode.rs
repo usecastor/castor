@@ -118,10 +118,11 @@ pub(crate) fn python3_available() -> bool {
 }
 
 /// The built-in tools the worker's `tools` proxy exposes. Recursive `execute`
-/// and every name outside this list are refused by the worker. The legacy
-/// `ast_*` / `web_*` names stay listed so persisted REPL state from warm
-/// sessions keeps working; they route through the hidden dispatch aliases
-/// (the `ast_*` entries only dispatch under the `ast` feature).
+/// and every name outside this list are refused by the worker; `delegate` is
+/// deliberately not proxied (native worker tool only). The legacy `ast_*` /
+/// `web_*` names stay listed so persisted REPL state from warm sessions keeps
+/// working; they route through the hidden dispatch aliases (the `ast_*`
+/// entries only dispatch under the `ast` feature).
 pub const PROXY_TOOLS: [&str; 12] = [
     "read_file",
     "edit_file",

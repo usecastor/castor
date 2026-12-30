@@ -1251,6 +1251,31 @@ pub async fn run_job_with_engine_core(
         None
     };
 
+    // Delegation context: the parent's lineage/depth/session are read from
+    // its persisted task record so a child record can extend the chain. The
+    // registry enforces the depth bound and ancestor-session cycle rejection;
+    // LocalDelegator carries this parent identity into the tool boundary.
+    let parent_record = registry.get(&spec.task_id).await;
+    let parent_lineage = parent_record
+        .as_ref()
+        .map(|r| r.lineage.clone())
+        .unwrap_or_default();
+    let parent_depth = parent_record.as_ref().map(|r| r.depth).unwrap_or(0);
+    let parent_session = parent_record
+        .as_ref()
+        .map(|r| r.session_id.clone())
+        .unwrap_or_else(|| spec.session_id.clone());
+    let local_delegator = Arc::new(crate::tools::delegate::LocalDelegator::new(
+        state.clone(),
+        spec.task_id.clone(),
+        workspace_root.clone(),
+        workspace_root.clone(),
+        parent_lineage,
+        parent_depth,
+        parent_session,
+        config.ports.status,
+    ));
+
     let mut executor = match CompositeExecutor::with_config(
         &workspace_root,
         config.searxng_url.clone(),
@@ -1269,6 +1294,7 @@ pub async fn run_job_with_engine_core(
             // is a no-op relative to the prior behavior.
             exec.with_cwd(host_raw_path.clone())
                 .with_web_search_timeout(config.web_search_timeout_secs)
+                .with_delegator(local_delegator)
         }
         Err(e) => {
             let err_msg = format!("failed to initialize executor: {e}");
@@ -1613,6 +1639,89 @@ mod tests {
                 ..Metrics::default()
             },
         }
+    }
+
+    /// Minimal OpenAI-compatible mock chat response: a `finish` tool call
+    /// carrying `summary`, as SSE when the request asked for streaming and as
+    /// a plain JSON completion otherwise.
+    fn mock_finish_chat_response(summary: &str, stream: bool) -> axum::response::Response {
+        use axum::response::IntoResponse;
+        let arguments = json!({"summary": summary}).to_string();
+        if stream {
+            use futures_util::{StreamExt, stream};
+            let frames = [
+                json!({
+                    "choices": [{
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": "call_finish",
+                                "type": "function",
+                                "function": {"name": "finish", "arguments": arguments}
+                            }]
+                        }
+                    }]
+                })
+                .to_string(),
+                json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}).to_string(),
+                "[DONE]".to_string(),
+            ];
+            let chunks: Vec<axum::body::Bytes> = frames
+                .iter()
+                .map(|f| axum::body::Bytes::from(format!("data: {f}\n\n")))
+                .collect();
+            axum::body::Body::from_stream(stream::iter(chunks).map(Ok::<_, std::io::Error>))
+                .into_response()
+        } else {
+            axum::Json(json!({
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{
+                            "id": "call_finish",
+                            "type": "function",
+                            "function": {"name": "finish", "arguments": arguments}
+                        }]
+                    },
+                    "finish_reason": "tool_calls"
+                }]
+            }))
+            .into_response()
+        }
+    }
+
+    /// Start a local mock OpenAI-compatible engine on an ephemeral loopback
+    /// port: `GET /v1/models` lists `test-model` and
+    /// `POST /v1/chat/completions` answers with a `finish` tool call carrying
+    /// `summary`. Returns the `base_url` (`http://127.0.0.1:<port>/v1`).
+    async fn start_mock_openai_engine(summary: &str) -> String {
+        use axum::routing::{get, post};
+        let summary = summary.to_string();
+        let app = axum::Router::new()
+            .route(
+                "/v1/models",
+                get(|| async {
+                    axum::Json(json!({"object": "list", "data": [{"id": "test-model"}]}))
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                    let summary = summary.clone();
+                    async move {
+                        let stream =
+                            body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+                        mock_finish_chat_response(&summary, stream)
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}/v1")
     }
 
     /// A timeout-config change rebuilds the probe client: the cache slot is
@@ -3537,5 +3646,371 @@ mod tests {
         assert_eq!(slots_left, 0, "the timed-out worker must release its slot");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// End-to-end recursive delegation through the worker hook: the parent
+    /// worker's `delegate` tool creates a child task with a distinct session and
+    /// lineage, queues it behind the parent's single execution slot (same
+    /// gate, no extra scheduler), then the child runs once the parent releases
+    /// the slot, completes against the mock HTTP engine, and its final event
+    /// carries the child taskId.
+    #[tokio::test]
+    async fn delegation_child_queues_behind_parent_slot_then_runs_and_logs_task_id() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (state, dir, _guard) = tmp_state();
+        let registry = TaskRegistry::new(&state);
+        let ws = dir.join("workspace");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let base_url = start_mock_openai_engine("child done").await;
+
+        std::fs::write(
+            dir.join("config.json"),
+            serde_json::to_string(&json!({
+                "launch_command": null,
+                "base_url": base_url,
+                "model": "test-model",
+                "dgi_enabled": false,
+                "max_concurrent_tasks": 1,
+                "ports": {"engine": 0, "status": 18021}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let _lock = state_dir_env_lock().lock().await;
+        // SAFETY: the lock serializes env mutation; the pin stays held until
+        // the spawned child finishes so its `run_job` config load sees it.
+        let prev = std::env::var("CASTOR_STATE_DIR").ok();
+        unsafe { std::env::set_var("CASTOR_STATE_DIR", &dir) };
+
+        let parent_id = registry
+            .create("parent task", ws.to_str().unwrap(), "parent_sess")
+            .await
+            .unwrap();
+
+        struct ParentEngine {
+            calls: AtomicUsize,
+            reached_delegate_turn: tokio::sync::Notify,
+            release_finish: tokio::sync::Notify,
+        }
+        #[async_trait]
+        impl ChatEngine for ParentEngine {
+            async fn chat(
+                &self,
+                _messages: &[Message],
+                _tools: &[ToolSchema],
+                _stream: bool,
+                _effort: Option<&str>,
+            ) -> Result<Completion, EngineError> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    Ok(Completion {
+                        content: String::new(),
+                        reasoning_content: None,
+                        tool_calls: vec![ToolCall {
+                            index: 0,
+                            id: "call_delegate".to_string(),
+                            name: "delegate".to_string(),
+                            arguments: json!({
+                                "prompt": "child does work",
+                                "role": "implementer"
+                            })
+                            .to_string(),
+                        }],
+                        finish_reason: Some("tool_calls".to_string()),
+                        metrics: Metrics::default(),
+                    })
+                } else {
+                    self.reached_delegate_turn.notify_one();
+                    self.release_finish.notified().await;
+                    Ok(finish_completion("parent done"))
+                }
+            }
+        }
+
+        let parent_engine = Arc::new(ParentEngine {
+            calls: AtomicUsize::new(0),
+            reached_delegate_turn: tokio::sync::Notify::new(),
+            release_finish: tokio::sync::Notify::new(),
+        });
+        let mut config = hermetic_non_dgi_config(&dir);
+        config.base_url = Some(base_url);
+        config.model = Some("test-model".to_string());
+        config.max_concurrent_tasks = 1;
+        config.ports.engine = 0;
+        config.dgi_enabled = false;
+
+        let spec = JobSpec {
+            task_id: parent_id.clone(),
+            prompt: "parent task".to_string(),
+            cwd: ws.to_string_lossy().into_owned(),
+            session_id: "parent_sess".to_string(),
+            reasoning_effort: None,
+            extensions: None,
+            skills: None,
+            test_command: None,
+            timeout_ms: None,
+            overrides: Default::default(),
+        };
+        let parent_state = state.clone();
+        let parent_config = config.clone();
+        let engine_dyn: Arc<dyn ChatEngine> = parent_engine.clone();
+        let handle = tokio::spawn(async move {
+            run_job_with_engine(
+                &spec,
+                &parent_state,
+                &parent_config,
+                &engine_dyn,
+                None,
+                &receipt::Baseline::default(),
+            )
+            .await
+        });
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            parent_engine.reached_delegate_turn.notified(),
+        )
+        .await
+        .expect("parent must reach the turn after the delegate tool returns");
+
+        // While the parent holds the only slot, the child exists, is queued on
+        // the same FIFO gate (`queue_reason=slot_cap`), and holds no slot file.
+        let mut child = None;
+        for _ in 0..200 {
+            let all = registry.list().await;
+            if let Some(rec) = all
+                .into_iter()
+                .find(|r| r.parent_task_id.as_deref() == Some(parent_id.as_str()))
+                && rec.queue_reason.as_deref() == Some("slot_cap")
+            {
+                child = Some(rec);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let child = child.expect("child must be queued behind the parent's slot");
+        assert_eq!(child.status, TaskStatus::Queued);
+        assert_eq!(child.depth, 1);
+        assert_eq!(
+            child.role,
+            Some(crate::task::registry::DelegateRole::Implementer)
+        );
+        assert_eq!(child.lineage, vec![parent_id.clone()]);
+        assert_ne!(child.session_id, "parent_sess");
+        assert_eq!(
+            dunce::canonicalize(&child.cwd).unwrap(),
+            dunce::canonicalize(&ws).unwrap(),
+            "child must share the parent workspace"
+        );
+        let slot_files = std::fs::read_dir(state.task_slots())
+            .map(|rd| rd.count())
+            .unwrap_or(0);
+        assert_eq!(
+            slot_files, 1,
+            "only the parent may hold a slot; the child queues on the same gate"
+        );
+
+        parent_engine.release_finish.notify_one();
+        let parent_res = tokio::time::timeout(std::time::Duration::from_secs(30), handle)
+            .await
+            .expect("parent must finish")
+            .expect("parent join")
+            .expect("parent run succeeds");
+        assert!(parent_res.contains("parent done"), "{parent_res}");
+
+        // Once the parent releases the slot, the child runs to completion.
+        let mut child_rec = child;
+        for _ in 0..600 {
+            let latest = registry.get(&child_rec.id).await.unwrap();
+            child_rec = latest;
+            if child_rec.status.is_terminal() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(
+            child_rec.status,
+            TaskStatus::Completed,
+            "child record: {child_rec:?}"
+        );
+        assert!(
+            child_rec
+                .output
+                .as_deref()
+                .unwrap_or("")
+                .contains("child done"),
+            "child output: {:?}",
+            child_rec.output
+        );
+
+        // Child final event carries the child taskId in the child session ledger.
+        let events = EventLogger::new(&state, &child_rec.session_id).read_all();
+        let final_ev = events
+            .iter()
+            .rev()
+            .find(|e| e["type"] == "final")
+            .expect("child final event must be logged");
+        assert_eq!(
+            final_ev["taskId"], child_rec.id,
+            "child final event must carry child taskId"
+        );
+        assert_eq!(final_ev["status"], "completed");
+
+        match prev {
+            Some(v) => unsafe { std::env::set_var("CASTOR_STATE_DIR", v) },
+            None => unsafe { std::env::remove_var("CASTOR_STATE_DIR") },
+        }
+    }
+
+    /// Orchestrator-style sequential delegation: spawn an implementer child,
+    /// collect its result via the HTTP status server, then spawn a tester child
+    /// with `role=tester` in the same workspace on a distinct session. Both
+    /// children are full-tool tasks on the same registry and status server.
+    #[tokio::test]
+    async fn delegation_orchestrator_sequential_implementer_then_tester_via_http_status() {
+        use crate::task::registry::DelegateRole;
+        use crate::tools::delegate::{DelegateRequest, Delegator, LocalDelegator};
+
+        let (state, dir, _guard) = tmp_state();
+        let registry = TaskRegistry::new(&state);
+        let ws = dir.join("workspace");
+        std::fs::create_dir_all(&ws).unwrap();
+        let canonical_ws = dunce::canonicalize(&ws).unwrap();
+        let base_url = start_mock_openai_engine("child done").await;
+        std::fs::write(
+            dir.join("config.json"),
+            serde_json::to_string(&json!({
+                "launch_command": null,
+                "base_url": base_url,
+                "model": "test-model",
+                "dgi_enabled": false,
+                "max_concurrent_tasks": 4,
+                "ports": {"engine": 0, "status": 18021}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let _lock = state_dir_env_lock().lock().await;
+        // SAFETY: the lock serializes env mutation; the pin stays held until
+        // both spawned children finish so their `run_job` config loads see it.
+        let prev = std::env::var("CASTOR_STATE_DIR").ok();
+        unsafe { std::env::set_var("CASTOR_STATE_DIR", &dir) };
+
+        let status_addr = crate::task::wait::StatusServer::new(&state)
+            .serve_ephemeral()
+            .await
+            .unwrap();
+        let parent_id = registry
+            .create("orchestrator task", ws.to_str().unwrap(), "orchestrator_sess")
+            .await
+            .unwrap();
+        let delegator = LocalDelegator::new(
+            state.clone(),
+            parent_id.clone(),
+            ws.clone(),
+            ws.clone(),
+            Vec::new(),
+            0,
+            "orchestrator_sess",
+            status_addr.port(),
+        );
+        let client = reqwest::Client::new();
+
+        // 1. Spawn the implementer child.
+        let implementer = delegator
+            .delegate(DelegateRequest {
+                prompt: "implement the change".to_string(),
+                role: DelegateRole::Implementer,
+                cwd: None,
+                session_id: None,
+            })
+            .await
+            .expect("implementer delegation should spawn");
+        assert_eq!(implementer.role, DelegateRole::Implementer);
+        assert!(implementer.wait_url.starts_with(&format!(
+            "http://127.0.0.1:{}/task/{}/wait",
+            status_addr.port(),
+            implementer.task_id
+        )));
+        let rec_i = registry.get(&implementer.task_id).await.unwrap();
+        assert_eq!(rec_i.parent_task_id.as_deref(), Some(parent_id.as_str()));
+        assert_eq!(rec_i.role, Some(DelegateRole::Implementer));
+        assert_eq!(rec_i.depth, 1);
+        assert_eq!(rec_i.lineage, vec![parent_id.clone()]);
+        assert_eq!(dunce::canonicalize(&rec_i.cwd).unwrap(), canonical_ws);
+
+        // 2. Wait/collect the implementer through the real HTTP status server.
+        let resp = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            client.get(&implementer.wait_url).send(),
+        )
+        .await
+        .expect("implementer wait must return in time")
+        .expect("implementer wait request");
+        assert!(resp.status().is_success(), "status: {}", resp.status());
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["status"], "completed", "wait body: {body}");
+        assert_eq!(body["id"], implementer.task_id);
+        assert!(
+            body["output"]
+                .as_str()
+                .unwrap_or("")
+                .contains("child done"),
+            "wait body: {body}"
+        );
+
+        // 3. Spawn the tester child in the same workspace on a distinct session.
+        let tester = delegator
+            .delegate(DelegateRequest {
+                prompt: "verify the change".to_string(),
+                role: DelegateRole::Tester,
+                cwd: None,
+                session_id: None,
+            })
+            .await
+            .expect("tester delegation should spawn");
+        assert_eq!(tester.role, DelegateRole::Tester);
+        assert_ne!(tester.task_id, implementer.task_id);
+        assert_ne!(tester.session_id, implementer.session_id);
+        assert_ne!(tester.session_id, "orchestrator_sess");
+        let rec_t = registry.get(&tester.task_id).await.unwrap();
+        assert_eq!(rec_t.parent_task_id.as_deref(), Some(parent_id.as_str()));
+        assert_eq!(rec_t.role, Some(DelegateRole::Tester));
+        assert_eq!(rec_t.depth, 1);
+        assert_eq!(rec_t.lineage, vec![parent_id.clone()]);
+        assert_eq!(rec_t.cwd, rec_i.cwd, "both children share the parent workspace");
+        assert_eq!(dunce::canonicalize(&rec_t.cwd).unwrap(), canonical_ws);
+        // A tester is full-tool: no read_only flag exists on the child record.
+        let rec_t_json = serde_json::to_value(&rec_t).unwrap();
+        assert!(rec_t_json.get("read_only").is_none());
+
+        // Wait/collect the tester through the same status server.
+        let resp = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            client.get(&tester.wait_url).send(),
+        )
+        .await
+        .expect("tester wait must return in time")
+        .expect("tester wait request");
+        assert!(resp.status().is_success(), "status: {}", resp.status());
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["status"], "completed", "wait body: {body}");
+        assert_eq!(body["id"], tester.task_id);
+        assert!(
+            body["output"]
+                .as_str()
+                .unwrap_or("")
+                .contains("child done"),
+            "wait body: {body}"
+        );
+
+        match prev {
+            Some(v) => unsafe { std::env::set_var("CASTOR_STATE_DIR", v) },
+            None => unsafe { std::env::remove_var("CASTOR_STATE_DIR") },
+        }
     }
 }
