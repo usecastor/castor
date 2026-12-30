@@ -263,9 +263,12 @@ pub struct Config {
     /// explicit override for every model. When left at the built-in default
     /// (`2.5`), runtime selects the effective model's record from
     /// `evals/dgi/calibration_results.json` keyed by model id plus rubric,
-    /// probe-shape, and golden-split hashes; if no record matches, the gate
-    /// follows `dgi_fail_open` instead of applying a foreign model's margin.
-    /// Env: `CASTOR_DGI_REJECT_MARGIN`.
+    /// probe-shape (including `extra_body`), and golden-split hashes. If no
+    /// record matches, the gate never applies a foreign model's margin: by
+    /// default (`dgi_require_calibration == false`) it fails open with a
+    /// loud warning and `CALIBRATION_MISSING` ledger event; with
+    /// `dgi_require_calibration == true` it fails closed with
+    /// `DgiCalibrationError`. Env: `CASTOR_DGI_REJECT_MARGIN`.
     pub dgi_reject_margin: f64,
     /// True when `dgi_reject_margin` came from an explicit env or config-file
     /// layer rather than the built-in default. Runtime treats it as an
@@ -290,6 +293,12 @@ pub struct Config {
     /// `source: "prose_fallback"`) instead of failing the dispatch.
     /// Default `false` (fail closed). Env: `CASTOR_DGI_FAIL_OPEN`.
     pub dgi_fail_open: bool,
+    /// When `true`, a missing DGI calibration record for the effective model
+    /// is a hard `DgiCalibrationError` (explicit strict/fail-closed mode).
+    /// Default `false`: missing calibration admits the dispatch (with a loud
+    /// warning and a `calibration_error` ledger event) until live-calibrated
+    /// records ship. Env: `CASTOR_DGI_REQUIRE_CALIBRATION`.
+    pub dgi_require_calibration: bool,
     /// Reasoning open tag the runner strips from assistant content and
     /// sanitizes in tool results. Defaulting to `concat!("<th","ink>")` keeps
     /// the literal byte sequence out of the tokenizer's special-token window
@@ -502,6 +511,7 @@ pub struct Sources {
     pub reasoning_effort: Source,
     pub dgi_timeout_secs: Source,
     pub dgi_fail_open: Source,
+    pub dgi_require_calibration: Source,
     pub reasoning_open_tag: Source,
     pub reasoning_close_tag: Source,
     pub turn_timeout_secs: Source,
@@ -646,6 +656,7 @@ struct FileConfig {
     reasoning_effort: Option<String>,
     dgi_timeout_secs: Option<u64>,
     dgi_fail_open: Option<bool>,
+    dgi_require_calibration: Option<bool>,
     reasoning_open_tag: Option<String>,
     reasoning_close_tag: Option<String>,
     extra_body: Option<serde_json::Map<String, serde_json::Value>>,
@@ -1110,6 +1121,12 @@ fn load_with_rest(get_env: &dyn Fn(&str) -> Option<String>) -> Result<LoadedConf
         auto.and_then(|f| f.dgi_fail_open),
         false,
     );
+    let (dgi_require_calibration, src_dgi_require_calibration) = pick4(
+        env_bool("CASTOR_DGI_REQUIRE_CALIBRATION")?,
+        file.and_then(|f| f.dgi_require_calibration),
+        auto.and_then(|f| f.dgi_require_calibration),
+        false,
+    );
 
     // Reasoning tag delimiters: both layers plus env; the defaults are built
     // with `concat!` so the literal ` think` byte sequence never appears
@@ -1326,6 +1343,7 @@ fn load_with_rest(get_env: &dyn Fn(&str) -> Option<String>) -> Result<LoadedConf
             reasoning_effort,
             dgi_timeout_secs,
             dgi_fail_open,
+            dgi_require_calibration,
             reasoning_open_tag,
             reasoning_close_tag,
             turn_timeout_secs,
@@ -1377,6 +1395,7 @@ fn load_with_rest(get_env: &dyn Fn(&str) -> Option<String>) -> Result<LoadedConf
             reasoning_effort: src_reasoning_effort,
             dgi_timeout_secs: src_dgi_timeout_secs,
             dgi_fail_open: src_dgi_fail_open,
+            dgi_require_calibration: src_dgi_require_calibration,
             reasoning_open_tag: src_reasoning_open_tag,
             reasoning_close_tag: src_reasoning_close_tag,
             turn_timeout_secs: src_turn_timeout_secs,
@@ -1429,7 +1448,7 @@ pub fn format_loaded(loaded: &LoadedConfig) -> String {
             None => "<unset>".to_string(),
         }
     }
-    let rows: [(&str, std::borrow::Cow<'_, str>, Source); 51] = [
+    let rows: [(&str, std::borrow::Cow<'_, str>, Source); 52] = [
         ("model", opt(c.model.as_deref()).into(), s.model),
         ("base_url", opt(c.base_url.as_deref()).into(), s.base_url),
         ("api_key", secret(c.api_key.as_deref()).into(), s.api_key),
@@ -1544,6 +1563,11 @@ pub fn format_loaded(loaded: &LoadedConfig) -> String {
             "dgi_fail_open",
             c.dgi_fail_open.to_string().into(),
             s.dgi_fail_open,
+        ),
+        (
+            "dgi_require_calibration",
+            c.dgi_require_calibration.to_string().into(),
+            s.dgi_require_calibration,
         ),
         (
             "reasoning_open_tag",
@@ -1815,6 +1839,10 @@ pub fn format_json(loaded: &LoadedConfig) -> serde_json::Value {
     );
     map.insert("dgi_fail_open".into(), kv(c.dgi_fail_open, s.dgi_fail_open));
     map.insert(
+        "dgi_require_calibration".into(),
+        kv(c.dgi_require_calibration, s.dgi_require_calibration),
+    );
+    map.insert(
         "dgi_admit_cache_size".into(),
         kv(c.dgi_admit_cache_size, s.dgi_admit_cache_size),
     );
@@ -1963,6 +1991,7 @@ fn file_field_for(key: &str) -> Option<&'static str> {
         "reasoning_effort",
         "dgi_timeout_secs",
         "dgi_fail_open",
+        "dgi_require_calibration",
         "dgi_admit_cache_size",
         "extra_body",
         "turn_timeout_secs",
@@ -2109,6 +2138,7 @@ pub fn parse_config_value(key: &str, value: &str) -> Result<serde_json::Value, C
         "dgi_enabled"
         | "dgi_bypass_warm_session"
         | "dgi_fail_open"
+        | "dgi_require_calibration"
         | "workspace_skeleton_prefix"
         | "bash_bg_promote_on_timeout"
         | "cpg_cache_enabled" => {
@@ -3526,6 +3556,42 @@ mod tests {
     }
 
     #[test]
+    fn dgi_require_calibration_precedence() {
+        let l = load_case(
+            &[("CASTOR_DGI_REQUIRE_CALIBRATION", "true")],
+            Some(r#"{"dgi_require_calibration": false}"#),
+        );
+        assert_eq!(
+            (
+                l.config.dgi_require_calibration,
+                l.sources.dgi_require_calibration
+            ),
+            (true, Source::Env)
+        );
+        let l = load_case(&[], Some(r#"{"dgi_require_calibration": true}"#));
+        assert_eq!(
+            (
+                l.config.dgi_require_calibration,
+                l.sources.dgi_require_calibration
+            ),
+            (true, Source::File)
+        );
+        // Default is fail-open (false) until live calibration records ship.
+        let l = load_case(&[], None);
+        assert_eq!(
+            (
+                l.config.dgi_require_calibration,
+                l.sources.dgi_require_calibration
+            ),
+            (false, Source::Default)
+        );
+        assert_eq!(
+            parse_config_value("dgi_require_calibration", "true").unwrap(),
+            serde_json::json!(true)
+        );
+    }
+
+    #[test]
     fn dgi_kns_rendered_in_format_loaded() {
         let l = load_case(&[], None);
         let out = crate::config::format_loaded(&l);
@@ -3536,6 +3602,7 @@ mod tests {
             "dgi_reasoning_effort",
             "dgi_timeout_secs",
             "dgi_fail_open",
+            "dgi_require_calibration",
         ] {
             assert!(
                 out.contains(key),

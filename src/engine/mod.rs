@@ -47,6 +47,7 @@ pub(crate) fn test_config() -> crate::config::Config {
         dgi_reasoning_effort: "low".to_string(),
         dgi_timeout_secs: 30,
         dgi_fail_open: false,
+        dgi_require_calibration: false,
         reasoning_open_tag: concat!("<th", "ink>").to_string(),
         reasoning_close_tag: concat!("</th", "ink>").to_string(),
         turn_timeout_secs: 600,

@@ -53,6 +53,7 @@ fn live_config() -> Option<Config> {
         dgi_reasoning_effort: "low".to_string(),
         dgi_timeout_secs: 30,
         dgi_fail_open: false,
+        dgi_require_calibration: false,
         reasoning_open_tag: concat!("<th", "ink>").into(),
         reasoning_close_tag: concat!("</th", "ink>").into(),
         turn_timeout_secs: 0,

@@ -956,9 +956,11 @@ pub async fn run_job_with_engine_core(
                     }
                     Err(err) => {
                         let err_msg = format!("DgiCalibrationError: {err}");
+                        let strict = config.dgi_require_calibration;
                         let _ = logger.append(json!({
                             "type": "dgi",
-                            "verdict": "PROBE_ERROR",
+                            "verdict": "CALIBRATION_MISSING",
+                            "policy": if strict { "fail_closed" } else { "fail_open" },
                             "margin": serde_json::Value::Null,
                             "reject_margin": serde_json::Value::Null,
                             "source": "calibration_error",
@@ -966,7 +968,13 @@ pub async fn run_job_with_engine_core(
                             "calibration": serde_json::Value::Null,
                             "error": err_msg,
                         }));
-                        if !config.dgi_fail_open {
+                        if strict {
+                            tracing::warn!(
+                                session_id = %spec.session_id,
+                                model = %model,
+                                "[dgi] no matching calibration record; rejecting dispatch \
+                                 (dgi_require_calibration=true)"
+                            );
                             let _ = registry
                                 .transition(
                                     &spec.task_id,
@@ -980,7 +988,10 @@ pub async fn run_job_with_engine_core(
                         tracing::warn!(
                             session_id = %spec.session_id,
                             model = %model,
-                            "[dgi] no matching calibration record; admitting dispatch (dgi_fail_open=true)"
+                            error = %err,
+                            "[dgi] CALIBRATION MISSING: no matching calibration record for model `{model}`; \
+                             admitting dispatch without a calibrated margin \
+                             (default fail-open; set dgi_require_calibration=true for strict fail-closed)"
                         );
                         crate::mcp::dgi::DgiEvaluation {
                             verdict: crate::mcp::dgi::DgiVerdict::Admit,
@@ -2753,12 +2764,82 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Without a matching calibration record and without an explicit margin
-    /// override, the gate fails closed with a `DgiCalibrationError` instead
-    /// of silently using a default/foreign-model margin, and records the
-    /// calibration_error event in the ledger.
+    /// Default config: no calibration record exists yet for the serving model,
+    /// so the gate must NOT reject every dispatch. It fails open with a loud
+    /// warning and a CALIBRATION_MISSING ledger event, and the normal job
+    /// succeeds. (No hidden margin override / fixture.)
     #[tokio::test]
-    async fn dgi_missing_calibration_fails_closed_by_default() {
+    async fn default_config_job_succeeds_without_calibration_record() {
+        let (state, dir, _guard) = tmp_state();
+        let registry = TaskRegistry::new(&state);
+        let task_id = registry
+            .create("dgi default no calibration", dir.to_str().unwrap(), "sess_dgi_default")
+            .await
+            .unwrap();
+        let spec = JobSpec {
+            task_id: task_id.clone(),
+            prompt: "fix something".to_string(),
+            cwd: dir.to_str().unwrap().to_string(),
+            session_id: "sess_dgi_default".to_string(),
+            reasoning_effort: None,
+            extensions: None,
+            skills: None,
+            test_command: None,
+            timeout_ms: None,
+            read_only: false,
+            overrides: Default::default(),
+        };
+
+        // Built-in defaults only (dgi_enabled=true, dgi_fail_open=false,
+        // dgi_require_calibration=false, no explicit margin).
+        let mut config = default_test_config(&dir);
+        config.base_url = Some("http://127.0.0.1:1/v1".to_string());
+        config.model = Some("uncalibrated-test-model".to_string());
+        config.dgi_enabled = true;
+        assert!(!config.dgi_require_calibration);
+        assert!(!config.dgi_reject_margin_explicit);
+
+        let engine = ScriptedEngine {
+            responses: tokio::sync::Mutex::new(VecDeque::from(vec![finish_completion(
+                "admitted with default fail-open calibration policy",
+            )])),
+        };
+        let res = run_job_with_engine(
+            &spec,
+            &state,
+            &config,
+            &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>),
+            None,
+            &receipt::Baseline::default(),
+        )
+        .await
+        .expect("default-config job must succeed when no calibration record exists");
+        assert_eq!(res, "admitted with default fail-open calibration policy");
+        let rec = registry.get(&task_id).await.unwrap();
+        assert_eq!(rec.status, TaskStatus::Completed);
+        let raw = std::fs::read_to_string(
+            state
+                .sessions()
+                .join("sess_dgi_default")
+                .join("events.jsonl"),
+        )
+        .expect("ledger must exist");
+        assert!(
+            raw.contains("\"verdict\":\"CALIBRATION_MISSING\"")
+                && raw.contains("\"source\":\"calibration_error\"")
+                && raw.contains("\"policy\":\"fail_open\""),
+            "missing calibration default must log a loud fail-open calibration event, ledger was: {raw}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Explicit strict mode (`dgi_require_calibration = true`): without a
+    /// matching calibration record and without an explicit margin override,
+    /// the gate fails closed with a `DgiCalibrationError` instead of silently
+    /// using a default/foreign-model margin, and records the calibration_error
+    /// event in the ledger.
+    #[tokio::test]
+    async fn dgi_missing_calibration_fails_closed_when_required() {
         let (state, dir, _guard) = tmp_state();
         let registry = TaskRegistry::new(&state);
         let task_id = registry
@@ -2784,6 +2865,7 @@ mod tests {
         config.model = Some("uncalibrated-test-model".to_string());
         config.dgi_enabled = true;
         config.dgi_fail_open = false;
+        config.dgi_require_calibration = true;
         config.dgi_reject_margin_explicit = false;
 
         let engine = ScriptedEngine {
@@ -2819,11 +2901,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// With `dgi_fail_open = true`, a missing calibration record logs the
+    /// With default `dgi_require_calibration = false` (and even when
+    /// `dgi_fail_open = true`), a missing calibration record logs the
     /// calibration_error event but admits the dispatch instead of borrowing
     /// another model's margin or running the probe.
     #[tokio::test]
-    async fn dgi_missing_calibration_fails_open_when_configured() {
+    async fn dgi_missing_calibration_fails_open_by_default_policy() {
         let (state, dir, _guard) = tmp_state();
         let registry = TaskRegistry::new(&state);
         let task_id = registry

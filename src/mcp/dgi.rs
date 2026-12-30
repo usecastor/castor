@@ -21,15 +21,22 @@
 //!
 //! Scoring reads token 0 (`logprobs.content[0].top_logprobs`) directly:
 //! `delta_z = logsumexp(OVER*) - logsumexp(AD*)` over the choice-prefix
-//! BPE fragments, with a one-sided floor bound when a choice falls outside
-//! top-K (an ADMIT-only top-K is a confident ADMIT; reject iff
-//! `delta_z > reject_margin`). The effective reject margin comes from the
-//! per-model calibration record for the effective serving model (keyed by
-//! model id, rubric hash, probe-shape hash, and golden split hashes), or
-//! from an explicit config override. `finish_reason` `"length"` or
-//! `"stop"` both accept. When a backend omits logprobs the decode falls
-//! back to a token-0 / `content` prefix scan, failing closed unless
-//! `dgi_fail_open` is set.
+//! BPE fragments, rejecting iff `delta_z > reject_margin`. When a choice
+//! falls outside top-K, one-sided bounds are used with the same strict rule:
+//! ADMIT-only gives an upper bound `ub` (admit iff `ub <= reject_margin`,
+//! otherwise reject), OVERLOADED-only gives a lower bound `lb` (reject iff
+//! `lb > reject_margin`, otherwise admit), valid for zero and negative
+//! thresholds alike. The effective reject margin comes from the per-model
+//! calibration record for the effective serving model (keyed by model id,
+//! rubric hash, probe-shape hash -- which includes reasoning effort and
+//! `extra_body` -- and golden split hashes), or from an explicit config
+//! override. If no calibration record matches and no explicit override is
+//! set: default `dgi_require_calibration == false` fails open with a loud
+//! warning + `CALIBRATION_MISSING` ledger event; explicit
+//! `dgi_require_calibration == true` fails closed with `DgiCalibrationError`.
+//! `finish_reason` `"length"` or `"stop"` both accept. When a backend omits
+//! logprobs the decode falls back to a token-0 / `content` prefix scan,
+//! failing closed unless `dgi_fail_open` is set.
 
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -111,6 +118,133 @@ const VERDICT_OVERLOADED: &str = "OVERLOADED";
 pub const GOLDEN_SET_PATH: &str = "evals/dgi/golden_set.json";
 pub const CALIBRATION_RESULTS_PATH: &str = "evals/dgi/calibration_results.json";
 
+/// Calibration registry schema version and split roles. `calibration` is the
+/// fitting split used for threshold selection; `holdout` is untouched
+/// evaluation/reporting data and is never used to select a threshold.
+pub const CALIBRATION_REGISTRY_SCHEMA_VERSION: u64 = 2;
+pub const CALIBRATION_FIT_SPLIT: &str = "calibration";
+pub const CALIBRATION_EVAL_SPLIT: &str = "holdout";
+pub const MAX_FALSE_REJECT_RATE: f64 = 0.05;
+
+fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Validate the calibration registry document's schema and selection policy.
+/// This checks structure/policy only; it does not require records to exist
+/// (an empty registry is valid until the live sweep ships records).
+pub fn validate_calibration_registry_json(registry_json: &str) -> Result<(), String> {
+    let registry: serde_json::Value =
+        serde_json::from_str(registry_json).map_err(|e| format!("malformed JSON: {e}"))?;
+    let obj = registry
+        .as_object()
+        .ok_or_else(|| "registry must be a JSON object".to_string())?;
+    for key in obj.keys() {
+        if !matches!(
+            key.as_str(),
+            "schema_version" | "golden_set" | "selection_policy" | "records"
+        ) {
+            return Err(format!("unexpected top-level registry key `{key}`"));
+        }
+    }
+    if registry.get("schema_version").and_then(|v| v.as_u64())
+        != Some(CALIBRATION_REGISTRY_SCHEMA_VERSION)
+    {
+        return Err(format!(
+            "schema_version must be {CALIBRATION_REGISTRY_SCHEMA_VERSION}"
+        ));
+    }
+    if registry.get("golden_set").and_then(|v| v.as_str()) != Some(GOLDEN_SET_PATH) {
+        return Err(format!("golden_set must be `{GOLDEN_SET_PATH}`"));
+    }
+    let policy = registry
+        .get("selection_policy")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| "missing selection_policy object".to_string())?;
+    if policy.get("fit_split").and_then(|v| v.as_str()) != Some(CALIBRATION_FIT_SPLIT) {
+        return Err(format!(
+            "selection_policy.fit_split must be `{CALIBRATION_FIT_SPLIT}`"
+        ));
+    }
+    if policy.get("eval_split").and_then(|v| v.as_str()) != Some(CALIBRATION_EVAL_SPLIT) {
+        return Err(format!(
+            "selection_policy.eval_split must be `{CALIBRATION_EVAL_SPLIT}`"
+        ));
+    }
+    match policy.get("max_false_reject_rate").and_then(|v| v.as_f64()) {
+        Some(v) if v.is_finite() && (0.0..=1.0).contains(&v) => {}
+        _ => return Err("selection_policy.max_false_reject_rate must be in [0, 1]".to_string()),
+    }
+    match policy.get("criterion").and_then(|v| v.as_str()) {
+        Some(c) if !c.trim().is_empty() && c.contains(CALIBRATION_FIT_SPLIT) => {}
+        _ => {
+            return Err(format!(
+                "selection_policy.criterion must be non-empty and describe selection on `{CALIBRATION_FIT_SPLIT}`"
+            ));
+        }
+    }
+    let records = registry
+        .get("records")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "missing records array".to_string())?;
+    let mut seen_models = std::collections::BTreeSet::new();
+    for (index, record) in records.iter().enumerate() {
+        let model_id = record
+            .get("model_id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| format!("record {index}: missing model_id"))?;
+        if !seen_models.insert(model_id.to_string()) {
+            return Err(format!("record {index}: duplicate model_id `{model_id}`"));
+        }
+        for field in ["rubric_sha256", "probe_shape_sha256"] {
+            let value = record
+                .get(field)
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| format!("record {index}: missing {field}"))?;
+            if !is_sha256_hex(value) {
+                return Err(format!("record {index}: {field} is not a sha256 hex digest"));
+            }
+        }
+        let split_hashes = record
+            .get("split_hashes")
+            .and_then(|v| v.as_object())
+            .ok_or_else(|| format!("record {index}: missing split_hashes object"))?;
+        for split in [CALIBRATION_FIT_SPLIT, CALIBRATION_EVAL_SPLIT] {
+            let digest = split_hashes
+                .get(split)
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| format!("record {index}: missing split hash `{split}`"))?;
+            if !is_sha256_hex(digest) {
+                return Err(format!(
+                    "record {index}: split hash `{split}` is not a sha256 hex digest"
+                ));
+            }
+        }
+        match record.get("selected_margin").and_then(|v| v.as_f64()) {
+            Some(m) if m.is_finite() => {}
+            _ => return Err(format!("record {index}: selected_margin must be finite")),
+        }
+        let selection = record
+            .get("selection")
+            .and_then(|v| v.as_object())
+            .ok_or_else(|| format!("record {index}: missing selection evidence"))?;
+        if selection.get("fit_split").and_then(|v| v.as_str()) != Some(CALIBRATION_FIT_SPLIT) {
+            return Err(format!(
+                "record {index}: selection.fit_split must be `{CALIBRATION_FIT_SPLIT}`"
+            ));
+        }
+        if selection
+            .get("criterion")
+            .and_then(|v| v.as_str())
+            .is_none_or(|c| c.trim().is_empty())
+        {
+            return Err(format!("record {index}: selection.criterion must be non-empty"));
+        }
+    }
+    Ok(())
+}
+
 /// The curated golden set and the per-model calibration registry are
 /// compiled into the binary so calibration identity never depends on the
 /// process working directory.
@@ -136,7 +270,9 @@ pub fn rubric_sha256() -> String {
 
 /// The fixed probe-shape payload hashed into a calibration record. It pins
 /// the single-forward-pass decode contract (1 token, greedy, logprobs,
-/// top-20, reasoning effort, no response_format).
+/// top-20, reasoning effort, no response_format) AND the probe-affecting
+/// `extra_body` config (non-contract extra keys are sent verbatim, so any
+/// change to them changes the calibration identity).
 pub fn probe_shape(config: &crate::config::Config) -> serde_json::Value {
     json!({
         "max_tokens": 1,
@@ -146,6 +282,7 @@ pub fn probe_shape(config: &crate::config::Config) -> serde_json::Value {
         "reasoning_effort": config.dgi_reasoning_effort,
         "chat_template_kwargs": {"enable_thinking": false},
         "response_format": null,
+        "extra_body": config.extra_body,
     })
 }
 
@@ -380,13 +517,16 @@ fn admit_cache_key(
     prompt: &str,
     reject_margin: f64,
 ) -> String {
+    let extra_body = serde_json::to_string(&config.extra_body)
+        .expect("extra_body serialization is infallible");
     let payload = format!(
-        "{}\u{0}{}\u{0}{:?}\u{0}{}\u{0}{}\u{0}{}\u{0}{}",
+        "{}\u{0}{}\u{0}{:?}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}",
         classify_rubric(),
         wrap_dispatch_prompt(prompt),
         reject_margin,
         config.dgi_fail_open,
         config.dgi_reasoning_effort,
+        extra_body,
         model,
         config.base_url.as_deref().unwrap_or(""),
     );
@@ -586,30 +726,43 @@ fn verdict_and_margin_from_top_logprobs(
                 Ok((DgiVerdict::Admit, delta_z))
             }
         }
-        // Only ADMIT appeared in top-K: OVERLOADED logprob is strictly <= floor_lp.
-        // A one-sided ADMIT-only top-K is a *confident* ADMIT, never an error:
-        // the losing choice is bounded above by the top-K floor.
-        (Some(a), None) if (floor_lp - a) < -reject_margin => Ok((DgiVerdict::Admit, floor_lp - a)),
-        // Only OVERLOADED appeared in top-K: ADMIT logprob is strictly <= floor_lp.
-        (None, Some(o)) if (o - floor_lp) > reject_margin => {
-            let lb = o - floor_lp;
-            Ok((
-                DgiVerdict::Reject(vec![format!(
-                    "Model-classified monolithic multi-subsystem dispatch (OVERLOADED, lower-bound margin {lb:.3} > {reject_margin})"
-                )]),
-                lb,
-            ))
+        // Only ADMIT appeared in top-K: OVERLOADED logprob is <= floor_lp, so
+        // delta_z <= upper_bound = logsumexp(AD*) - ... in the reject
+        // direction: delta_z <= floor_lp - a = ub. Apply the same strict
+        // decision rule (reject iff score > reject_margin) to the valid upper
+        // bound. This is correct for any sign of reject_margin (including 0
+        // and negative thresholds) and keeps verdict and reported margin
+        // consistent.
+        (Some(a), None) => {
+            let ub = floor_lp - a;
+            if ub > reject_margin {
+                Ok((
+                    DgiVerdict::Reject(vec![format!(
+                        "Model-classified monolithic multi-subsystem dispatch (OVERLOADED, upper-bound margin {ub:.3} > {reject_margin})"
+                    )]),
+                    ub,
+                ))
+            } else {
+                Ok((DgiVerdict::Admit, ub))
+            }
         }
-        // One-sided but the margin cannot be bounded past the threshold from
-        // the top-K floor alone: never hard-error — a conservative admit
-        // (ADMIT-present) or fail-closed reject (OVERLOADED-present) decides.
-        (Some(_), None) => Ok((DgiVerdict::Admit, 0.0)),
-        (None, Some(_)) => Ok((
-            DgiVerdict::Reject(vec![
-                "Model-classified monolithic multi-subsystem dispatch (OVERLOADED, unbounded lower-bound margin)".into(),
-            ]),
-            0.0,
-        )),
+        // Only OVERLOADED appeared in top-K: ADMIT logprob is <= floor_lp, so
+        // delta_z >= lb = o - floor_lp. Reject only when that lower bound
+        // proves delta_z > reject_margin; otherwise admit with the bound.
+        // Also sign-correct for 0 and negative thresholds.
+        (None, Some(o)) => {
+            let lb = o - floor_lp;
+            if lb > reject_margin {
+                Ok((
+                    DgiVerdict::Reject(vec![format!(
+                        "Model-classified monolithic multi-subsystem dispatch (OVERLOADED, lower-bound margin {lb:.3} > {reject_margin})"
+                    )]),
+                    lb,
+                ))
+            } else {
+                Ok((DgiVerdict::Admit, lb))
+            }
+        }
         (None, None) => Err("top_logprobs missing probe choices".into()),
     }
 }
@@ -649,11 +802,46 @@ fn wrap_dispatch_prompt(prompt: &str) -> String {
 /// `chat_template_kwargs`) are re-asserted so a stray `extra_body` entry can
 /// never break the probe contract.
 fn probe_request(model: &str, prompt: &str, config: &crate::config::Config) -> serde_json::Value {
+    // Keys that can change the probe contract, sampling, decoding, or prompt
+    // framing. They are always dropped from extra_body and re-asserted (or
+    // left absent) below, so hostile extra_body entries can never break the
+    // classifier.
+    const PROBE_CONTRACT_KEYS: &[&str] = &[
+        "model",
+        "messages",
+        "stream",
+        "max_tokens",
+        "max_completion_tokens",
+        "temperature",
+        "top_p",
+        "top_k",
+        "logprobs",
+        "top_logprobs",
+        "response_format",
+        "logit_bias",
+        "seed",
+        "reasoning",
+        "reasoning_effort",
+        "chat_template",
+        "chat_template_kwargs",
+        "n",
+        "best_of",
+        "stop",
+        "echo",
+        "presence_penalty",
+        "frequency_penalty",
+    ];
     let mut body = serde_json::Map::new();
     if let Some(extra) = config.extra_body.as_ref() {
         for (k, v) in extra {
+            if PROBE_CONTRACT_KEYS.contains(&k.as_str()) {
+                continue;
+            }
             body.insert(k.clone(), v.clone());
         }
+    }
+    for key in PROBE_CONTRACT_KEYS {
+        body.remove(*key);
     }
     // Probe-critical keys win over extra_body.
     body.insert("model".into(), json!(model));
@@ -1464,21 +1652,29 @@ mod tests {
         let loaded = crate::config::load_isolated_defaults().unwrap();
         crate::config::remove_isolated_cfg_dir(&loaded.config.state_dir);
         let mut cfg = loaded.config;
-        // A hostile extra_body that tries to override probe-critical keys.
+        // A hostile extra_body that tries to override probe-critical keys,
+        // including response_format/logit_bias/seed/chat_template/reasoning.
         cfg.extra_body = Some(serde_json::Map::from_iter([
             (
                 "chat_template_kwargs".to_string(),
                 json!({"thinking": true}),
             ),
+            ("chat_template".to_string(), json!("hostile-template")),
             ("max_tokens".to_string(), json!(8)),
             ("temperature".to_string(), json!(0.9)),
             ("logprobs".to_string(), json!(false)),
+            ("reasoning".to_string(), json!({"effort": "high"})),
             ("reasoning_effort".to_string(), json!("high")),
+            ("response_format".to_string(), json!({"type": "json_object"})),
+            ("logit_bias".to_string(), json!({"123": 100})),
+            ("seed".to_string(), json!(42)),
             ("model".to_string(), json!("wrong-model")),
+            ("custom_harmless_key".to_string(), json!("keep-me")),
         ]));
         let req = probe_request("qwen4", "task", &cfg);
-        // Non-critical extra keys flow through.
+        // Non-contract extra keys flow through.
         assert_eq!(req["stream"], json!(false));
+        assert_eq!(req["custom_harmless_key"], json!("keep-me"));
         // Probe-critical keys are re-asserted AFTER the merge.
         assert_eq!(req["model"], json!("qwen4"));
         assert_eq!(req["max_tokens"], json!(1));
@@ -1491,7 +1687,121 @@ mod tests {
         );
         assert!(req["messages"].is_array());
         assert_eq!(req["top_logprobs"], json!(20));
+        // Contract-breaking keys from extra_body are stripped entirely.
         assert!(req.get("response_format").is_none());
+        assert!(req.get("logit_bias").is_none());
+        assert!(req.get("seed").is_none());
+        assert!(req.get("reasoning").is_none());
+        assert!(req.get("chat_template").is_none());
+    }
+
+    #[test]
+    fn probe_shape_and_cache_identity_include_extra_body() {
+        let loaded = crate::config::load_isolated_defaults().unwrap();
+        crate::config::remove_isolated_cfg_dir(&loaded.config.state_dir);
+        let mut cfg = loaded.config;
+        let baseline = probe_shape_sha256(&cfg);
+        cfg.extra_body = Some(serde_json::Map::from_iter([(
+            "custom_flag".to_string(),
+            json!(1),
+        )]));
+        let changed = probe_shape_sha256(&cfg);
+        assert_ne!(
+            baseline, changed,
+            "probe_shape_sha256 must change when extra_body changes"
+        );
+        assert_eq!(probe_shape(&cfg)["extra_body"], json!({"custom_flag": 1}));
+        let mut cfg2 = cfg.clone();
+        cfg2.dgi_reasoning_effort = "high".to_string();
+        assert_ne!(
+            changed,
+            probe_shape_sha256(&cfg2),
+            "probe_shape_sha256 must change when reasoning effort changes"
+        );
+        let key1 = admit_cache_key(&cfg, "model", "prompt", 0.75);
+        let mut cfg3 = cfg.clone();
+        cfg3.extra_body = Some(serde_json::Map::from_iter([(
+            "custom_flag".to_string(),
+            json!(2),
+        )]));
+        let key2 = admit_cache_key(&cfg3, "model", "prompt", 0.75);
+        assert_ne!(
+            key1, key2,
+            "admit cache key must change when extra_body changes"
+        );
+    }
+
+    #[test]
+    fn one_sided_bounds_handle_zero_and_negative_thresholds() {
+        // ADMIT-only with upper bound ub = -0.4 (AD -0.1, floor -0.5).
+        let admit_only_ub_neg04 = json!([
+            {"token": "AD", "logprob": -0.1},
+            {"token": "The", "logprob": -0.5}
+        ]);
+        // ub = -0.4 <= 0.0 -> admit at margin 0.
+        let (v, m) =
+            verdict_and_margin_from_top_logprobs(&admit_only_ub_neg04, 0.0).unwrap();
+        assert_eq!(v, DgiVerdict::Admit);
+        assert!((m - -0.4).abs() < 1e-12);
+        // ub = -0.4 > -2.0 -> reject at margin -2.0 (cannot prove admission).
+        let (v, m) =
+            verdict_and_margin_from_top_logprobs(&admit_only_ub_neg04, -2.0).unwrap();
+        assert!(v.is_reject());
+        assert!((m - -0.4).abs() < 1e-12);
+
+        // ADMIT-only with ub = -2.0 exactly: boundary is admit (reject iff >).
+        let admit_only_ub_neg20 = json!([
+            {"token": "AD", "logprob": -0.1},
+            {"token": "The", "logprob": -2.1}
+        ]);
+        for threshold in [0.0, -2.0] {
+            let (v, m) =
+                verdict_and_margin_from_top_logprobs(&admit_only_ub_neg20, threshold).unwrap();
+            assert_eq!(v, DgiVerdict::Admit, "threshold {threshold}");
+            assert!((m - -2.0).abs() < 1e-12);
+        }
+
+        // OVERLOADED-only with lb = 2.0 (OVER -0.1, floor -2.1): reject at
+        // both margin 0 and margin -2 (lb > threshold).
+        let over_only_lb_20 = json!([
+            {"token": "OVER", "logprob": -0.1},
+            {"token": "The", "logprob": -2.1}
+        ]);
+        for threshold in [0.0, -2.0] {
+            let (v, m) =
+                verdict_and_margin_from_top_logprobs(&over_only_lb_20, threshold).unwrap();
+            assert!(v.is_reject(), "threshold {threshold}");
+            assert!((m - 2.0).abs() < 1e-12);
+        }
+
+        // OVERLOADED-only with lb = 0.0 exactly: boundary is admit at margin
+        // 0 (reject iff > 0), but reject at margin -2.0 (0 > -2).
+        let over_only_lb_00 = json!([
+            {"token": "OVER", "logprob": -1.0},
+            {"token": "The", "logprob": -1.0}
+        ]);
+        let (v, m) = verdict_and_margin_from_top_logprobs(&over_only_lb_00, 0.0).unwrap();
+        assert_eq!(v, DgiVerdict::Admit);
+        assert!(m.abs() < 1e-12);
+        let (v, m) = verdict_and_margin_from_top_logprobs(&over_only_lb_00, -2.0).unwrap();
+        assert!(v.is_reject());
+        assert!(m.abs() < 1e-12);
+
+        // ADMIT-only with ub = 0.0 exactly: boundary at margin 0 admits.
+        let admit_only_ub_00 = json!([
+            {"token": "AD", "logprob": -1.0},
+            {"token": "The", "logprob": -1.0}
+        ]);
+        for threshold in [0.0, -2.0] {
+            let (v, m) =
+                verdict_and_margin_from_top_logprobs(&admit_only_ub_00, threshold).unwrap();
+            if threshold == 0.0 {
+                assert_eq!(v, DgiVerdict::Admit);
+            } else {
+                assert!(v.is_reject());
+            }
+            assert!(m.abs() < 1e-12);
+        }
     }
 
     #[test]
@@ -2099,6 +2409,46 @@ mod tests {
         let _ = evaluate_configured_model_probe_with_metrics(&cfg, "test-model", prompt, &http)
             .await
             .unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        reset_admit_cache_for_tests();
+    }
+
+    /// Probe-affecting `extra_body` is part of the admit-cache key: changing
+    /// a non-contract extra_body entry must force a fresh forward pass.
+    #[tokio::test]
+    async fn admit_cache_invalidates_on_extra_body_change() {
+        let _guard = CACHE_TEST_LOCK.lock().await;
+        reset_admit_cache_for_tests();
+        let (mut cfg, http, calls) = counting_server().await;
+        cfg.dgi_admit_cache_size = 256;
+        cfg.extra_body = Some(serde_json::Map::from_iter([(
+            "custom_flag".to_string(),
+            json!(1),
+        )]));
+
+        let prompt = "Extra-body-scoped admission check";
+        let first = evaluate_configured_model_probe_with_metrics(&cfg, "test-model", prompt, &http)
+            .await
+            .unwrap();
+        assert_eq!(first.verdict, DgiVerdict::Admit);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Same extra_body: cache hit, no forward pass.
+        let _ = evaluate_configured_model_probe_with_metrics(&cfg, "test-model", prompt, &http)
+            .await
+            .unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Changing extra_body invalidates the cached verdict.
+        cfg.extra_body = Some(serde_json::Map::from_iter([(
+            "custom_flag".to_string(),
+            json!(2),
+        )]));
+        let after = evaluate_configured_model_probe_with_metrics(&cfg, "test-model", prompt, &http)
+            .await
+            .unwrap();
+        assert_eq!(after.verdict, DgiVerdict::Admit);
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
 
         reset_admit_cache_for_tests();

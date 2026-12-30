@@ -2,9 +2,10 @@
   "schema_version": 2,
   "golden_set": "evals/dgi/golden_set.json",
   "selection_policy": {
-    "fit_split": "holdout",
+    "fit_split": "calibration",
+    "eval_split": "holdout",
     "max_false_reject_rate": 0.05,
-    "criterion": "maximize holdout recall subject to false_reject_rate <= max_false_reject_rate; tie-break lower false_reject_rate, then higher precision, then higher margin"
+    "criterion": "maximize calibration recall subject to false_reject_rate <= max_false_reject_rate; tie-break lower false_reject_rate, then higher precision, then higher margin"
   },
   "records": []
 }
