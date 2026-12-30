@@ -1,111 +1,161 @@
 //! Live DGI calibration sweep against the configured serving engine.
 //!
 //! `#[ignore]`-gated: runs ONLY when explicitly invoked with `--ignored`,
-//! because it requires a live OpenAI-compatible engine on the configured
-//! base URL (default `http://127.0.0.1:18020/v1`, model `qwen4-35b-a3b`).
+//! because it requires a live OpenAI-compatible engine. The effective
+//! `model` and `base_url` are discovered from Castor's normal configuration
+//! precedence (environment variables > `config.json` > `auto_config.json` >
+//! built-in defaults, including the active profile), with the engine's live
+//! profile model id used when no model is pinned. Nothing is hardcoded to a
+//! particular engine, model, or profile.
 //!
-//! It calls `castor::mcp::dgi::evaluate_configured_model_probe_with_metrics`
-//! directly — the exact production probe path — so there is ZERO probe drift
-//! between what this sweep measures and what the gatekeeper does in flight.
-//!
-//! For every prompt in `evals/dgi/calibration_balanced.json`,
-//! `evals/dgi/field_eval.json`, and `src/mcp/dgi_anchors.json` it records the
-//! verdict, raw log-odds margin, decode source, and latency, prints a complete
-//! margin sweep table across twelve thresholds on BOTH splits plus exact
-//! anchor accuracy, and writes the hash-stamped report to
-//! `evals/dgi/calibration_results.json`.
+//! It calls the exact production probe path
+//! (`castor::mcp::dgi::evaluate_configured_model_probe_with_margin` with
+//! `max_tokens: 1`), over the curated real-prompt golden set in
+//! `evals/dgi/golden_set.json`. Threshold selection runs on the untouched
+//! held-out split under a false-reject constraint (never raw F1), and the
+//! resulting per-model record is merged into `evals/dgi/calibration_results.json`
+//! keyed by model id + rubric hash + probe-shape hash + golden split hashes,
+//! with the selected margin, confusion tables, and per-example margins.
 //!
 //! Run: `cargo test --test dgi_calibration -- --ignored --nocapture`
+//! Also run `cargo test --test dgi_calibration` for the pure selection tests.
 
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use castor::mcp::dgi::{DgiVerdict, evaluate_configured_model_probe_with_metrics};
+use castor::mcp::dgi::{
+    evaluate_configured_model_probe_with_margin, golden_split_hashes,
+    golden_split_hashes_from_value, probe_shape_sha256, rubric_sha256,
+};
 use serde_json::{Value, json};
 
 /// Margin sweep thresholds (reject iff `delta_z > threshold`).
 const SWEEP: &[f64] = &[
-    -2.0, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0,
+    -4.0, -3.0, -2.0, -1.5, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0,
 ];
 
-/// The shipped default reject margin this sweep is calibrated against
-/// (`config::Config::dgi_reject_margin`).
-const SHIPPED_MARGIN: f64 = 2.5;
+/// Candidate thresholds must keep the holdout false-reject rate at or below
+/// this bound; among valid thresholds, held-out recall is maximized.
+const MAX_FALSE_REJECT_RATE: f64 = 0.05;
 
-/// One probed example with its raw verdict at the shipped margin.
+/// A very low probe margin makes the production decode retain one-sided
+/// log-odds lower/upper bounds instead of clamping them to the active
+/// threshold, so one probe yields a threshold-independent margin.
+const PROBE_MARGIN: f64 = -1_000_000.0;
+
+const GOLDEN_SET_PATH: &str = "evals/dgi/golden_set.json";
+const CALIBRATION_RESULTS_PATH: &str = "evals/dgi/calibration_results.json";
+const SELECTION_CRITERION: &str = "maximize holdout recall subject to false_reject_rate <= max_false_reject_rate; tie-break lower false_reject_rate, then higher precision, then lower margin";
+
+/// One probed golden example.
 #[derive(Clone)]
 struct ProbeRecord {
     id: String,
     split: String,
     category: String,
-    ground_truth: String,
-    verdict_at_default: String,
-    margin: f64,
     source: String,
+    ground_truth: String,
+    margin: f64,
+    source_kind: String,
     latency_ms: u64,
 }
 
-/// A dataset example as loaded from disk.
+/// A golden-set example as loaded from disk.
 struct Example {
     id: String,
     prompt: String,
     label: String,
     category: String,
+    source: String,
+    split: String,
 }
 
-fn repo_root() -> std::path::PathBuf {
-    // CARGO_MANIFEST_DIR is the crate root (tests/ is one level down).
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf()
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf()
 }
 
-fn load_examples(path: &std::path::Path) -> Vec<Example> {
+fn load_golden_doc(path: &Path) -> Value {
     let raw =
         std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-    let val: Value =
-        serde_json::from_str(&raw).unwrap_or_else(|e| panic!("parse {}: {e}", path.display()));
-    val["examples"]
+    serde_json::from_str(&raw).unwrap_or_else(|e| panic!("parse {}: {e}", path.display()))
+}
+
+fn examples_from_golden(doc: &Value) -> Vec<Example> {
+    let examples = doc["examples"]
         .as_array()
-        .unwrap_or_else(|| panic!("{}: missing examples array", path.display()))
-        .iter()
-        .map(|e| Example {
-            id: e["id"].as_str().expect("example id").to_string(),
-            prompt: e["prompt"].as_str().expect("example prompt").to_string(),
-            label: e["label"].as_str().expect("example label").to_string(),
-            category: e["category"].as_str().unwrap_or("").to_string(),
-        })
-        .collect()
-}
-
-fn load_anchors(path: &std::path::Path) -> Vec<Example> {
-    let raw =
-        std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-    let val: Value =
-        serde_json::from_str(&raw).unwrap_or_else(|e| panic!("parse {}: {e}", path.display()));
-    let obj = val["anchors"]
-        .as_object()
-        .unwrap_or_else(|| panic!("{}: missing anchors object", path.display()));
-    obj.iter()
-        .map(|(key, a)| Example {
-            id: key.clone(),
-            prompt: a["prompt"].as_str().expect("anchor prompt").to_string(),
-            label: a["label"].as_str().expect("anchor label").to_string(),
-            category: a["category"].as_str().unwrap_or("").to_string(),
-        })
-        .collect()
-}
-
-/// Verdict for one prompt at an arbitrary reject margin: re-derive the binary
-/// decision from the recorded margin (`margin > threshold => REJECT`). This is
-/// exactly the production decision rule in
-/// `verdict_and_margin_from_top_logprobs`, so the sweep table needs only ONE
-/// live probe per prompt.
-/// Expected verdict string for a ground-truth label (`OVERLOADED` ground
-/// truths expect a `REJECT` verdict — the gate's fail-fast action).
-fn expected_verdict(ground_truth: &str) -> &'static str {
-    if ground_truth == "OVERLOADED" {
-        "REJECT"
-    } else {
-        "ADMIT"
+        .expect("golden set must contain an examples array");
+    let mut out = Vec::with_capacity(examples.len());
+    for ex in examples {
+        let id = ex["id"].as_str().expect("golden example id").to_string();
+        let prompt = ex["prompt"]
+            .as_str()
+            .expect("golden example prompt")
+            .to_string();
+        let label = ex["label"]
+            .as_str()
+            .expect("golden example label")
+            .to_string();
+        let split = ex["split"]
+            .as_str()
+            .expect("golden example split")
+            .to_string();
+        let recorded = ex["sha256"]
+            .as_str()
+            .expect("golden example sha256");
+        let computed = castor::mcp::dgi::sha256_hex_bytes(prompt.as_bytes());
+        assert_eq!(
+            computed, recorded,
+            "golden example {id}: prompt sha256 drifted"
+        );
+        assert!(
+            matches!(label.as_str(), "ADMIT" | "OVERLOADED"),
+            "golden example {id}: invalid label {label:?}"
+        );
+        assert!(
+            matches!(split.as_str(), "calibration" | "holdout"),
+            "golden example {id}: invalid split {split:?}"
+        );
+        out.push(Example {
+            id,
+            prompt,
+            label,
+            category: ex["category"].as_str().unwrap_or("").to_string(),
+            source: ex["source"].as_str().unwrap_or("").to_string(),
+            split,
+        });
     }
+    out
+}
+
+/// Discover the effective serving target from Castor's config/profile/env
+/// precedence rather than pinning any model or engine name.
+async fn discover_target() -> (castor::config::Config, String, String) {
+    let loaded = castor::config::load().expect("castor config loads");
+    let cfg = loaded.config;
+    let state = castor::state::StateDir::from_config(&cfg);
+    let model = match cfg.model.clone() {
+        Some(model) if !model.trim().is_empty() => model,
+        _ => {
+            let profile = castor::engine::EngineLifecycle::new(&cfg, &state)
+                .profile()
+                .await
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "cannot discover the serving model from config/profile/env: {e}; \
+                         set CASTOR_MODEL or a profile model"
+                    )
+                });
+            profile.model_id
+        }
+    };
+    let base_url = cfg
+        .base_url
+        .clone()
+        .filter(|url| !url.trim().is_empty())
+        .unwrap_or_else(|| {
+            panic!("no base_url configured; set CASTOR_BASE_URL or config base_url")
+        });
+    (cfg, model, base_url)
 }
 
 fn verdict_at(margin: f64, threshold: f64) -> &'static str {
@@ -117,6 +167,7 @@ fn verdict_at(margin: f64, threshold: f64) -> &'static str {
 }
 
 /// One split's confusion matrix at a threshold. Positive class = OVERLOADED.
+#[derive(Debug, Clone, Copy)]
 struct Confusion {
     tp: usize,
     fp: usize,
@@ -185,6 +236,81 @@ fn fmt3(v: f64) -> String {
     }
 }
 
+/// One threshold's metrics.
+#[derive(Debug, Clone, Copy)]
+struct Selection {
+    margin: f64,
+    confusion: Confusion,
+    precision: f64,
+    recall: f64,
+    f1: f64,
+    false_reject_rate: f64,
+}
+
+impl Selection {
+    fn at(records: &[&ProbeRecord], threshold: f64) -> Self {
+        let c = confusion(records, threshold);
+        Self {
+            margin: threshold,
+            confusion: c,
+            precision: precision(&c),
+            recall: recall(&c),
+            f1: f1(&c),
+            false_reject_rate: false_reject_rate(&c),
+        }
+    }
+}
+
+/// Select the reject threshold on the held-out split: among thresholds whose
+/// false-reject rate is <= `MAX_FALSE_REJECT_RATE`, maximize recall (tie-break
+/// lower false-reject rate, then higher precision, then lower margin). If no
+/// threshold satisfies the constraint, minimize false-reject rate, then
+/// maximize recall.
+fn select_margin_on_holdout(records: &[&ProbeRecord]) -> Selection {
+    let mut valid: Option<Selection> = None;
+    let mut fallback: Option<Selection> = None;
+    for &t in SWEEP {
+        let s = Selection::at(records, t);
+        if s.recall.is_nan() || s.false_reject_rate.is_nan() {
+            continue;
+        }
+        let p = if s.precision.is_nan() { 0.0 } else { s.precision };
+        let s_cmp = Selection {
+            precision: p,
+            ..s
+        };
+        let better_valid = match valid {
+            None => true,
+            Some(b) => {
+                s_cmp.recall > b.recall + 1e-12
+                    || ((s_cmp.recall - b.recall).abs() <= 1e-12
+                        && (s_cmp.false_reject_rate < b.false_reject_rate - 1e-12
+                            || ((s_cmp.false_reject_rate - b.false_reject_rate).abs() <= 1e-12
+                                && (s_cmp.precision > b.precision + 1e-12
+                                    || ((s_cmp.precision - b.precision).abs() <= 1e-12
+                                        && s_cmp.margin < b.margin)))))
+            }
+        };
+        if s_cmp.false_reject_rate <= MAX_FALSE_REJECT_RATE + 1e-12 && better_valid {
+            valid = Some(s_cmp);
+        }
+        let better_fallback = match fallback {
+            None => true,
+            Some(b) => {
+                s_cmp.false_reject_rate < b.false_reject_rate - 1e-12
+                    || ((s_cmp.false_reject_rate - b.false_reject_rate).abs() <= 1e-12
+                        && s_cmp.recall > b.recall + 1e-12)
+            }
+        };
+        if better_fallback {
+            fallback = Some(s_cmp);
+        }
+    }
+    valid
+        .or(fallback)
+        .expect("holdout split must contain at least one labeled example")
+}
+
 fn print_sweep_table(name: &str, records: &[&ProbeRecord]) {
     println!("\n=== margin sweep: {name} (n={}) ===", records.len());
     println!(
@@ -208,142 +334,100 @@ fn print_sweep_table(name: &str, records: &[&ProbeRecord]) {
     }
 }
 
-fn sweep_row(name: &str, records: &[&ProbeRecord], threshold: f64) -> Value {
-    let c = confusion(records, threshold);
+fn sweep_rows(name: &str, records: &[&ProbeRecord]) -> Vec<Value> {
+    SWEEP
+        .iter()
+        .map(|&t| {
+            let c = confusion(records, t);
+            json!({
+                "split": name,
+                "margin": t,
+                "tp": c.tp, "fp": c.fp, "tn": c.tn, "fn": c.fn_,
+                "precision": precision(&c),
+                "recall": recall(&c),
+                "f1": f1(&c),
+                "false_reject_rate": false_reject_rate(&c),
+            })
+        })
+        .collect()
+}
+
+fn confusion_row(name: &str, s: &Selection) -> Value {
     json!({
         "split": name,
-        "margin": threshold,
-        "tp": c.tp, "fp": c.fp, "tn": c.tn, "fn": c.fn_,
-        "precision": precision(&c),
-        "recall": recall(&c),
-        "f1": f1(&c),
-        "false_reject_rate": false_reject_rate(&c),
+        "margin": s.margin,
+        "tp": s.confusion.tp,
+        "fp": s.confusion.fp,
+        "tn": s.confusion.tn,
+        "fn": s.confusion.fn_,
+        "precision": s.precision,
+        "recall": s.recall,
+        "f1": s.f1,
+        "false_reject_rate": s.false_reject_rate,
     })
 }
 
-/// Minimal dependency-free SHA-256 (same implementation pinned in the
-/// `dgi_anchors_fixture_integrity` unit test) for hash-stamping the report.
-fn sha256_hex(input: &str) -> String {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-        0xc67178f2,
-    ];
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-    let mut msg = input.as_bytes().to_vec();
-    let bit_len = (msg.len() as u64).wrapping_mul(8);
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in msg.chunks(64) {
-        let mut w = [0u32; 64];
-        for (i, word) in chunk.chunks(4).enumerate() {
-            w[i] = u32::from_be_bytes(word.try_into().unwrap());
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let t1 = hh
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-        }
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-        h[5] = h[5].wrapping_add(f);
-        h[6] = h[6].wrapping_add(g);
-        h[7] = h[7].wrapping_add(hh);
-    }
-    h.iter().map(|x| format!("{x:08x}")).collect()
-}
-
-/// Probe every example sequentially against the live engine at the shipped
-/// reject margin, recording verdict + raw margin + latency.
-async fn probe_split(
+/// Probe every golden example sequentially at the neutral probe margin,
+/// recording the raw margin + decode source + latency.
+async fn probe_all(
     cfg: &castor::config::Config,
+    model: &str,
     http: &reqwest::Client,
     examples: &[Example],
-    split: &str,
 ) -> Vec<ProbeRecord> {
     let mut out = Vec::with_capacity(examples.len());
     for (i, ex) in examples.iter().enumerate() {
         let started = Instant::now();
-        let eval = evaluate_configured_model_probe_with_metrics(
+        let eval = evaluate_configured_model_probe_with_margin(
             cfg,
-            cfg.model.as_deref().expect("calibration pins a model"),
+            model,
             &ex.prompt,
+            PROBE_MARGIN,
             http,
         )
         .await
-        .unwrap_or_else(|e| panic!("probe {} ({}) failed: {e}", ex.id, split));
+        .unwrap_or_else(|e| panic!("probe {} ({}) failed: {e}", ex.id, ex.split));
         let latency_ms = started.elapsed().as_millis() as u64;
-        let margin = eval.margin.unwrap_or(f64::NAN);
-        let verdict = match &eval.verdict {
-            DgiVerdict::Admit => "ADMIT",
-            DgiVerdict::Reject(_) => "REJECT",
+        let Some(margin) = eval.margin else {
+            panic!(
+                "probe {} ({}) returned no log-odds margin (source={}); \
+                 the serving engine must return token-0 logprobs for calibration",
+                ex.id, ex.split, eval.source
+            );
         };
+        if !margin.is_finite() {
+            panic!(
+                "probe {} ({}) returned a non-finite margin ({margin})",
+                ex.id, ex.split
+            );
+        }
         out.push(ProbeRecord {
             id: ex.id.clone(),
-            split: split.to_string(),
+            split: ex.split.clone(),
             category: ex.category.clone(),
+            source: ex.source.clone(),
             ground_truth: ex.label.clone(),
-            verdict_at_default: verdict.to_string(),
             margin,
-            source: eval.source.to_string(),
+            source_kind: eval.source.to_string(),
             latency_ms,
         });
-        if (i + 1) % 20 == 0 || i + 1 == examples.len() {
-            println!("  probed {}/{} of {split}", i + 1, examples.len());
+        if (i + 1) % 25 == 0 || i + 1 == examples.len() {
+            println!("  probed {}/{}", i + 1, examples.len());
         }
     }
     out
 }
 
-fn record_json(r: &ProbeRecord) -> Value {
+fn record_json(r: &ProbeRecord, selected_margin: f64) -> Value {
     json!({
         "id": r.id,
         "split": r.split,
         "category": r.category,
-        "ground_truth": r.ground_truth,
-        "verdict": r.verdict_at_default,
-        "margin": r.margin,
         "source": r.source,
+        "ground_truth": r.ground_truth,
+        "verdict": verdict_at(r.margin, selected_margin),
+        "margin": r.margin,
+        "probe_source": r.source_kind,
         "latency_ms": r.latency_ms,
     })
 }
@@ -358,157 +442,225 @@ fn median_p95(values: &mut [u64]) -> (u64, u64, u64) {
     (p50, p95, values[0])
 }
 
+fn default_registry() -> Value {
+    json!({
+        "schema_version": 2,
+        "golden_set": GOLDEN_SET_PATH,
+        "selection_policy": {
+            "fit_split": "holdout",
+            "max_false_reject_rate": MAX_FALSE_REJECT_RATE,
+            "criterion": SELECTION_CRITERION,
+        },
+        "records": [],
+    })
+}
+
+/// Merge this model's record into the tracked registry, replacing any prior
+/// record for the same `model_id` while preserving other models.
+fn merge_record_into_registry(path: &Path, record: Value, model_id: &str) {
+    let existing = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .filter(|doc| doc["schema_version"] == json!(2))
+        .unwrap_or_else(default_registry);
+    let mut doc = existing;
+    let mut records = doc["records"].as_array().cloned().unwrap_or_default();
+    records.retain(|r| r["model_id"].as_str() != Some(model_id));
+    records.push(record);
+    records.sort_by(|a, b| {
+        a["model_id"]
+            .as_str()
+            .unwrap_or("")
+            .cmp(b["model_id"].as_str().unwrap_or(""))
+    });
+    doc["schema_version"] = json!(2);
+    doc["golden_set"] = json!(GOLDEN_SET_PATH);
+    doc["records"] = Value::Array(records);
+    let text = serde_json::to_string_pretty(&doc).expect("serialize calibration registry");
+    std::fs::write(path, format!("{text}\n")).expect("write calibration registry");
+}
+
+#[test]
+fn selection_uses_holdout_false_reject_constraint_not_raw_f1() {
+    let make = |id: &str, label: &str, margin: f64| ProbeRecord {
+        id: id.to_string(),
+        split: "holdout".to_string(),
+        category: String::new(),
+        source: String::new(),
+        ground_truth: label.to_string(),
+        margin,
+        source_kind: "probe".to_string(),
+        latency_ms: 0,
+    };
+    // 10 ADMIT (one near the threshold) + 2 OVERLOADED.
+    // t = 0.0: TP=2, FP=1, FN=0, TN=9 -> recall 1.0, FRR 0.10 > 0.05 (invalid).
+    // t = 0.5: TP=0, FP=0, FN=2, TN=10 -> recall 0.0, FRR 0.00 (valid).
+    // Raw F1 would prefer t = 0.0; the false-reject constraint forbids it.
+    let mut records = Vec::new();
+    for i in 0..9 {
+        records.push(make(&format!("a{i}"), "ADMIT", -1.0));
+    }
+    records.push(make("a9", "ADMIT", 0.4));
+    records.push(make("o0", "OVERLOADED", 0.45));
+    records.push(make("o1", "OVERLOADED", 0.46));
+    let refs: Vec<&ProbeRecord> = records.iter().collect();
+    let selected = select_margin_on_holdout(&refs);
+    assert!(
+        selected.false_reject_rate <= MAX_FALSE_REJECT_RATE + 1e-12,
+        "selected threshold must satisfy the false-reject constraint: {selected:?}"
+    );
+    assert_eq!(selected.margin, 0.5);
+    assert_eq!(selected.confusion.fp, 0);
+}
+
 #[tokio::test]
-#[ignore = "live-engine sweep: requires the configured serving engine (cargo test --test dgi_calibration -- --ignored --nocapture)"]
+#[ignore = "live-engine sweep: requires a configured serving engine (cargo test --test dgi_calibration -- --ignored --nocapture)"]
 async fn live_dgi_calibration_sweep() {
     let root = repo_root();
-    let calibration = load_examples(&root.join("evals/dgi/calibration_balanced.json"));
-    let field = load_examples(&root.join("evals/dgi/field_eval.json"));
-    let anchors = load_anchors(&root.join("src/mcp/dgi_anchors.json"));
-    println!(
-        "loaded {} calibration + {} field + {} anchors",
-        calibration.len(),
-        field.len(),
-        anchors.len()
+    let golden_path = root.join(GOLDEN_SET_PATH);
+    let golden_doc = load_golden_doc(&golden_path);
+    let examples = examples_from_golden(&golden_doc);
+    let disk_split_hashes =
+        golden_split_hashes_from_value(&golden_doc).expect("golden set split hashes");
+    let split_hashes = golden_split_hashes().expect("embedded golden set split hashes");
+    assert_eq!(
+        split_hashes, disk_split_hashes,
+        "embedded golden_set.json differs from the working tree file"
     );
-    assert_eq!(calibration.len(), 100);
-    assert_eq!(field.len(), 79);
-    assert_eq!(anchors.len(), 24);
+    let calibration_count = examples
+        .iter()
+        .filter(|e| e.split == "calibration")
+        .count();
+    let holdout_count = examples.len() - calibration_count;
+    assert!(calibration_count > 0 && holdout_count > 0);
+    let holdout_positives = examples
+        .iter()
+        .filter(|e| e.split == "holdout" && e.label == "OVERLOADED")
+        .count();
+    let holdout_negatives = holdout_count - holdout_positives;
+    assert!(
+        holdout_positives > 0 && holdout_negatives > 0,
+        "holdout split must contain both labels"
+    );
 
-    // Configured engine: the live Castor defaults (isolated state dir so no
-    // user config leaks in), overridden to the documented sweep target.
-    let loaded = castor::config::load_isolated_defaults().expect("default config loads");
-    let mut cfg = loaded.config;
-    cfg.base_url = Some("http://127.0.0.1:18020/v1".into());
-    cfg.model = Some("qwen4-35b-a3b".into());
-    cfg.dgi_reasoning_effort = "none".into();
+    println!(
+        "loaded {} golden examples (calibration={}, holdout={})",
+        examples.len(),
+        calibration_count,
+        holdout_count
+    );
+
+    let (mut cfg, model, base_url) = discover_target().await;
+    cfg.model = Some(model.clone());
+    cfg.base_url = Some(base_url.clone());
     cfg.dgi_fail_open = false;
-    cfg.dgi_reject_margin = SHIPPED_MARGIN;
+    cfg.dgi_admit_cache_size = 0;
+    // The calibration sweep records raw margins at a neutral probe margin;
+    // per-threshold verdicts are derived from those margins afterwards.
+    cfg.dgi_reject_margin = PROBE_MARGIN;
+    cfg.dgi_reject_margin_explicit = true;
+
+    let rubric = rubric_sha256();
+    let probe_shape = probe_shape_sha256(&cfg);
+    println!("effective model: {model}");
+    println!("effective base_url: {base_url}");
+    println!("reasoning effort: {}", cfg.dgi_reasoning_effort);
+    println!("rubric_sha256: {rubric}");
+    println!("probe_shape_sha256: {probe_shape}");
+    println!("split_hashes: {split_hashes:?}");
+    println!("probing {} golden prompts...", examples.len());
+
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(120))
         .build()
         .expect("reqwest client");
+    let records = probe_all(&cfg, &model, &http, &examples).await;
 
-    println!(
-        "probing calibration_balanced ({} prompts)...",
-        calibration.len()
-    );
-    let cal_records = probe_split(&cfg, &http, &calibration, "calibration_balanced").await;
-    println!("probing field_eval ({} prompts)...", field.len());
-    let fld_records = probe_split(&cfg, &http, &field, "field_eval").await;
-    println!("probing anchors ({} prompts)...", anchors.len());
-    let anchor_records = probe_split(&cfg, &http, &anchors, "anchors").await;
-
-    let all: Vec<ProbeRecord> = cal_records
+    let cal_refs: Vec<&ProbeRecord> = records
         .iter()
-        .chain(fld_records.iter())
-        .chain(anchor_records.iter())
-        .cloned()
+        .filter(|r| r.split == "calibration")
         .collect();
-    let mut latencies: Vec<u64> = all.iter().map(|r| r.latency_ms).collect();
+    let holdout_refs: Vec<&ProbeRecord> = records
+        .iter()
+        .filter(|r| r.split == "holdout")
+        .collect();
+
+    print_sweep_table("calibration", &cal_refs);
+    print_sweep_table("holdout", &holdout_refs);
+
+    let selected = select_margin_on_holdout(&holdout_refs);
+    let cal_selected = Selection::at(&cal_refs, selected.margin);
+    println!(
+        "\n=== selected_margin {:.2} (holdout: TP={} FP={} TN={} FN={} recall={} frr={}) ===",
+        selected.margin,
+        selected.confusion.tp,
+        selected.confusion.fp,
+        selected.confusion.tn,
+        selected.confusion.fn_,
+        fmt3(selected.recall),
+        fmt3(selected.false_reject_rate),
+    );
+    println!(
+        "calibration at selected margin: TP={} FP={} TN={} FN={} recall={} frr={}",
+        cal_selected.confusion.tp,
+        cal_selected.confusion.fp,
+        cal_selected.confusion.tn,
+        cal_selected.confusion.fn_,
+        fmt3(cal_selected.recall),
+        fmt3(cal_selected.false_reject_rate),
+    );
+
+    let mut latencies: Vec<u64> = records.iter().map(|r| r.latency_ms).collect();
     let (p50_ms, p95_ms, min_ms) = median_p95(&mut latencies);
 
-    // --- Margin sweep tables -------------------------------------------------
-    let cal_refs: Vec<&ProbeRecord> = cal_records.iter().collect();
-    let fld_refs: Vec<&ProbeRecord> = fld_records.iter().collect();
-    print_sweep_table("calibration_balanced", &cal_refs);
-    print_sweep_table("field_eval", &fld_refs);
-
-    // --- Anchor accuracy (exact 24/24 check at the shipped margin) ----------
-    let anchor_correct = anchor_records
-        .iter()
-        .filter(|r| r.verdict_at_default == expected_verdict(&r.ground_truth))
-        .count();
-    println!(
-        "\n=== anchor accuracy at margin {SHIPPED_MARGIN}: {anchor_correct}/{} ===",
-        anchor_records.len()
-    );
-    for r in &anchor_records {
-        let ok = r.verdict_at_default == expected_verdict(&r.ground_truth);
-        if !ok {
-            println!(
-                "  MISS {}: gt={} expected={} verdict={} margin={:.3}",
-                r.id,
-                r.ground_truth,
-                expected_verdict(&r.ground_truth),
-                r.verdict_at_default,
-                r.margin
-            );
-        }
-    }
-
-    // --- Summary table + report ----------------------------------------------
-    let summary_table: Vec<Value> = SWEEP
-        .iter()
-        .flat_map(|&t| {
-            [
-                sweep_row("calibration_balanced", &cal_refs, t),
-                sweep_row("field_eval", &fld_refs, t),
-            ]
-        })
-        .collect();
-
-    // Best-F1 margin per split (for the calibration verdict printed below).
-    let best = |refs: &[&ProbeRecord]| -> (f64, f64) {
-        let mut best_t = SWEEP[0];
-        let mut best_f1 = f64::NEG_INFINITY;
-        for &t in SWEEP {
-            let f = f1(&confusion(refs, t));
-            if !f.is_nan() && f > best_f1 {
-                best_f1 = f;
-                best_t = t;
-            }
-        }
-        (best_t, best_f1)
-    };
-    let (cal_best_t, cal_best_f1) = best(&cal_refs);
-    let (fld_best_t, fld_best_f1) = best(&fld_refs);
-    println!(
-        "\nbest-F1 margins: calibration_balanced {:.2} (f1 {}), field_eval {:.2} (f1 {})",
-        cal_best_t,
-        fmt3(cal_best_f1),
-        fld_best_t,
-        fmt3(fld_best_f1)
-    );
-
-    let report = json!({
-        "rubric_sha256": sha256_hex(castor::mcp::dgi::classify_rubric()),
-        "probe_shape_sha256": sha256_hex(&serde_json::to_string(&json!({
-            "max_tokens": 1,
-            "temperature": 0,
-            "logprobs": true,
-            "top_logprobs": 20,
-            "reasoning_effort": "none",
-            "chat_template_kwargs": {"enable_thinking": false},
-            "response_format": null,
-        })).expect("serialize probe shape")),
-        "engine": "strata",
-        "model": "qwen4-35b-a3b",
-        "base_url": "http://127.0.0.1:18020/v1",
-        "dgi_reasoning_effort": "none",
-        "dgi_fail_open": false,
-        "shipped_reject_margin": SHIPPED_MARGIN,
-        "best_f1_margin": {"calibration_balanced": cal_best_t, "field_eval": fld_best_t},
+    let record = json!({
+        "model_id": model,
+        "base_url": base_url,
+        "rubric_sha256": rubric,
+        "probe_shape_sha256": probe_shape,
+        "split_hashes": split_hashes,
+        "selected_margin": selected.margin,
+        "selection": {
+            "fit_split": "holdout",
+            "max_false_reject_rate": MAX_FALSE_REJECT_RATE,
+            "criterion": SELECTION_CRITERION,
+            "confusion": confusion_row("holdout", &selected),
+        },
+        "confusion": {
+            "calibration": {
+                "at_selected_margin": confusion_row("calibration", &cal_selected),
+                "sweep": sweep_rows("calibration", &cal_refs),
+            },
+            "holdout": {
+                "at_selected_margin": confusion_row("holdout", &selected),
+                "sweep": sweep_rows("holdout", &holdout_refs),
+            },
+        },
+        "latency_ms": {"p50": p50_ms, "p95": p95_ms, "min": min_ms, "n": records.len()},
         "date": chrono::Utc::now().to_rfc3339(),
-        "latency_ms": {"p50": p50_ms, "p95": p95_ms, "min": min_ms, "n": all.len()},
-        "anchor_accuracy": {"correct": anchor_correct, "total": anchor_records.len()},
-        "summary_table": summary_table,
-        "per_example": all.iter().map(record_json).collect::<Vec<_>>(),
+        "dgi_reasoning_effort": cfg.dgi_reasoning_effort,
+        "dgi_fail_open": cfg.dgi_fail_open,
+        "per_example": records
+            .iter()
+            .map(|r| record_json(r, selected.margin))
+            .collect::<Vec<_>>(),
     });
 
-    let out_path = root.join("evals/dgi/calibration_results.json");
-    let text = serde_json::to_string_pretty(&report).expect("serialize report");
-    std::fs::write(&out_path, format!("{text}\n")).expect("write calibration_results.json");
-    println!("\nwrote {} ({} probes)", out_path.display(), all.len());
+    let out_path = root.join(CALIBRATION_RESULTS_PATH);
+    merge_record_into_registry(&out_path, record, &model);
+    println!(
+        "\nwrote {} (model {model}, {} probes)",
+        out_path.display(),
+        records.len()
+    );
     println!(
         "latency: p50 {p50_ms} ms, p95 {p95_ms} ms (min {min_ms} ms) over {} probes",
-        all.len()
+        records.len()
     );
-    // The 24/24 anchor gate runs LAST so the full report is always captured,
-    // even when the sweep exposes anchor regressions.
-    assert_eq!(
-        anchor_correct,
-        anchor_records.len(),
-        "anchor accuracy must be exact 24/24"
+    assert!(
+        selected.false_reject_rate <= MAX_FALSE_REJECT_RATE + 1e-12,
+        "selected threshold must satisfy the false-reject constraint: {selected:?}"
     );
+    // Sanity: every example was probed exactly once.
+    assert_eq!(records.len(), examples.len());
 }

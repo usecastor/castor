@@ -23,12 +23,16 @@
 //! `delta_z = logsumexp(OVER*) - logsumexp(AD*)` over the choice-prefix
 //! BPE fragments, with a one-sided floor bound when a choice falls outside
 //! top-K (an ADMIT-only top-K is a confident ADMIT; reject iff
-//! `delta_z > config.dgi_reject_margin`). `finish_reason` `"length"` or
+//! `delta_z > reject_margin`). The effective reject margin comes from the
+//! per-model calibration record for the effective serving model (keyed by
+//! model id, rubric hash, probe-shape hash, and golden split hashes), or
+//! from an explicit config override. `finish_reason` `"length"` or
 //! `"stop"` both accept. When a backend omits logprobs the decode falls
 //! back to a token-0 / `content` prefix scan, failing closed unless
 //! `dgi_fail_open` is set.
 
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::{Mutex, OnceLock};
 
@@ -103,30 +107,290 @@ pub const CLASSIFY_RUBRIC: &str = concat!(
 const VERDICT_ADMIT: &str = "ADMIT";
 const VERDICT_OVERLOADED: &str = "OVERLOADED";
 
+/// Public dataset paths the calibration runtime embeds.
+pub const GOLDEN_SET_PATH: &str = "evals/dgi/golden_set.json";
+pub const CALIBRATION_RESULTS_PATH: &str = "evals/dgi/calibration_results.json";
+
+/// The curated golden set and the per-model calibration registry are
+/// compiled into the binary so calibration identity never depends on the
+/// process working directory.
+const EMBEDDED_GOLDEN_SET: &str = include_str!("../../evals/dgi/golden_set.json");
+const EMBEDDED_CALIBRATION_RESULTS: &str =
+    include_str!("../../evals/dgi/calibration_results.json");
+
+/// SHA-256 of arbitrary bytes as lowercase hex.
+pub fn sha256_hex_bytes(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+/// SHA-256 of the exact rubric bytes sent as the probe system message.
+pub fn rubric_sha256() -> String {
+    sha256_hex_bytes(CLASSIFY_RUBRIC.as_bytes())
+}
+
+/// The fixed probe-shape payload hashed into a calibration record. It pins
+/// the single-forward-pass decode contract (1 token, greedy, logprobs,
+/// top-20, reasoning effort, no response_format).
+pub fn probe_shape(config: &crate::config::Config) -> serde_json::Value {
+    json!({
+        "max_tokens": 1,
+        "temperature": 0,
+        "logprobs": true,
+        "top_logprobs": 20,
+        "reasoning_effort": config.dgi_reasoning_effort,
+        "chat_template_kwargs": {"enable_thinking": false},
+        "response_format": null,
+    })
+}
+
+/// SHA-256 of the canonical compact JSON of [`probe_shape`].
+pub fn probe_shape_sha256(config: &crate::config::Config) -> String {
+    let serialized = serde_json::to_string(&probe_shape(config))
+        .expect("probe shape serialization is infallible");
+    sha256_hex_bytes(serialized.as_bytes())
+}
+
+/// Compute the per-split SHA-256 pins from a parsed `golden_set.json` value.
+/// The digest is over the concatenation of `"<id>\t<label>\t<sha256>\n"` for
+/// the split's examples sorted ascending by id. The prompt SHA-256 field is
+/// verified against the prompt bytes so a drifted golden file fails closed.
+pub fn golden_split_hashes_from_value(
+    golden: &serde_json::Value,
+) -> Result<BTreeMap<String, String>, String> {
+    let examples = golden
+        .get("examples")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "golden set is missing the examples array".to_string())?;
+    let mut by_split: BTreeMap<String, Vec<(String, String, String)>> = BTreeMap::new();
+    for ex in examples {
+        let id = ex
+            .get("id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "golden example is missing id".to_string())?;
+        let label = ex
+            .get("label")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("golden example {id} is missing label"))?;
+        let prompt = ex
+            .get("prompt")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("golden example {id} is missing prompt"))?;
+        let recorded = ex
+            .get("sha256")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("golden example {id} is missing sha256"))?;
+        let split = ex
+            .get("split")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("golden example {id} is missing split"))?;
+        let computed = sha256_hex_bytes(prompt.as_bytes());
+        if computed != recorded {
+            return Err(format!(
+                "golden example {id}: prompt sha256 {computed} != recorded {recorded}"
+            ));
+        }
+        by_split.entry(split.to_string()).or_default().push((
+            id.to_string(),
+            label.to_string(),
+            recorded.to_string(),
+        ));
+    }
+    let mut out = BTreeMap::new();
+    for (split, mut rows) in by_split {
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut payload = String::new();
+        for (id, label, digest) in rows {
+            let _ = writeln!(payload, "{id}\t{label}\t{digest}");
+        }
+        out.insert(split, sha256_hex_bytes(payload.as_bytes()));
+    }
+    Ok(out)
+}
+
+/// Per-split SHA-256 pins computed from the embedded golden set.
+pub fn golden_split_hashes() -> Result<BTreeMap<String, String>, String> {
+    let golden: serde_json::Value = serde_json::from_str(EMBEDDED_GOLDEN_SET)
+        .map_err(|e| format!("embedded golden set is malformed: {e}"))?;
+    golden_split_hashes_from_value(&golden)
+}
+
+/// Resolved DGI calibration identity and effective reject margin.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DgiCalibration {
+    /// Effective serving model id the calibration was selected for.
+    pub model_id: String,
+    /// Effective log-odds reject margin.
+    pub margin: f64,
+    /// `"calibration_record"` or `"explicit_override"`.
+    pub source: String,
+    /// SHA-256 of the current classification rubric.
+    pub rubric_sha256: String,
+    /// SHA-256 of the current probe shape.
+    pub probe_shape_sha256: String,
+    /// Per-split SHA-256 pins of the current golden set.
+    pub split_hashes: BTreeMap<String, String>,
+}
+
+impl DgiCalibration {
+    /// Structured identity attached to DGI logs and ledger events.
+    pub fn identity_json(&self) -> serde_json::Value {
+        json!({
+            "model_id": self.model_id,
+            "source": self.source,
+            "margin": self.margin,
+            "rubric_sha256": self.rubric_sha256,
+            "probe_shape_sha256": self.probe_shape_sha256,
+            "split_hashes": self.split_hashes,
+        })
+    }
+
+    /// Compact single-line identity string for tracing logs.
+    pub fn identity(&self) -> String {
+        let splits = self
+            .split_hashes
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            "model_id={} source={} margin={} rubric_sha256={} probe_shape_sha256={} split_hashes=[{}]",
+            self.model_id,
+            self.source,
+            self.margin,
+            self.rubric_sha256,
+            self.probe_shape_sha256,
+            splits
+        )
+    }
+}
+
+/// Select the reject margin for `model_id`: an explicit config margin wins;
+/// otherwise find a calibration record matching the model id plus the
+/// current rubric, probe shape, and golden split hashes. A foreign model's
+/// record is never applied.
+pub fn resolve_calibration(
+    config: &crate::config::Config,
+    model_id: &str,
+) -> Result<DgiCalibration, String> {
+    resolve_calibration_from_json(
+        EMBEDDED_CALIBRATION_RESULTS,
+        EMBEDDED_GOLDEN_SET,
+        config,
+        model_id,
+    )
+}
+
+/// Pure calibration lookup over explicit registry and golden JSON strings
+/// (the production wrapper embeds the tracked files).
+pub fn resolve_calibration_from_json(
+    registry_json: &str,
+    golden_json: &str,
+    config: &crate::config::Config,
+    model_id: &str,
+) -> Result<DgiCalibration, String> {
+    let golden: serde_json::Value = serde_json::from_str(golden_json)
+        .map_err(|e| format!("golden set is malformed: {e}"))?;
+    let split_hashes = golden_split_hashes_from_value(&golden)?;
+    let rubric = rubric_sha256();
+    let probe = probe_shape_sha256(config);
+
+    if config.dgi_reject_margin_explicit {
+        if !config.dgi_reject_margin.is_finite() {
+            return Err("explicit dgi_reject_margin is not a finite number".to_string());
+        }
+        return Ok(DgiCalibration {
+            model_id: model_id.to_string(),
+            margin: config.dgi_reject_margin,
+            source: "explicit_override".to_string(),
+            rubric_sha256: rubric,
+            probe_shape_sha256: probe,
+            split_hashes,
+        });
+    }
+
+    let registry: serde_json::Value = serde_json::from_str(registry_json)
+        .map_err(|e| format!("calibration registry is malformed: {e}"))?;
+    let records = registry
+        .get("records")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "calibration registry is missing the records array".to_string())?;
+    for record in records {
+        if record.get("model_id").and_then(|v| v.as_str()) != Some(model_id) {
+            continue;
+        }
+        if record.get("rubric_sha256").and_then(|v| v.as_str()) != Some(rubric.as_str()) {
+            continue;
+        }
+        if record.get("probe_shape_sha256").and_then(|v| v.as_str()) != Some(probe.as_str()) {
+            continue;
+        }
+        let Some(record_splits) = record.get("split_hashes").and_then(|v| v.as_object()) else {
+            continue;
+        };
+        let record_split_hashes: BTreeMap<String, String> = record_splits
+            .iter()
+            .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+            .collect();
+        if record_split_hashes != split_hashes {
+            continue;
+        }
+        let Some(margin) = record.get("selected_margin").and_then(|v| v.as_f64()) else {
+            return Err(format!(
+                "calibration record for model `{model_id}` is missing a numeric selected_margin"
+            ));
+        };
+        if !margin.is_finite() {
+            return Err(format!(
+                "calibration record for model `{model_id}` has a non-finite selected_margin"
+            ));
+        }
+        return Ok(DgiCalibration {
+            model_id: model_id.to_string(),
+            margin,
+            source: "calibration_record".to_string(),
+            rubric_sha256: rubric,
+            probe_shape_sha256: probe,
+            split_hashes,
+        });
+    }
+
+    Err(format!(
+        "no matching DGI calibration record for model `{model_id}` \
+         (rubric_sha256={rubric}, probe_shape_sha256={probe}, splits={split_hashes:?}); \
+         set CASTOR_DGI_REJECT_MARGIN or dgi_reject_margin explicitly, or regenerate \
+         evals/dgi/calibration_results.json with tests/dgi_calibration.rs"
+    ))
+}
+
 /// SHA-256 of the exact bytes this cache entry's verdict was derived from:
 /// the probe rubric, the wrapped dispatch prompt, the decision-rule margin,
 /// the fail-open decode flag, the probe's reasoning-effort tier, and the
 /// serving endpoint the probe targets (`model`, `base_url`). Any change to
 /// any of those changes the digest, so a stale verdict can never survive a
 /// rubric, margin, decode-policy, effort-tier, or endpoint edit.
-fn admit_cache_key(config: &crate::config::Config, prompt: &str) -> String {
-    use sha2::{Digest, Sha256};
+fn admit_cache_key(
+    config: &crate::config::Config,
+    model: &str,
+    prompt: &str,
+    reject_margin: f64,
+) -> String {
     let payload = format!(
         "{}\u{0}{}\u{0}{:?}\u{0}{}\u{0}{}\u{0}{}\u{0}{}",
         classify_rubric(),
         wrap_dispatch_prompt(prompt),
-        config.dgi_reject_margin,
+        reject_margin,
         config.dgi_fail_open,
         config.dgi_reasoning_effort,
-        config.model.as_deref().unwrap_or(""),
+        model,
         config.base_url.as_deref().unwrap_or(""),
     );
-    let digest = Sha256::digest(payload.as_bytes());
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        let _ = write!(hex, "{byte:02x}");
-    }
-    hex
+    sha256_hex_bytes(payload.as_bytes())
 }
 
 /// Process-wide bounded LRU cache of ADMIT verdicts, keyed by
@@ -552,16 +816,32 @@ fn decode_probe_response(
 }
 
 /// Query the configured serving engine with the universal single-forward-pass
-/// probe, returning both the binary verdict and raw log-odds margin for telemetry.
+/// probe, returning both the binary verdict and raw log-odds margin for
+/// telemetry. Resolves the effective model's calibration margin first.
 pub async fn evaluate_configured_model_probe_with_metrics(
     config: &crate::config::Config,
     model: &str,
     prompt: &str,
     http: &reqwest::Client,
 ) -> Result<DgiEvaluation, String> {
+    let calibration = resolve_calibration(config, model)?;
+    evaluate_configured_model_probe_with_margin(config, model, prompt, calibration.margin, http)
+        .await
+}
+
+/// Query the configured serving engine with the universal single-forward-pass
+/// probe using an explicit, already-resolved reject margin, returning both the
+/// binary verdict and raw log-odds margin for telemetry.
+pub async fn evaluate_configured_model_probe_with_margin(
+    config: &crate::config::Config,
+    model: &str,
+    prompt: &str,
+    reject_margin: f64,
+    http: &reqwest::Client,
+) -> Result<DgiEvaluation, String> {
     use crate::engine::backend::api_url;
     sync_admit_cache(config.dgi_admit_cache_size);
-    let cache_key = admit_cache_key(config, prompt);
+    let cache_key = admit_cache_key(config, model, prompt, reject_margin);
     if let Some(cached) = admit_cache_slot()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -601,7 +881,7 @@ pub async fn evaluate_configured_model_probe_with_metrics(
                     .map_err(|e| format!("malformed probe response: {e}"))?;
                 let eval = decode_probe_response_with_margin(
                     &val,
-                    config.dgi_reject_margin,
+                    reject_margin,
                     config.dgi_fail_open,
                 )?;
                 if eval.verdict == DgiVerdict::Admit {
@@ -1068,6 +1348,7 @@ mod tests {
         let mut cfg = loaded.config;
         cfg.base_url = Some(format!("http://{addr}/v1"));
         cfg.model = Some("test-model".into());
+        cfg.dgi_reject_margin_explicit = true;
         (cfg, reqwest::Client::new())
     }
 
@@ -1366,6 +1647,7 @@ mod tests {
         let mut cfg = loaded.config;
         cfg.base_url = Some(format!("http://{addr}/v1"));
         cfg.model = Some("qwen3.8-27b".into());
+        cfg.dgi_reject_margin_explicit = true;
 
         let verdict = evaluate_configured_model_probe(
             &cfg,
@@ -1625,7 +1907,9 @@ mod tests {
         let loaded =
             crate::config::load_isolated_defaults().expect("builtin default config must load");
         crate::config::remove_isolated_cfg_dir(&loaded.config.state_dir);
-        loaded.config
+        let mut cfg = loaded.config;
+        cfg.dgi_reject_margin_explicit = true;
+        cfg
     }
 
     /// A stub server response that always decodes to a confident ADMIT
@@ -1805,7 +2089,7 @@ mod tests {
 
         // A different model is a different probe target: fresh forward pass.
         cfg.model = Some("another-model".into());
-        let _ = evaluate_configured_model_probe_with_metrics(&cfg, "test-model", prompt, &http)
+        let _ = evaluate_configured_model_probe_with_metrics(&cfg, "another-model", prompt, &http)
             .await
             .unwrap();
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
@@ -1889,5 +2173,128 @@ mod tests {
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 
         reset_admit_cache_for_tests();
+    }
+
+    fn calibration_test_config() -> crate::config::Config {
+        let loaded =
+            crate::config::load_isolated_defaults().expect("builtin default config must load");
+        crate::config::remove_isolated_cfg_dir(&loaded.config.state_dir);
+        loaded.config
+    }
+
+    fn mini_golden_json() -> serde_json::Value {
+        let prompt_a = "one cohesive task";
+        let prompt_b = "one overloaded task";
+        json!({
+            "examples": [
+                {
+                    "id": "ex_a",
+                    "label": "ADMIT",
+                    "split": "calibration",
+                    "prompt": prompt_a,
+                    "sha256": sha256_hex_bytes(prompt_a.as_bytes()),
+                },
+                {
+                    "id": "ex_b",
+                    "label": "OVERLOADED",
+                    "split": "holdout",
+                    "prompt": prompt_b,
+                    "sha256": sha256_hex_bytes(prompt_b.as_bytes()),
+                }
+            ]
+        })
+    }
+
+    #[test]
+    fn calibration_selects_matching_model_record_only() {
+        let cfg = calibration_test_config();
+        let golden = mini_golden_json();
+        let golden_json = serde_json::to_string(&golden).unwrap();
+        let split_hashes = golden_split_hashes_from_value(&golden).unwrap();
+        let registry_json = serde_json::to_string(&json!({
+            "schema_version": 2,
+            "records": [
+                {
+                    "model_id": "model-a",
+                    "rubric_sha256": rubric_sha256(),
+                    "probe_shape_sha256": probe_shape_sha256(&cfg),
+                    "split_hashes": split_hashes,
+                    "selected_margin": 0.75
+                },
+                {
+                    "model_id": "model-b",
+                    "rubric_sha256": rubric_sha256(),
+                    "probe_shape_sha256": probe_shape_sha256(&cfg),
+                    "split_hashes": split_hashes,
+                    "selected_margin": 3.5
+                }
+            ]
+        }))
+        .unwrap();
+
+        let selected =
+            resolve_calibration_from_json(&registry_json, &golden_json, &cfg, "model-a").unwrap();
+        assert_eq!(selected.margin, 0.75);
+        assert_eq!(selected.source, "calibration_record");
+        assert_eq!(selected.model_id, "model-a");
+        assert_eq!(selected.split_hashes, split_hashes);
+
+        // A foreign model id never falls back to another model's margin.
+        let err = resolve_calibration_from_json(&registry_json, &golden_json, &cfg, "model-c")
+            .unwrap_err();
+        assert!(err.contains("no matching DGI calibration record"), "{err}");
+
+        // Rubric drift invalidates every record.
+        let drifted_rubric = registry_json.replace(&rubric_sha256(), "deadbeef");
+        assert!(
+            resolve_calibration_from_json(&drifted_rubric, &golden_json, &cfg, "model-a").is_err()
+        );
+
+        // Split hash drift invalidates every record.
+        let drifted_golden = serde_json::to_string(&json!({
+            "examples": [{
+                "id": "ex_c",
+                "label": "ADMIT",
+                "split": "holdout",
+                "prompt": "different prompt",
+                "sha256": sha256_hex_bytes(b"different prompt"),
+            }]
+        }))
+        .unwrap();
+        assert!(
+            resolve_calibration_from_json(&registry_json, &drifted_golden, &cfg, "model-a")
+                .is_err()
+        );
+
+        // An explicit config override is honored even with no matching record.
+        let mut override_cfg = cfg;
+        override_cfg.dgi_reject_margin_explicit = true;
+        override_cfg.dgi_reject_margin = 1.25;
+        let overridden =
+            resolve_calibration_from_json(&registry_json, &golden_json, &override_cfg, "model-c")
+                .unwrap();
+        assert_eq!(overridden.margin, 1.25);
+        assert_eq!(overridden.source, "explicit_override");
+    }
+
+    #[test]
+    fn embedded_golden_splits_are_pinned_and_embedded_registry_is_valid() {
+        let splits = golden_split_hashes().expect("embedded golden set hashes");
+        assert!(splits.contains_key("calibration"));
+        assert!(splits.contains_key("holdout"));
+        assert_ne!(splits["calibration"], splits["holdout"]);
+
+        let cfg = calibration_test_config();
+        // No record is shipped until a live sweep runs; a foreign model is
+        // refused by default rather than silently inheriting a default margin.
+        let err = resolve_calibration(&cfg, "uncalibrated-model").unwrap_err();
+        assert!(err.contains("no matching DGI calibration record"), "{err}");
+
+        let mut explicit = cfg;
+        explicit.dgi_reject_margin_explicit = true;
+        explicit.dgi_reject_margin = 1.75;
+        let resolved = resolve_calibration(&explicit, "uncalibrated-model").unwrap();
+        assert_eq!(resolved.margin, 1.75);
+        assert_eq!(resolved.source, "explicit_override");
     }
 }

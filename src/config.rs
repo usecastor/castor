@@ -257,12 +257,22 @@ pub struct Config {
     pub dgi_enabled: bool,
     /// DGI gatekeeper log-odds reject margin: the binary gate rejects when
     /// `logP(OVERLOADED) - logP(ADMIT)` exceeds this.
-    /// Default `2.5` — calibrated against the live 500K-context probe
-    /// (`evals/dgi/calibration_results.json`): cohesive single-concern
-    /// dispatches clear the threshold as ADMIT while genuinely monolithic
-    /// multi-subsystem dumps land above it.
+    ///
+    /// When explicitly set (env `CASTOR_DGI_REJECT_MARGIN` or
+    /// `dgi_reject_margin` in config.json/auto_config.json) this is an
+    /// explicit override for every model. When left at the built-in default
+    /// (`2.5`), runtime selects the effective model's record from
+    /// `evals/dgi/calibration_results.json` keyed by model id plus rubric,
+    /// probe-shape, and golden-split hashes; if no record matches, the gate
+    /// follows `dgi_fail_open` instead of applying a foreign model's margin.
     /// Env: `CASTOR_DGI_REJECT_MARGIN`.
     pub dgi_reject_margin: f64,
+    /// True when `dgi_reject_margin` came from an explicit env or config-file
+    /// layer rather than the built-in default. Runtime treats it as an
+    /// explicit override of the per-model calibration lookup. Not a config
+    /// key; skipped in serialized output.
+    #[serde(skip)]
+    pub dgi_reject_margin_explicit: bool,
     /// DGI warm-session bypass: skip the probe for continuations that already
     /// have a prior assistant turn in `messages.json`. Default `true`.
     /// Env: `CASTOR_DGI_BYPASS_WARM_SESSION`.
@@ -1310,6 +1320,7 @@ fn load_with_rest(get_env: &dyn Fn(&str) -> Option<String>) -> Result<LoadedConf
             boot_timeout_secs,
             dgi_enabled,
             dgi_reject_margin,
+            dgi_reject_margin_explicit: src_dgi_reject_margin != Source::Default,
             dgi_bypass_warm_session,
             dgi_reasoning_effort,
             reasoning_effort,
@@ -3301,15 +3312,27 @@ mod tests {
             (l.config.dgi_reject_margin, l.sources.dgi_reject_margin),
             (2.25, Source::Env)
         );
+        assert!(
+            l.config.dgi_reject_margin_explicit,
+            "env dgi_reject_margin is an explicit override"
+        );
         let l = load_case(&[], Some(r#"{"dgi_reject_margin": 1.25}"#));
         assert_eq!(
             (l.config.dgi_reject_margin, l.sources.dgi_reject_margin),
             (1.25, Source::File)
         );
+        assert!(
+            l.config.dgi_reject_margin_explicit,
+            "config-file dgi_reject_margin is an explicit override"
+        );
         let l = load_case(&[], None);
         assert_eq!(
             (l.config.dgi_reject_margin, l.sources.dgi_reject_margin),
             (2.5, Source::Default)
+        );
+        assert!(
+            !l.config.dgi_reject_margin_explicit,
+            "built-in default dgi_reject_margin defers to per-model calibration"
         );
         let (dir, _guard) = tmp_dir();
         let err = load_with_env(&[

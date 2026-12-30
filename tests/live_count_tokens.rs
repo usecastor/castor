@@ -48,6 +48,7 @@ fn live_config() -> Option<Config> {
         boot_timeout_secs: 10,
         dgi_enabled: true,
         dgi_reject_margin: 1.5,
+        dgi_reject_margin_explicit: true,
         dgi_bypass_warm_session: true,
         dgi_reasoning_effort: "low".to_string(),
         dgi_timeout_secs: 30,
