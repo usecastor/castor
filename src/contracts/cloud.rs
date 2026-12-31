@@ -316,7 +316,10 @@ flips to RejectedDecomposition, and the client receives:
 model decomposition gatekeeper ... Decompose into a single-concern slice
 (one subsystem, one verification gate) and re-dispatch.` A probe
 failure fails the task as Failed with the unadulterated DgiProbeError
-(fail-closed unless config `dgi_fail_open`). Warm sessions with a
+(fail-closed unless config `dgi_fail_open`). Missing per-model calibration
+follows `dgi_require_calibration` (default fail-open with a loud
+CALIBRATION_MISSING ledger event; explicit strict fails closed with
+DgiCalibrationError; a malformed registry always fails closed). Warm sessions with a
 verified prior admit bypass the probe entirely (warm_session_bypass).
 `read_only` dispatches bypass DGI entirely, and rubric clause (3)
 already admits read-only surveys and audits of any breadth — a

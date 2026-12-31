@@ -263,12 +263,15 @@ pub struct Config {
     /// explicit override for every model. When left at the built-in default
     /// (`2.5`), runtime selects the effective model's record from
     /// `evals/dgi/calibration_results.json` keyed by model id plus rubric,
-    /// probe-shape (including `extra_body`), and golden-split hashes. If no
-    /// record matches, the gate never applies a foreign model's margin: by
-    /// default (`dgi_require_calibration == false`) it fails open with a
-    /// loud warning and `CALIBRATION_MISSING` ledger event; with
+    /// probe-shape (including normalized post-strip `extra_body`), and
+    /// golden-split hashes. If no record matches, the gate never applies a
+    /// foreign or stale model's margin: by default
+    /// (`dgi_require_calibration == false`) it fails open with a loud warning
+    /// and `CALIBRATION_MISSING` ledger event; with
     /// `dgi_require_calibration == true` it fails closed with
-    /// `DgiCalibrationError`. Env: `CASTOR_DGI_REJECT_MARGIN`.
+    /// `DgiCalibrationError`. A malformed/invalid registry is always a hard
+    /// `DgiCalibrationError` (never fails open). Env:
+    /// `CASTOR_DGI_REJECT_MARGIN`.
     pub dgi_reject_margin: f64,
     /// True when `dgi_reject_margin` came from an explicit env or config-file
     /// layer rather than the built-in default. Runtime treats it as an
@@ -294,10 +297,12 @@ pub struct Config {
     /// Default `false` (fail closed). Env: `CASTOR_DGI_FAIL_OPEN`.
     pub dgi_fail_open: bool,
     /// When `true`, a missing DGI calibration record for the effective model
-    /// is a hard `DgiCalibrationError` (explicit strict/fail-closed mode).
-    /// Default `false`: missing calibration admits the dispatch (with a loud
-    /// warning and a `calibration_error` ledger event) until live-calibrated
-    /// records ship. Env: `CASTOR_DGI_REQUIRE_CALIBRATION`.
+    /// (including an unresolvable serving model) is a hard
+    /// `DgiCalibrationError` (explicit strict/fail-closed mode). Default
+    /// `false`: missing calibration admits the dispatch (with a loud warning
+    /// and a `CALIBRATION_MISSING` ledger event) until live-calibrated records
+    /// ship. A malformed/invalid registry always fails closed regardless of
+    /// this flag. Env: `CASTOR_DGI_REQUIRE_CALIBRATION`.
     pub dgi_require_calibration: bool,
     /// Reasoning open tag the runner strips from assistant content and
     /// sanitizes in tool results. Defaulting to `concat!("<th","ink>")` keeps
@@ -567,6 +572,7 @@ impl Sources {
             "reasoning_effort" => self.reasoning_effort,
             "dgi_timeout_secs" => self.dgi_timeout_secs,
             "dgi_fail_open" => self.dgi_fail_open,
+            "dgi_require_calibration" => self.dgi_require_calibration,
             "dgi_admit_cache_size" => self.dgi_admit_cache_size,
             "reasoning_open_tag" => self.reasoning_open_tag,
             "reasoning_close_tag" => self.reasoning_close_tag,
@@ -4035,6 +4041,38 @@ mod tests {
         match prev {
             Some(v) => unsafe { std::env::set_var("CASTOR_STATE_DIR", v) },
             None => unsafe { std::env::remove_var("CASTOR_STATE_DIR") },
+        }
+    }
+
+    /// `config_get("dgi_require_calibration")` resolves both the value and
+    /// the provenance from the effective config instead of falling through
+    /// to `Source::Default` in `Sources::of`.
+    #[test]
+    fn config_get_dgi_require_calibration_reports_value_and_source() {
+        let (dir, _guard_dir) = tmp_dir();
+        std::fs::write(
+            dir.join("config.json"),
+            "{\"dgi_require_calibration\": true}",
+        )
+        .unwrap();
+        let _lock = ENV_LOCK.blocking_lock();
+        // SAFETY: ENV_LOCK serializes all env mutations in the test suites.
+        let prev_state = std::env::var("CASTOR_STATE_DIR").ok();
+        let prev_require = std::env::var("CASTOR_DGI_REQUIRE_CALIBRATION").ok();
+        unsafe {
+            std::env::set_var("CASTOR_STATE_DIR", &dir);
+            std::env::remove_var("CASTOR_DGI_REQUIRE_CALIBRATION");
+        }
+        let (value, source) = config_get("dgi_require_calibration").unwrap();
+        assert_eq!(value, serde_json::json!(true));
+        assert_eq!(source, Source::File);
+        match prev_state {
+            Some(v) => unsafe { std::env::set_var("CASTOR_STATE_DIR", v) },
+            None => unsafe { std::env::remove_var("CASTOR_STATE_DIR") },
+        }
+        match prev_require {
+            Some(v) => unsafe { std::env::set_var("CASTOR_DGI_REQUIRE_CALIBRATION", v) },
+            None => unsafe { std::env::remove_var("CASTOR_DGI_REQUIRE_CALIBRATION") },
         }
     }
 

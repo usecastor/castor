@@ -11,11 +11,15 @@
 //! `config.dgi_reasoning_effort` (default `"none"` — zero-thinking
 //! classification), and `chat_template_kwargs: {"enable_thinking": false}`.
 //! There is NO `response_format`: the verdict is the first sampled logit.
-//! `config.extra_body` is merged FIRST, then the probe-critical keys
-//! (`model`, `messages`, `max_tokens`, `temperature`, `logprobs`,
-//! `top_logprobs`, `reasoning_effort`, `chat_template_kwargs`) are
+//! `config.extra_body` is normalized first: probe-contract, sampling and
+//! grammar keys (see [`PROBE_CONTRACT_KEYS`]) are stripped, and only the
+//! remaining inert custom keys are merged FIRST. The probe-critical keys
+//! (`model`, `messages`, `stream`, `max_tokens`, `temperature`, `logprobs`,
+//! `top_logprobs`, `reasoning_effort`, `chat_template_kwargs`) are then
 //! re-asserted so a stray `extra_body` entry can never break the probe
-//! contract. The user prompt is wrapped in `<dispatch>` tags (any literal
+//! contract. The normalized post-strip `extra_body` is what [`probe_shape`]
+//! and the admit-cache key hash, so stripped keys are inert for calibration
+//! identity too. The user prompt is wrapped in `<dispatch>` tags (any literal
 //! `</dispatch>` inside it is neutralized) and the rubric forbids executing
 //! or answering the wrapped text.
 //!
@@ -26,14 +30,21 @@
 //! ADMIT-only gives an upper bound `ub` (admit iff `ub <= reject_margin`,
 //! otherwise reject), OVERLOADED-only gives a lower bound `lb` (reject iff
 //! `lb > reject_margin`, otherwise admit), valid for zero and negative
-//! thresholds alike. The effective reject margin comes from the per-model
+//! thresholds alike. A missing side's logsumexp is bounded by
+//! `floor_lp + ln(potential_fragment_count)` (the sum of every possible
+//! fragment for that choice, each bounded by the top-K floor), never by a
+//! single fragment. The effective reject margin comes from the per-model
 //! calibration record for the effective serving model (keyed by model id,
-//! rubric hash, probe-shape hash -- which includes reasoning effort and
-//! `extra_body` -- and golden split hashes), or from an explicit config
-//! override. If no calibration record matches and no explicit override is
-//! set: default `dgi_require_calibration == false` fails open with a loud
-//! warning + `CALIBRATION_MISSING` ledger event; explicit
-//! `dgi_require_calibration == true` fails closed with `DgiCalibrationError`.
+//! rubric hash, probe-shape hash -- over post-strip `extra_body`,
+//! reasoning effort and decode contract -- and golden split hashes), or from
+//! an explicit config override. The registry is schema/policy validated at
+//! runtime; records whose rubric/probe-shape/split hashes do not match the
+//! current identity are skipped loudly. If no calibration record matches and
+//! no explicit override is set: default `dgi_require_calibration == false`
+//! fails open with a loud warning + `CALIBRATION_MISSING` ledger event;
+//! explicit `dgi_require_calibration == true` fails closed with
+//! `DgiCalibrationError`. A malformed/invalid registry is a hard
+//! `DgiCalibrationError` even under the default policy (it never fails open).
 //! `finish_reason` `"length"` or `"stop"` both accept. When a backend omits
 //! logprobs the decode falls back to a token-0 / `content` prefix scan,
 //! failing closed unless `dgi_fail_open` is set.
@@ -129,6 +140,44 @@ pub const MAX_FALSE_REJECT_RATE: f64 = 0.05;
 fn is_sha256_hex(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
+
+/// Why DGI calibration resolution failed. The worker treats a missing record
+/// (a valid registry with no record matching the effective model/identity) as
+/// the policy-controlled "missing calibration" case; a malformed/invalid
+/// registry or explicit margin is a hard configuration error that never
+/// fails open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CalibrationError {
+    /// Registry JSON is malformed or violates the schema/selection policy.
+    InvalidRegistry(String),
+    /// Embedded/supplied golden set is malformed or has a drifted prompt pin.
+    InvalidGoldenSet(String),
+    /// No record matched the model plus current rubric/probe-shape/split hashes.
+    NoMatchingRecord(String),
+    /// Explicit `dgi_reject_margin` override is not a finite number.
+    InvalidExplicitMargin(String),
+}
+
+impl CalibrationError {
+    /// True only for the policy-controlled missing-record case (default
+    /// fail-open; strict via `dgi_require_calibration`).
+    pub fn is_missing_record(&self) -> bool {
+        matches!(self, Self::NoMatchingRecord(_))
+    }
+}
+
+impl std::fmt::Display for CalibrationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidRegistry(msg) => write!(f, "{msg}"),
+            Self::InvalidGoldenSet(msg) => write!(f, "{msg}"),
+            Self::NoMatchingRecord(msg) => write!(f, "{msg}"),
+            Self::InvalidExplicitMargin(msg) => write!(f, "{msg}"),
+        }
+    }
+}
+
+impl std::error::Error for CalibrationError {}
 
 /// Validate the calibration registry document's schema and selection policy.
 /// This checks structure/policy only; it does not require records to exist
@@ -270,9 +319,10 @@ pub fn rubric_sha256() -> String {
 
 /// The fixed probe-shape payload hashed into a calibration record. It pins
 /// the single-forward-pass decode contract (1 token, greedy, logprobs,
-/// top-20, reasoning effort, no response_format) AND the probe-affecting
-/// `extra_body` config (non-contract extra keys are sent verbatim, so any
-/// change to them changes the calibration identity).
+/// top-20, reasoning effort, no response_format) AND the post-strip
+/// normalized `extra_body`: keys stripped by [`probe_request`] are inert and
+/// therefore excluded, while every surviving custom key is sent verbatim so
+/// any change to it changes the calibration identity.
 pub fn probe_shape(config: &crate::config::Config) -> serde_json::Value {
     json!({
         "max_tokens": 1,
@@ -282,7 +332,7 @@ pub fn probe_shape(config: &crate::config::Config) -> serde_json::Value {
         "reasoning_effort": config.dgi_reasoning_effort,
         "chat_template_kwargs": {"enable_thinking": false},
         "response_format": null,
-        "extra_body": config.extra_body,
+        "extra_body": serde_json::Value::Object(normalized_extra_body(config)),
     })
 }
 
@@ -414,7 +464,7 @@ impl DgiCalibration {
 pub fn resolve_calibration(
     config: &crate::config::Config,
     model_id: &str,
-) -> Result<DgiCalibration, String> {
+) -> Result<DgiCalibration, CalibrationError> {
     resolve_calibration_from_json(
         EMBEDDED_CALIBRATION_RESULTS,
         EMBEDDED_GOLDEN_SET,
@@ -430,16 +480,19 @@ pub fn resolve_calibration_from_json(
     golden_json: &str,
     config: &crate::config::Config,
     model_id: &str,
-) -> Result<DgiCalibration, String> {
+) -> Result<DgiCalibration, CalibrationError> {
     let golden: serde_json::Value = serde_json::from_str(golden_json)
-        .map_err(|e| format!("golden set is malformed: {e}"))?;
-    let split_hashes = golden_split_hashes_from_value(&golden)?;
+        .map_err(|e| CalibrationError::InvalidGoldenSet(format!("golden set is malformed: {e}")))?;
+    let split_hashes = golden_split_hashes_from_value(&golden)
+        .map_err(CalibrationError::InvalidGoldenSet)?;
     let rubric = rubric_sha256();
     let probe = probe_shape_sha256(config);
 
     if config.dgi_reject_margin_explicit {
         if !config.dgi_reject_margin.is_finite() {
-            return Err("explicit dgi_reject_margin is not a finite number".to_string());
+            return Err(CalibrationError::InvalidExplicitMargin(
+                "explicit dgi_reject_margin is not a finite number".to_string(),
+            ));
         }
         return Ok(DgiCalibration {
             model_id: model_id.to_string(),
@@ -451,41 +504,51 @@ pub fn resolve_calibration_from_json(
         });
     }
 
-    let registry: serde_json::Value = serde_json::from_str(registry_json)
-        .map_err(|e| format!("calibration registry is malformed: {e}"))?;
+    validate_calibration_registry_json(registry_json).map_err(|e| {
+        CalibrationError::InvalidRegistry(format!("calibration registry is invalid: {e}"))
+    })?;
+    let registry: serde_json::Value = serde_json::from_str(registry_json).map_err(|e| {
+        CalibrationError::InvalidRegistry(format!("calibration registry is malformed: {e}"))
+    })?;
     let records = registry
         .get("records")
         .and_then(|v| v.as_array())
-        .ok_or_else(|| "calibration registry is missing the records array".to_string())?;
+        .ok_or_else(|| {
+            CalibrationError::InvalidRegistry(
+                "calibration registry is missing the records array".to_string(),
+            )
+        })?;
+    let mut stale_diagnostics = Vec::new();
     for record in records {
-        if record.get("model_id").and_then(|v| v.as_str()) != Some(model_id) {
-            continue;
-        }
-        if record.get("rubric_sha256").and_then(|v| v.as_str()) != Some(rubric.as_str()) {
-            continue;
-        }
-        if record.get("probe_shape_sha256").and_then(|v| v.as_str()) != Some(probe.as_str()) {
-            continue;
-        }
-        let Some(record_splits) = record.get("split_hashes").and_then(|v| v.as_object()) else {
+        let Some(record_model) = record.get("model_id").and_then(|v| v.as_str()) else {
             continue;
         };
-        let record_split_hashes: BTreeMap<String, String> = record_splits
-            .iter()
-            .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
-            .collect();
-        if record_split_hashes != split_hashes {
+        if record_model != model_id {
+            continue;
+        }
+        let mismatches =
+            calibration_record_identity_mismatches(record, &rubric, &probe, &split_hashes);
+        if !mismatches.is_empty() {
+            let detail = mismatches.join("; ");
+            tracing::warn!(
+                model_id = %model_id,
+                mismatches = %detail,
+                "[dgi] calibration record skipped: stale identity (does not match current rubric/probe-shape/golden splits)"
+            );
+            stale_diagnostics.push(format!(
+                "stale calibration record for model `{model_id}`: {detail}"
+            ));
             continue;
         }
         let Some(margin) = record.get("selected_margin").and_then(|v| v.as_f64()) else {
-            return Err(format!(
+            return Err(CalibrationError::InvalidRegistry(format!(
                 "calibration record for model `{model_id}` is missing a numeric selected_margin"
-            ));
+            )));
         };
         if !margin.is_finite() {
-            return Err(format!(
+            return Err(CalibrationError::InvalidRegistry(format!(
                 "calibration record for model `{model_id}` has a non-finite selected_margin"
-            ));
+            )));
         }
         return Ok(DgiCalibration {
             model_id: model_id.to_string(),
@@ -497,27 +560,217 @@ pub fn resolve_calibration_from_json(
         });
     }
 
-    Err(format!(
+    let stale_note = if stale_diagnostics.is_empty() {
+        String::new()
+    } else {
+        format!("; {}", stale_diagnostics.join("; "))
+    };
+    Err(CalibrationError::NoMatchingRecord(format!(
         "no matching DGI calibration record for model `{model_id}` \
-         (rubric_sha256={rubric}, probe_shape_sha256={probe}, splits={split_hashes:?}); \
+         (rubric_sha256={rubric}, probe_shape_sha256={probe}, splits={split_hashes:?}){stale_note}; \
          set CASTOR_DGI_REJECT_MARGIN or dgi_reject_margin explicitly, or regenerate \
          evals/dgi/calibration_results.json with tests/dgi_calibration.rs"
-    ))
+    )))
+}
+
+/// Compare one registry record's pinned identity (rubric, probe shape, golden
+/// split hashes) against the current runtime identity. Returns one descriptive
+/// mismatch per stale field (empty means the record matches).
+fn calibration_record_identity_mismatches(
+    record: &serde_json::Value,
+    rubric: &str,
+    probe: &str,
+    split_hashes: &BTreeMap<String, String>,
+) -> Vec<String> {
+    let mut issues = Vec::new();
+    let record_rubric = record
+        .get("rubric_sha256")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if record_rubric != rubric {
+        issues.push(format!(
+            "rubric_sha256 mismatch (record {record_rubric}, current {rubric})"
+        ));
+    }
+    let record_probe = record
+        .get("probe_shape_sha256")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if record_probe != probe {
+        issues.push(format!(
+            "probe_shape_sha256 mismatch (record {record_probe}, current {probe})"
+        ));
+    }
+    let Some(record_splits) = record.get("split_hashes").and_then(|v| v.as_object()) else {
+        issues.push("missing split_hashes object".to_string());
+        return issues;
+    };
+    for (split, current) in split_hashes {
+        let recorded = record_splits.get(split).and_then(|v| v.as_str());
+        if recorded != Some(current.as_str()) {
+            issues.push(format!(
+                "split_hashes.{split} mismatch (record {recorded:?}, current {current})"
+            ));
+        }
+    }
+    for split in record_splits.keys() {
+        if !split_hashes.contains_key(split) {
+            issues.push(format!("unexpected split hash `{split}`"));
+        }
+    }
+    issues
+}
+
+/// Validate the registry's schema/selection policy AND that every record's
+/// rubric hash, probe-shape hash, and golden split hashes match the current
+/// runtime identity for `config` and `golden_json`. Stale records fail this
+/// check loudly; runtime resolution skips them and never applies their margin.
+pub fn validate_calibration_registry_for_config(
+    registry_json: &str,
+    golden_json: &str,
+    config: &crate::config::Config,
+) -> Result<(), String> {
+    validate_calibration_registry_json(registry_json)?;
+    let golden: serde_json::Value = serde_json::from_str(golden_json)
+        .map_err(|e| format!("golden set is malformed: {e}"))?;
+    let split_hashes = golden_split_hashes_from_value(&golden)?;
+    let rubric = rubric_sha256();
+    let probe = probe_shape_sha256(config);
+    let registry: serde_json::Value = serde_json::from_str(registry_json)
+        .map_err(|e| format!("calibration registry is malformed: {e}"))?;
+    let records = registry
+        .get("records")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "calibration registry is missing the records array".to_string())?;
+    for (index, record) in records.iter().enumerate() {
+        let model_id = record
+            .get("model_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("<missing model_id>");
+        let mismatches =
+            calibration_record_identity_mismatches(record, &rubric, &probe, &split_hashes);
+        if !mismatches.is_empty() {
+            return Err(format!(
+                "record {index} (`{model_id}`) is stale against the current golden/rubric/probe-shape identity: {}",
+                mismatches.join("; ")
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Keys that can change the probe contract, sampling, decoding, grammar, or
+/// prompt framing. They are stripped from `extra_body` before merging,
+/// hashing, and cache keying, so they are inert for both the request and the
+/// calibration/probe identity. Any `guided_*`, `grammar*`, `dynatemp*`, or
+/// `dry_*` key is also stripped (see [`is_probe_contract_key`]).
+pub const PROBE_CONTRACT_KEYS: &[&str] = &[
+    "model",
+    "messages",
+    "stream",
+    "max_tokens",
+    "max_completion_tokens",
+    "min_tokens",
+    "temperature",
+    "top_p",
+    "top_k",
+    "min_p",
+    "typical_p",
+    "top_a",
+    "tfs_z",
+    "repetition_penalty",
+    "presence_penalty",
+    "frequency_penalty",
+    "length_penalty",
+    "encoder_repetition_penalty",
+    "no_repeat_ngram_size",
+    "logprobs",
+    "top_logprobs",
+    "logit_bias",
+    "seed",
+    "response_format",
+    "json_schema",
+    "structured_outputs",
+    "grammar",
+    "grammar_schema",
+    "grammar_string",
+    "guided_grammar",
+    "guided_json",
+    "guided_regex",
+    "guided_choice",
+    "guided_decoding_backend",
+    "guided_whitespace_pattern",
+    "reasoning",
+    "reasoning_effort",
+    "chat_template",
+    "chat_template_kwargs",
+    "n",
+    "best_of",
+    "stop",
+    "stop_token_ids",
+    "include_stop_str_in_output",
+    "echo",
+    "ignore_eos",
+    "skip_special_tokens",
+    "spaces_between_special_tokens",
+    "mirostat",
+    "mirostat_tau",
+    "mirostat_eta",
+    "dynatemp_range",
+    "dynatemp_exponent",
+    "xtc_probability",
+    "xtc_threshold",
+    "dry_multiplier",
+    "dry_base",
+    "dry_allowed_length",
+    "dry_penalty_last_n",
+    "sampler_order",
+    "sampling_params",
+    "max_len",
+];
+
+/// True when an `extra_body` key is governed by the probe contract and must
+/// be stripped (in addition to the explicit [`PROBE_CONTRACT_KEYS`], this
+/// strips the `guided_*`, `grammar*`, `dynatemp*`, and `dry_*` families).
+pub fn is_probe_contract_key(key: &str) -> bool {
+    PROBE_CONTRACT_KEYS.contains(&key)
+        || key.starts_with("guided_")
+        || key.starts_with("grammar")
+        || key.starts_with("dynatemp")
+        || key.starts_with("dry_")
+}
+
+/// The `extra_body` actually sent by [`probe_request`] and hashed into the
+/// probe shape / admit-cache key: contract/sampling/grammar keys stripped.
+fn normalized_extra_body(
+    config: &crate::config::Config,
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut body = serde_json::Map::new();
+    if let Some(extra) = config.extra_body.as_ref() {
+        for (k, v) in extra {
+            if is_probe_contract_key(k) {
+                continue;
+            }
+            body.insert(k.clone(), v.clone());
+        }
+    }
+    body
 }
 
 /// SHA-256 of the exact bytes this cache entry's verdict was derived from:
 /// the probe rubric, the wrapped dispatch prompt, the decision-rule margin,
-/// the fail-open decode flag, the probe's reasoning-effort tier, and the
-/// serving endpoint the probe targets (`model`, `base_url`). Any change to
-/// any of those changes the digest, so a stale verdict can never survive a
-/// rubric, margin, decode-policy, effort-tier, or endpoint edit.
+/// the fail-open decode flag, the probe's reasoning-effort tier, the
+/// normalized (post-strip) `extra_body`, and the serving endpoint the probe
+/// targets (`model`, `base_url`). Any change to any of those changes the
+/// digest, so a stale verdict can never survive a rubric, margin,
+/// decode-policy, effort-tier, extra-body, or endpoint edit.
 fn admit_cache_key(
     config: &crate::config::Config,
     model: &str,
     prompt: &str,
     reject_margin: f64,
 ) -> String {
-    let extra_body = serde_json::to_string(&config.extra_body)
+    let extra_body = serde_json::to_string(&normalized_extra_body(config))
         .expect("extra_body serialization is infallible");
     let payload = format!(
         "{}\u{0}{}\u{0}{:?}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}",
@@ -672,12 +925,45 @@ fn choice_side(tok: &str) -> Option<bool> {
     None
 }
 
+/// Every distinct canonical BPE prefix that [`choice_side`] classifies as an
+/// ADMIT fragment (`A`, `AD`, `ADM`, `ADMI`, `ADMIT`).
+const ADMIT_POTENTIAL_FRAGMENTS: &[&str] = &["A", "AD", "ADM", "ADMI", "ADMIT"];
+
+/// Every distinct canonical BPE prefix that [`choice_side`] classifies as an
+/// OVERLOADED fragment (`O` through `OVERLOADED`).
+const OVERLOADED_POTENTIAL_FRAGMENTS: &[&str] = &[
+    "O",
+    "OV",
+    "OVE",
+    "OVER",
+    "OVERL",
+    "OVERLO",
+    "OVERLOA",
+    "OVERLOAD",
+    "OVERLOADE",
+    "OVERLOADED",
+];
+
+/// Upper bound on the logsumexp of a missing choice side. Every token outside
+/// top-K has logprob <= `floor_lp`, and there may be up to one distinct token
+/// per potential fragment of that choice, so the sum is bounded by
+/// `potential_fragment_count * exp(floor_lp)`:
+/// `logsumexp(missing_side) <= floor_lp + ln(potential_fragment_count)`.
+fn missing_side_logsumexp_upper_bound(floor_lp: f64, is_admit_side: bool) -> f64 {
+    let count = if is_admit_side {
+        ADMIT_POTENTIAL_FRAGMENTS.len()
+    } else {
+        OVERLOADED_POTENTIAL_FRAGMENTS.len()
+    };
+    floor_lp + (count as f64).ln()
+}
+
 /// Binary log-odds decision rule: `delta_z = logsumexp(OVER*) -
 /// logsumexp(AD*)` measured on the verdict token's `top_logprobs`. Reject
 /// when `delta_z > reject_margin`; otherwise admit. Supports multi-token BPE
 /// prefixes (`AD`/`OVER`) via `logsumexp`, and handles one-sided top-K
-/// truncation using `min(top_logprobs)` as a strict upper bound when the
-/// losing choice falls outside top-K.
+/// truncation with a valid multi-fragment floor bound:
+/// `logsumexp(missing_side) <= floor_lp + ln(potential_fragments)`.
 fn verdict_and_margin_from_top_logprobs(
     top_logprobs: &serde_json::Value,
     reject_margin: f64,
@@ -726,15 +1012,14 @@ fn verdict_and_margin_from_top_logprobs(
                 Ok((DgiVerdict::Admit, delta_z))
             }
         }
-        // Only ADMIT appeared in top-K: OVERLOADED logprob is <= floor_lp, so
-        // delta_z <= upper_bound = logsumexp(AD*) - ... in the reject
-        // direction: delta_z <= floor_lp - a = ub. Apply the same strict
-        // decision rule (reject iff score > reject_margin) to the valid upper
-        // bound. This is correct for any sign of reject_margin (including 0
-        // and negative thresholds) and keeps verdict and reported margin
-        // consistent.
+        // Only ADMIT appeared in top-K: OVERLOADED logsumexp is bounded above
+        // by the missing-side fragment bound; the observed ADMIT sum is a
+        // lower bound on the true ADMIT sum, so
+        // delta_z <= over_ub - a = ub. Apply the same strict decision rule
+        // (reject iff ub > reject_margin); valid for any sign of the margin.
         (Some(a), None) => {
-            let ub = floor_lp - a;
+            let over_ub = missing_side_logsumexp_upper_bound(floor_lp, false);
+            let ub = over_ub - a;
             if ub > reject_margin {
                 Ok((
                     DgiVerdict::Reject(vec![format!(
@@ -746,12 +1031,13 @@ fn verdict_and_margin_from_top_logprobs(
                 Ok((DgiVerdict::Admit, ub))
             }
         }
-        // Only OVERLOADED appeared in top-K: ADMIT logprob is <= floor_lp, so
-        // delta_z >= lb = o - floor_lp. Reject only when that lower bound
-        // proves delta_z > reject_margin; otherwise admit with the bound.
-        // Also sign-correct for 0 and negative thresholds.
+        // Only OVERLOADED appeared in top-K: the observed OVERLOADED sum is a
+        // lower bound and ADMIT logsumexp is bounded above by the missing-side
+        // fragment bound, so delta_z >= o - admit_ub = lb. Reject only when
+        // that lower bound proves delta_z > reject_margin; otherwise admit.
         (None, Some(o)) => {
-            let lb = o - floor_lp;
+            let admit_ub = missing_side_logsumexp_upper_bound(floor_lp, true);
+            let lb = o - admit_ub;
             if lb > reject_margin {
                 Ok((
                     DgiVerdict::Reject(vec![format!(
@@ -796,53 +1082,14 @@ fn wrap_dispatch_prompt(prompt: &str) -> String {
 }
 
 /// The one universal probe request builder: a single-forward-pass 1-token
-/// chat completion with NO `response_format`. `config.extra_body` is merged
-/// FIRST, then the probe-critical keys (`model`, `messages`, `max_tokens`,
-/// `temperature`, `logprobs`, `top_logprobs`, `reasoning_effort`,
-/// `chat_template_kwargs`) are re-asserted so a stray `extra_body` entry can
-/// never break the probe contract.
+/// chat completion with NO `response_format`. Contract/sampling/grammar keys
+/// are stripped from `config.extra_body`; the remaining custom keys are
+/// merged FIRST, then the probe-critical keys (`model`, `messages`,
+/// `stream`, `max_tokens`, `temperature`, `logprobs`, `top_logprobs`,
+/// `reasoning_effort`, `chat_template_kwargs`) are re-asserted so a stray
+/// `extra_body` entry can never break the probe contract.
 fn probe_request(model: &str, prompt: &str, config: &crate::config::Config) -> serde_json::Value {
-    // Keys that can change the probe contract, sampling, decoding, or prompt
-    // framing. They are always dropped from extra_body and re-asserted (or
-    // left absent) below, so hostile extra_body entries can never break the
-    // classifier.
-    const PROBE_CONTRACT_KEYS: &[&str] = &[
-        "model",
-        "messages",
-        "stream",
-        "max_tokens",
-        "max_completion_tokens",
-        "temperature",
-        "top_p",
-        "top_k",
-        "logprobs",
-        "top_logprobs",
-        "response_format",
-        "logit_bias",
-        "seed",
-        "reasoning",
-        "reasoning_effort",
-        "chat_template",
-        "chat_template_kwargs",
-        "n",
-        "best_of",
-        "stop",
-        "echo",
-        "presence_penalty",
-        "frequency_penalty",
-    ];
-    let mut body = serde_json::Map::new();
-    if let Some(extra) = config.extra_body.as_ref() {
-        for (k, v) in extra {
-            if PROBE_CONTRACT_KEYS.contains(&k.as_str()) {
-                continue;
-            }
-            body.insert(k.clone(), v.clone());
-        }
-    }
-    for key in PROBE_CONTRACT_KEYS {
-        body.remove(*key);
-    }
+    let mut body = normalized_extra_body(config);
     // Probe-critical keys win over extra_body.
     body.insert("model".into(), json!(model));
     body.insert(
@@ -1012,7 +1259,7 @@ pub async fn evaluate_configured_model_probe_with_metrics(
     prompt: &str,
     http: &reqwest::Client,
 ) -> Result<DgiEvaluation, String> {
-    let calibration = resolve_calibration(config, model)?;
+    let calibration = resolve_calibration(config, model).map_err(|e| e.to_string())?;
     evaluate_configured_model_probe_with_margin(config, model, prompt, calibration.margin, http)
         .await
 }
@@ -1668,6 +1915,15 @@ mod tests {
             ("response_format".to_string(), json!({"type": "json_object"})),
             ("logit_bias".to_string(), json!({"123": 100})),
             ("seed".to_string(), json!(42)),
+            ("min_p".to_string(), json!(0.05)),
+            ("typical_p".to_string(), json!(0.9)),
+            ("top_a".to_string(), json!(0.1)),
+            ("tfs_z".to_string(), json!(1.0)),
+            ("repetition_penalty".to_string(), json!(1.2)),
+            ("min_tokens".to_string(), json!(4)),
+            ("grammar".to_string(), json!("root ::= \"ADMIT\"")),
+            ("guided_json".to_string(), json!({"type": "object"})),
+            ("guided_regex".to_string(), json!("ADMIT|OVERLOADED")),
             ("model".to_string(), json!("wrong-model")),
             ("custom_harmless_key".to_string(), json!("keep-me")),
         ]));
@@ -1687,121 +1943,235 @@ mod tests {
         );
         assert!(req["messages"].is_array());
         assert_eq!(req["top_logprobs"], json!(20));
-        // Contract-breaking keys from extra_body are stripped entirely.
-        assert!(req.get("response_format").is_none());
-        assert!(req.get("logit_bias").is_none());
-        assert!(req.get("seed").is_none());
-        assert!(req.get("reasoning").is_none());
-        assert!(req.get("chat_template").is_none());
+        // Contract/sampling/grammar keys from extra_body are stripped entirely.
+        for key in [
+            "response_format",
+            "logit_bias",
+            "seed",
+            "reasoning",
+            "chat_template",
+            "min_p",
+            "typical_p",
+            "top_a",
+            "tfs_z",
+            "repetition_penalty",
+            "min_tokens",
+            "grammar",
+            "guided_json",
+            "guided_regex",
+        ] {
+            assert!(req.get(key).is_none(), "{key} must be stripped from probe");
+        }
     }
 
     #[test]
-    fn probe_shape_and_cache_identity_include_extra_body() {
+    fn probe_shape_and_cache_identity_hash_only_normalized_extra_body() {
         let loaded = crate::config::load_isolated_defaults().unwrap();
         crate::config::remove_isolated_cfg_dir(&loaded.config.state_dir);
         let mut cfg = loaded.config;
-        let baseline = probe_shape_sha256(&cfg);
+        let baseline_shape = probe_shape_sha256(&cfg);
+        let baseline_key = admit_cache_key(&cfg, "model", "prompt", 0.75);
+
+        // Inert extra_body: contract/sampling/grammar keys are stripped before
+        // the request, probe-shape hash, and admit-cache key.
+        let inert = serde_json::Map::from_iter([
+            ("temperature".to_string(), json!(0.9)),
+            ("top_p".to_string(), json!(0.5)),
+            ("min_p".to_string(), json!(0.05)),
+            ("repetition_penalty".to_string(), json!(1.3)),
+            ("typical_p".to_string(), json!(0.8)),
+            ("top_a".to_string(), json!(0.2)),
+            ("tfs_z".to_string(), json!(1.1)),
+            ("min_tokens".to_string(), json!(7)),
+            ("grammar".to_string(), json!("root ::= \"ADMIT\"")),
+            ("guided_json".to_string(), json!({"type": "object"})),
+            ("guided_grammar".to_string(), json!("root ::= \"OVERLOADED\"")),
+        ]);
+        let mut inert_cfg = cfg.clone();
+        inert_cfg.extra_body = Some(inert.clone());
+        assert_eq!(
+            probe_shape_sha256(&inert_cfg),
+            baseline_shape,
+            "stripped extra_body keys must be inert for probe identity"
+        );
+        assert_eq!(
+            admit_cache_key(&inert_cfg, "model", "prompt", 0.75),
+            baseline_key,
+            "stripped extra_body keys must be inert for the admit-cache key"
+        );
+        assert_eq!(probe_shape(&inert_cfg)["extra_body"], json!({}));
+        let req = probe_request("model", "prompt", &inert_cfg);
+        assert_eq!(req["temperature"], json!(0));
+        for key in [
+            "top_p",
+            "min_p",
+            "repetition_penalty",
+            "typical_p",
+            "top_a",
+            "tfs_z",
+            "min_tokens",
+            "grammar",
+            "guided_json",
+            "guided_grammar",
+        ] {
+            assert!(req.get(key).is_none(), "{key} must be stripped from probe");
+        }
+
+        // Active custom extra_body flows through and changes both identities.
         cfg.extra_body = Some(serde_json::Map::from_iter([(
             "custom_flag".to_string(),
             json!(1),
         )]));
-        let changed = probe_shape_sha256(&cfg);
+        let active_shape = probe_shape_sha256(&cfg);
+        let active_key = admit_cache_key(&cfg, "model", "prompt", 0.75);
         assert_ne!(
-            baseline, changed,
-            "probe_shape_sha256 must change when extra_body changes"
+            baseline_shape, active_shape,
+            "probe_shape_sha256 must change when an active extra_body key changes"
+        );
+        assert_ne!(
+            baseline_key, active_key,
+            "admit cache key must change when an active extra_body key changes"
         );
         assert_eq!(probe_shape(&cfg)["extra_body"], json!({"custom_flag": 1}));
+        assert_eq!(probe_request("model", "prompt", &cfg)["custom_flag"], 1);
+
+        // Adding inert keys alongside an active key does not change the
+        // identity: hashing is over the normalized post-strip extra_body.
+        let mut mixed_cfg = cfg.clone();
+        mixed_cfg
+            .extra_body
+            .as_mut()
+            .unwrap()
+            .extend(inert);
+        assert_eq!(probe_shape_sha256(&mixed_cfg), active_shape);
+        assert_eq!(
+            admit_cache_key(&mixed_cfg, "model", "prompt", 0.75),
+            active_key
+        );
+
+        // Reasoning effort is still part of the probe identity.
         let mut cfg2 = cfg.clone();
         cfg2.dgi_reasoning_effort = "high".to_string();
         assert_ne!(
-            changed,
+            active_shape,
             probe_shape_sha256(&cfg2),
             "probe_shape_sha256 must change when reasoning effort changes"
-        );
-        let key1 = admit_cache_key(&cfg, "model", "prompt", 0.75);
-        let mut cfg3 = cfg.clone();
-        cfg3.extra_body = Some(serde_json::Map::from_iter([(
-            "custom_flag".to_string(),
-            json!(2),
-        )]));
-        let key2 = admit_cache_key(&cfg3, "model", "prompt", 0.75);
-        assert_ne!(
-            key1, key2,
-            "admit cache key must change when extra_body changes"
         );
     }
 
     #[test]
-    fn one_sided_bounds_handle_zero_and_negative_thresholds() {
-        // ADMIT-only with upper bound ub = -0.4 (AD -0.1, floor -0.5).
-        let admit_only_ub_neg04 = json!([
+    fn one_sided_bounds_account_for_multiple_missing_fragments() {
+        // Two ADMIT fragments are present; the missing OVERLOADED side can
+        // contribute every OVERLOADED fragment, not just one.
+        let top = json!([
             {"token": "AD", "logprob": -0.1},
-            {"token": "The", "logprob": -0.5}
+            {"token": "ADM", "logprob": -4.0},
+            {"token": "The", "logprob": -4.3}
         ]);
-        // ub = -0.4 <= 0.0 -> admit at margin 0.
-        let (v, m) =
-            verdict_and_margin_from_top_logprobs(&admit_only_ub_neg04, 0.0).unwrap();
-        assert_eq!(v, DgiVerdict::Admit);
-        assert!((m - -0.4).abs() < 1e-12);
-        // ub = -0.4 > -2.0 -> reject at margin -2.0 (cannot prove admission).
-        let (v, m) =
-            verdict_and_margin_from_top_logprobs(&admit_only_ub_neg04, -2.0).unwrap();
-        assert!(v.is_reject());
-        assert!((m - -0.4).abs() < 1e-12);
+        let a = logsumexp(Some(-0.1), -4.0);
+        let over_ub = missing_side_logsumexp_upper_bound(-4.3, false);
+        let expected_ub = over_ub - a;
+        // A single-missing-fragment bound would be -4.3 - a ~= -4.21 and
+        // wrongly admit at margin -2.0; the multi-fragment bound is > -2.0.
+        assert!(expected_ub > -2.0, "expected ub {expected_ub}");
+        let (verdict, margin) = verdict_and_margin_from_top_logprobs(&top, -2.0).unwrap();
+        assert!(verdict.is_reject());
+        assert!((margin - expected_ub).abs() < 1e-12);
 
-        // ADMIT-only with ub = -2.0 exactly: boundary is admit (reject iff >).
+        // Even with a single ADMIT fragment, the missing OVERLOADED side may
+        // contribute two (or more) fragments; the old single-fragment bound
+        // (-4.2) would wrongly admit at margin -2.0, the multi-fragment bound
+        // rejects.
+        let top_single = json!([
+            {"token": "AD", "logprob": -0.1},
+            {"token": "The", "logprob": -4.3}
+        ]);
+        let single_expected = missing_side_logsumexp_upper_bound(-4.3, false) - (-0.1);
+        assert!(single_expected > -2.0, "expected {single_expected}");
+        let (verdict, margin) =
+            verdict_and_margin_from_top_logprobs(&top_single, -2.0).unwrap();
+        assert!(verdict.is_reject());
+        assert!((margin - single_expected).abs() < 1e-12);
+
+        // Two OVERLOADED fragments are present; the missing ADMIT side sums
+        // over every ADMIT fragment. The old single-fragment lower bound
+        // (~2.41) would reject at margin 1.5; the valid bound (~0.80) admits.
+        let top_over = json!([
+            {"token": "OVER", "logprob": -0.1},
+            {"token": "OVERL", "logprob": -2.0},
+            {"token": "The", "logprob": -2.5}
+        ]);
+        let o = logsumexp(Some(-0.1), -2.0);
+        let admit_ub = missing_side_logsumexp_upper_bound(-2.5, true);
+        let expected_lb = o - admit_ub;
+        assert!(expected_lb < 1.5, "expected lb {expected_lb}");
+        let (verdict, margin) = verdict_and_margin_from_top_logprobs(&top_over, 1.5).unwrap();
+        assert_eq!(verdict, DgiVerdict::Admit);
+        assert!((margin - expected_lb).abs() < 1e-12);
+        // The same valid lower bound still proves rejection at margin -2.0.
+        let (verdict, margin) = verdict_and_margin_from_top_logprobs(&top_over, -2.0).unwrap();
+        assert!(verdict.is_reject());
+        assert!((margin - expected_lb).abs() < 1e-12);
+
+        // The potential-fragment counts are the full canonical prefix sets.
+        assert_eq!(ADMIT_POTENTIAL_FRAGMENTS.len(), 5);
+        assert_eq!(OVERLOADED_POTENTIAL_FRAGMENTS.len(), 10);
+    }
+
+    #[test]
+    fn one_sided_bounds_handle_zero_and_negative_two_boundaries() {
+        // ADMIT-only with ub = -2.0 exactly: floor + ln(10) - a = -2.0.
+        let floor = -2.0 - 0.1 - (OVERLOADED_POTENTIAL_FRAGMENTS.len() as f64).ln();
         let admit_only_ub_neg20 = json!([
             {"token": "AD", "logprob": -0.1},
-            {"token": "The", "logprob": -2.1}
+            {"token": "The", "logprob": floor}
         ]);
-        for threshold in [0.0, -2.0] {
-            let (v, m) =
-                verdict_and_margin_from_top_logprobs(&admit_only_ub_neg20, threshold).unwrap();
-            assert_eq!(v, DgiVerdict::Admit, "threshold {threshold}");
-            assert!((m - -2.0).abs() < 1e-12);
-        }
+        let (v, m) =
+            verdict_and_margin_from_top_logprobs(&admit_only_ub_neg20, -2.0).unwrap();
+        assert_eq!(v, DgiVerdict::Admit, "ub == margin admits (reject iff >)");
+        assert!((m - -2.0).abs() < 1e-12);
+        let (v, m) =
+            verdict_and_margin_from_top_logprobs(&admit_only_ub_neg20, -2.0 - 1e-9).unwrap();
+        assert!(v.is_reject(), "ub just above margin rejects");
+        assert!((m - -2.0).abs() < 1e-12);
 
-        // OVERLOADED-only with lb = 2.0 (OVER -0.1, floor -2.1): reject at
-        // both margin 0 and margin -2 (lb > threshold).
-        let over_only_lb_20 = json!([
-            {"token": "OVER", "logprob": -0.1},
-            {"token": "The", "logprob": -2.1}
-        ]);
-        for threshold in [0.0, -2.0] {
-            let (v, m) =
-                verdict_and_margin_from_top_logprobs(&over_only_lb_20, threshold).unwrap();
-            assert!(v.is_reject(), "threshold {threshold}");
-            assert!((m - 2.0).abs() < 1e-12);
-        }
-
-        // OVERLOADED-only with lb = 0.0 exactly: boundary is admit at margin
-        // 0 (reject iff > 0), but reject at margin -2.0 (0 > -2).
+        // OVERLOADED-only with lb = 0.0 exactly: floor = o - ln(5), so the
+        // missing-ADMIT upper bound equals o. Floating rounding can leave lb a
+        // hair above 0, so probe the strict boundary against the computed
+        // bound: threshold == lb admits (reject iff >), threshold just below
+        // rejects, and margin -2.0 rejects.
+        let floor = -0.1 - (ADMIT_POTENTIAL_FRAGMENTS.len() as f64).ln();
         let over_only_lb_00 = json!([
-            {"token": "OVER", "logprob": -1.0},
-            {"token": "The", "logprob": -1.0}
+            {"token": "OVER", "logprob": -0.1},
+            {"token": "The", "logprob": floor}
         ]);
-        let (v, m) = verdict_and_margin_from_top_logprobs(&over_only_lb_00, 0.0).unwrap();
-        assert_eq!(v, DgiVerdict::Admit);
-        assert!(m.abs() < 1e-12);
+        let (_, lb) = verdict_and_margin_from_top_logprobs(&over_only_lb_00, -2.0).unwrap();
+        assert!(lb.abs() < 1e-12, "expected lb ~= 0, got {lb}");
+        let (v, m) = verdict_and_margin_from_top_logprobs(&over_only_lb_00, lb).unwrap();
+        assert_eq!(v, DgiVerdict::Admit, "lb == margin admits (reject iff >)");
+        assert!((m - lb).abs() < 1e-12);
+        let (v, _) =
+            verdict_and_margin_from_top_logprobs(&over_only_lb_00, lb - 1e-9).unwrap();
+        assert!(v.is_reject(), "lb just above margin rejects");
         let (v, m) = verdict_and_margin_from_top_logprobs(&over_only_lb_00, -2.0).unwrap();
         assert!(v.is_reject());
         assert!(m.abs() < 1e-12);
 
-        // ADMIT-only with ub = 0.0 exactly: boundary at margin 0 admits.
-        let admit_only_ub_00 = json!([
-            {"token": "AD", "logprob": -1.0},
+        // OVERLOADED-only worst-case lower bound is -ln(5) (~-1.609), which
+        // is always > -2.0: margin -2.0 rejects even when the observed OVER
+        // logprob equals the top-K floor.
+        let over_at_floor = json!([
+            {"token": "OVER", "logprob": -1.0},
             {"token": "The", "logprob": -1.0}
         ]);
-        for threshold in [0.0, -2.0] {
-            let (v, m) =
-                verdict_and_margin_from_top_logprobs(&admit_only_ub_00, threshold).unwrap();
-            if threshold == 0.0 {
-                assert_eq!(v, DgiVerdict::Admit);
-            } else {
-                assert!(v.is_reject());
-            }
-            assert!(m.abs() < 1e-12);
-        }
+        let expected_lb = -(ADMIT_POTENTIAL_FRAGMENTS.len() as f64).ln();
+        let (v, m) = verdict_and_margin_from_top_logprobs(&over_at_floor, -2.0).unwrap();
+        assert!(v.is_reject());
+        assert!((m - expected_lb).abs() < 1e-12);
+        assert!(
+            m > -2.0,
+            "worst-case lower bound must still exceed -2.0 for 5 ADMIT fragments"
+        );
     }
 
     #[test]
@@ -2555,32 +2925,57 @@ mod tests {
         })
     }
 
+    fn test_registry_json(
+        cfg: &crate::config::Config,
+        split_hashes: &BTreeMap<String, String>,
+        records: Vec<serde_json::Value>,
+    ) -> String {
+        let mut records = records;
+        for record in &mut records {
+            if let Some(obj) = record.as_object_mut() {
+                obj.entry("rubric_sha256".to_string())
+                    .or_insert_with(|| json!(rubric_sha256()));
+                obj.entry("probe_shape_sha256".to_string())
+                    .or_insert_with(|| json!(probe_shape_sha256(cfg)));
+                obj.entry("split_hashes".to_string())
+                    .or_insert_with(|| serde_json::to_value(split_hashes).unwrap());
+                obj.entry("selection".to_string()).or_insert_with(|| {
+                    json!({
+                        "fit_split": CALIBRATION_FIT_SPLIT,
+                        "max_false_reject_rate": MAX_FALSE_REJECT_RATE,
+                        "criterion": "maximize calibration recall subject to false_reject_rate <= max_false_reject_rate; tie-break lower margin",
+                    })
+                });
+            }
+        }
+        serde_json::to_string(&json!({
+            "schema_version": CALIBRATION_REGISTRY_SCHEMA_VERSION,
+            "golden_set": GOLDEN_SET_PATH,
+            "selection_policy": {
+                "fit_split": CALIBRATION_FIT_SPLIT,
+                "eval_split": CALIBRATION_EVAL_SPLIT,
+                "max_false_reject_rate": MAX_FALSE_REJECT_RATE,
+                "criterion": "maximize calibration recall subject to false_reject_rate <= max_false_reject_rate; tie-break lower margin"
+            },
+            "records": records,
+        }))
+        .unwrap()
+    }
+
     #[test]
     fn calibration_selects_matching_model_record_only() {
         let cfg = calibration_test_config();
         let golden = mini_golden_json();
         let golden_json = serde_json::to_string(&golden).unwrap();
         let split_hashes = golden_split_hashes_from_value(&golden).unwrap();
-        let registry_json = serde_json::to_string(&json!({
-            "schema_version": 2,
-            "records": [
-                {
-                    "model_id": "model-a",
-                    "rubric_sha256": rubric_sha256(),
-                    "probe_shape_sha256": probe_shape_sha256(&cfg),
-                    "split_hashes": split_hashes,
-                    "selected_margin": 0.75
-                },
-                {
-                    "model_id": "model-b",
-                    "rubric_sha256": rubric_sha256(),
-                    "probe_shape_sha256": probe_shape_sha256(&cfg),
-                    "split_hashes": split_hashes,
-                    "selected_margin": 3.5
-                }
-            ]
-        }))
-        .unwrap();
+        let registry_json = test_registry_json(
+            &cfg,
+            &split_hashes,
+            vec![
+                json!({"model_id": "model-a", "selected_margin": 0.75}),
+                json!({"model_id": "model-b", "selected_margin": 3.5}),
+            ],
+        );
 
         let selected =
             resolve_calibration_from_json(&registry_json, &golden_json, &cfg, "model-a").unwrap();
@@ -2592,13 +2987,18 @@ mod tests {
         // A foreign model id never falls back to another model's margin.
         let err = resolve_calibration_from_json(&registry_json, &golden_json, &cfg, "model-c")
             .unwrap_err();
-        assert!(err.contains("no matching DGI calibration record"), "{err}");
-
-        // Rubric drift invalidates every record.
-        let drifted_rubric = registry_json.replace(&rubric_sha256(), "deadbeef");
         assert!(
-            resolve_calibration_from_json(&drifted_rubric, &golden_json, &cfg, "model-a").is_err()
+            err.to_string().contains("no matching DGI calibration record"),
+            "{err}"
         );
+
+        // Rubric drift invalidates every record (stale, still structurally valid).
+        let drifted_rubric = registry_json.replace(&rubric_sha256(), &"f".repeat(64));
+        let err =
+            resolve_calibration_from_json(&drifted_rubric, &golden_json, &cfg, "model-a")
+                .unwrap_err();
+        assert!(err.is_missing_record(), "{err}");
+        assert!(err.to_string().contains("stale calibration record"), "{err}");
 
         // Split hash drift invalidates every record.
         let drifted_golden = serde_json::to_string(&json!({
@@ -2611,10 +3011,10 @@ mod tests {
             }]
         }))
         .unwrap();
-        assert!(
+        let err =
             resolve_calibration_from_json(&registry_json, &drifted_golden, &cfg, "model-a")
-                .is_err()
-        );
+                .unwrap_err();
+        assert!(err.is_missing_record(), "{err}");
 
         // An explicit config override is honored even with no matching record.
         let mut override_cfg = cfg;
@@ -2638,7 +3038,11 @@ mod tests {
         // No record is shipped until a live sweep runs; a foreign model is
         // refused by default rather than silently inheriting a default margin.
         let err = resolve_calibration(&cfg, "uncalibrated-model").unwrap_err();
-        assert!(err.contains("no matching DGI calibration record"), "{err}");
+        assert!(err.is_missing_record(), "{err}");
+        assert!(
+            err.to_string().contains("no matching DGI calibration record"),
+            "{err}"
+        );
 
         let mut explicit = cfg;
         explicit.dgi_reject_margin_explicit = true;
@@ -2646,5 +3050,15 @@ mod tests {
         let resolved = resolve_calibration(&explicit, "uncalibrated-model").unwrap();
         assert_eq!(resolved.margin, 1.75);
         assert_eq!(resolved.source, "explicit_override");
+    }
+
+    #[test]
+    fn malformed_registry_is_a_hard_invalid_registry_error() {
+        let cfg = calibration_test_config();
+        let golden = serde_json::to_string(&mini_golden_json()).unwrap();
+        let err = resolve_calibration_from_json("{not json", &golden, &cfg, "model-a")
+            .unwrap_err();
+        assert!(matches!(err, CalibrationError::InvalidRegistry(_)), "{err:?}");
+        assert!(!err.is_missing_record());
     }
 }

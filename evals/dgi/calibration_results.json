@@ -5,7 +5,7 @@
     "fit_split": "calibration",
     "eval_split": "holdout",
     "max_false_reject_rate": 0.05,
-    "criterion": "maximize calibration recall subject to false_reject_rate <= max_false_reject_rate; tie-break lower false_reject_rate, then higher precision, then higher margin"
+    "criterion": "maximize calibration recall subject to false_reject_rate <= max_false_reject_rate; tie-break lower false_reject_rate, then higher precision, then lower margin"
   },
   "records": []
 }

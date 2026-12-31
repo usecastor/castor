@@ -28,10 +28,10 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use castor::mcp::dgi::{
-    CALIBRATION_EVAL_SPLIT, CALIBRATION_FIT_SPLIT, MAX_FALSE_REJECT_RATE,
+    CALIBRATION_EVAL_SPLIT, CALIBRATION_FIT_SPLIT, CalibrationError, MAX_FALSE_REJECT_RATE,
     evaluate_configured_model_probe_with_margin, golden_split_hashes,
     golden_split_hashes_from_value, probe_shape_sha256, resolve_calibration_from_json,
-    rubric_sha256, validate_calibration_registry_json,
+    rubric_sha256, validate_calibration_registry_for_config, validate_calibration_registry_json,
 };
 use serde_json::{Value, json};
 
@@ -51,7 +51,7 @@ const PROBE_MARGIN: f64 = -1_000_000.0;
 
 const GOLDEN_SET_PATH: &str = "evals/dgi/golden_set.json";
 const CALIBRATION_RESULTS_PATH: &str = "evals/dgi/calibration_results.json";
-const SELECTION_CRITERION: &str = "maximize calibration recall subject to false_reject_rate <= max_false_reject_rate; tie-break lower false_reject_rate, then higher precision, then higher margin";
+const SELECTION_CRITERION: &str = "maximize calibration recall subject to false_reject_rate <= max_false_reject_rate; tie-break lower false_reject_rate, then higher precision, then lower margin";
 
 /// One probed golden example.
 #[derive(Clone)]
@@ -551,14 +551,37 @@ fn merge_record_into_registry(
         .map_err(|e| format!("serialize calibration registry: {e}"))?;
     validate_calibration_registry_json(&text)
         .map_err(|e| format!("refusing to write invalid calibration registry: {e}"))?;
-    std::fs::write(path, format!("{text}\n"))
-        .map_err(|e| format!("write calibration registry: {e}"))?;
+    atomic_write_registry(path, &format!("{text}\n"))
+}
+
+/// Write the registry atomically: tempfile in the target directory, fsync,
+/// then persist/rename onto the target so a crash never leaves a partial
+/// registry and readers see either the old or the new complete file.
+fn atomic_write_registry(path: &Path, content: &str) -> Result<(), String> {
+    use std::io::Write;
+
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("create calibration registry directory: {e}"))?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|e| format!("create temporary calibration registry: {e}"))?;
+    tmp.write_all(content.as_bytes())
+        .map_err(|e| format!("write temporary calibration registry: {e}"))?;
+    tmp.as_file()
+        .sync_all()
+        .map_err(|e| format!("sync temporary calibration registry: {e}"))?;
+    if let Err(e) = tmp.persist(path) {
+        let io_err: std::io::Error = e.into();
+        return Err(format!("persist calibration registry: {io_err}"));
+    }
     Ok(())
 }
 
 /// Validate then persist. Selection must already be `Ok` (the live sweep
-/// refuses to build/write a record when selection fails), and the selection is
-/// re-validated here so no invalid threshold can ever reach disk.
+/// refuses to build/write a record when selection fails), the record's
+/// `selected_margin` must equal the validated `Selection.margin`, and the
+/// selection is re-validated here so no invalid or mismatched threshold can
+/// ever reach disk.
 fn write_validated_record(
     path: &Path,
     selection: &Selection,
@@ -566,6 +589,16 @@ fn write_validated_record(
     model_id: &str,
 ) -> Result<(), String> {
     validate_selection(selection)?;
+    let record_margin = record
+        .get("selected_margin")
+        .and_then(Value::as_f64)
+        .ok_or_else(|| "calibration record is missing a numeric selected_margin".to_string())?;
+    if record_margin != selection.margin {
+        return Err(format!(
+            "calibration record selected_margin {record_margin} does not equal selected margin {}",
+            selection.margin
+        ));
+    }
     merge_record_into_registry(path, record, model_id)
 }
 
@@ -821,7 +854,7 @@ fn registry_schema_and_policy_validation_is_enforced() {
 }
 
 #[test]
-fn embedded_registry_is_valid_and_resolves_nonempty_records() {
+fn embedded_registry_is_policy_valid_and_empty_or_calibrated() {
     let root = repo_root();
     let raw = std::fs::read_to_string(root.join(CALIBRATION_RESULTS_PATH))
         .expect("tracked calibration registry must exist");
@@ -829,56 +862,263 @@ fn embedded_registry_is_valid_and_resolves_nonempty_records() {
         .expect("embedded calibration_results.json must satisfy schema and policy");
     let shipped: Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(shipped["schema_version"], json!(2));
+    assert_eq!(shipped["golden_set"], json!(GOLDEN_SET_PATH));
     assert_eq!(
         shipped["selection_policy"]["fit_split"],
         json!(CALIBRATION_FIT_SPLIT)
     );
     assert_eq!(
+        shipped["selection_policy"]["eval_split"],
+        json!(CALIBRATION_EVAL_SPLIT)
+    );
+    assert_eq!(
         shipped["selection_policy"]["max_false_reject_rate"],
         json!(MAX_FALSE_REJECT_RATE)
     );
-    assert!(
-        shipped["selection_policy"]["criterion"]
-            .as_str()
-            .unwrap()
-            .contains(CALIBRATION_FIT_SPLIT)
+    assert_eq!(
+        shipped["selection_policy"]["criterion"],
+        json!(SELECTION_CRITERION),
+        "shipped criterion metadata must match the selection comparator"
     );
     assert!(
-        shipped["records"].is_array(),
-        "registry must have a records array"
+        SELECTION_CRITERION.contains("lower margin"),
+        "tie-break metadata must name the lower-margin comparator"
     );
+    let records = shipped["records"]
+        .as_array()
+        .expect("registry must have a records array");
 
-    // Non-vacuous: build a matching record for the real golden splits and
-    // prove runtime resolution applies it (and that a foreign model does not).
     let golden_raw =
         std::fs::read_to_string(root.join(GOLDEN_SET_PATH)).expect("golden set exists");
     let cfg = default_test_config();
-    let probe_shape = probe_shape_sha256(&cfg);
-    let split_hashes = golden_split_hashes().expect("embedded golden split hashes");
-    let mut synthetic = default_registry();
+    if records.is_empty() {
+        // Explicit empty-with-policy check: an empty registry is valid by
+        // policy, but it must resolve as a missing record (never fabricate a
+        // default margin). The worker's default policy then fails open loudly;
+        // strict mode fails closed.
+        let err = resolve_calibration_from_json(&raw, &golden_raw, &cfg, "uncalibrated-model")
+            .expect_err("empty registry must not resolve a calibration record");
+        assert!(err.is_missing_record(), "{err}");
+        assert!(
+            err.to_string().contains("no matching DGI calibration record"),
+            "{err}"
+        );
+    } else {
+        // A real shipped record must match the current golden/rubric/probe
+        // identity and resolve through the runtime path.
+        validate_calibration_registry_for_config(&raw, &golden_raw, &cfg)
+            .expect("shipped calibration records must match current identity");
+        let model_id = records[0]["model_id"]
+            .as_str()
+            .expect("record model_id");
+        let resolved =
+            resolve_calibration_from_json(&raw, &golden_raw, &cfg, model_id)
+                .expect("matching shipped record resolves");
+        assert_eq!(resolved.source, "calibration_record");
+    }
+}
+
+fn current_identity_registry(cfg: &castor::config::Config, golden_raw: &str) -> Value {
+    let probe_shape = probe_shape_sha256(cfg);
+    let split_hashes = castor::mcp::dgi::golden_split_hashes_from_value(
+        &serde_json::from_str::<Value>(golden_raw).unwrap(),
+    )
+    .unwrap();
+    let mut registry = default_registry();
     let mut rec = valid_record("calibrated-model", 0.75, &probe_shape);
     rec["split_hashes"] = serde_json::to_value(&split_hashes).unwrap();
-    synthetic["records"] = json!([rec]);
-    let synthetic_raw = serde_json::to_string(&synthetic).unwrap();
-    validate_calibration_registry_json(&synthetic_raw).expect("synthetic registry validates");
-    let resolved = resolve_calibration_from_json(
-        &synthetic_raw,
-        &golden_raw,
-        &cfg,
-        "calibrated-model",
-    )
-    .expect("matching model record resolves");
+    registry["records"] = json!([rec]);
+    registry
+}
+
+#[test]
+fn synthetic_registry_matches_current_identity_and_resolves() {
+    let root = repo_root();
+    let golden_raw =
+        std::fs::read_to_string(root.join(GOLDEN_SET_PATH)).expect("golden set exists");
+    let cfg = default_test_config();
+    let registry = current_identity_registry(&cfg, &golden_raw);
+    let raw = serde_json::to_string(&registry).unwrap();
+    validate_calibration_registry_json(&raw).expect("synthetic registry validates");
+    validate_calibration_registry_for_config(&raw, &golden_raw, &cfg)
+        .expect("synthetic registry matches current identity");
+    let resolved =
+        resolve_calibration_from_json(&raw, &golden_raw, &cfg, "calibrated-model")
+            .expect("matching model record resolves");
     assert_eq!(resolved.margin, 0.75);
     assert_eq!(resolved.source, "calibration_record");
-    assert!(
-        resolve_calibration_from_json(
-            &synthetic_raw,
-            &golden_raw,
-            &cfg,
-            "other-model"
-        )
-        .is_err()
+    let err = resolve_calibration_from_json(&raw, &golden_raw, &cfg, "other-model")
+        .expect_err("foreign model must not borrow calibrated-model's margin");
+    assert!(err.is_missing_record(), "{err}");
+    assert!(err.to_string().contains("no matching DGI calibration record"));
+}
+
+#[test]
+fn stale_registry_records_are_skipped_loudly_and_rejected_by_validation() {
+    let root = repo_root();
+    let golden_raw =
+        std::fs::read_to_string(root.join(GOLDEN_SET_PATH)).expect("golden set exists");
+    let cfg = default_test_config();
+    let base = current_identity_registry(&cfg, &golden_raw);
+
+    for field in [
+        "rubric_sha256",
+        "probe_shape_sha256",
+        "split_hashes.calibration",
+        "split_hashes.holdout",
+    ] {
+        let mut stale = base.clone();
+        match field {
+            "rubric_sha256" => {
+                stale["records"][0]["rubric_sha256"] = json!("f".repeat(64));
+            }
+            "probe_shape_sha256" => {
+                stale["records"][0]["probe_shape_sha256"] = json!("e".repeat(64));
+            }
+            "split_hashes.calibration" => {
+                stale["records"][0]["split_hashes"]["calibration"] = json!("d".repeat(64));
+            }
+            "split_hashes.holdout" => {
+                stale["records"][0]["split_hashes"]["holdout"] = json!("c".repeat(64));
+            }
+            other => panic!("unexpected mutation field {other}"),
+        }
+        let raw = serde_json::to_string(&stale).unwrap();
+        // Structurally valid (64-hex), but stale against the current identity.
+        validate_calibration_registry_json(&raw)
+            .expect("stale record is still structurally valid");
+        let validation_err = validate_calibration_registry_for_config(&raw, &golden_raw, &cfg)
+            .expect_err("identity validation must reject a stale record");
+        assert!(
+            validation_err.contains("stale")
+                && validation_err.contains("calibrated-model")
+                && validation_err.contains(field),
+            "{field}: {validation_err}"
+        );
+        let err = resolve_calibration_from_json(&raw, &golden_raw, &cfg, "calibrated-model")
+            .expect_err("stale record must never be applied");
+        assert!(err.is_missing_record(), "{field}: {err}");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("no matching DGI calibration record")
+                && msg.contains("stale calibration record")
+                && msg.contains("calibrated-model"),
+            "{field}: {msg}"
+        );
+        match err {
+            CalibrationError::NoMatchingRecord(m) => {
+                assert!(m.contains("stale calibration record for model `calibrated-model`"));
+            }
+            other => panic!("expected NoMatchingRecord, got {other:?}"),
+        }
+    }
+
+    // A current matching record still resolves alongside a stale sibling.
+    let mut mixed = base.clone();
+    let mut stale = valid_record("stale-model", 9.5, &"0".repeat(64));
+    stale["split_hashes"] = json!({
+        "calibration": "0".repeat(64),
+        "holdout": "0".repeat(64),
+    });
+    mixed["records"].as_array_mut().unwrap().push(stale);
+    let raw = serde_json::to_string(&mixed).unwrap();
+    let resolved =
+        resolve_calibration_from_json(&raw, &golden_raw, &cfg, "calibrated-model")
+            .expect("matching record resolves even when another record is stale");
+    assert_eq!(resolved.margin, 0.75);
+    let err = resolve_calibration_from_json(&raw, &golden_raw, &cfg, "stale-model")
+        .expect_err("stale model must not resolve");
+    assert!(err.to_string().contains("stale calibration record"));
+}
+
+#[test]
+fn malformed_registry_is_an_invalid_registry_error_not_a_missing_record() {
+    let root = repo_root();
+    let golden_raw =
+        std::fs::read_to_string(root.join(GOLDEN_SET_PATH)).expect("golden set exists");
+    let cfg = default_test_config();
+    let malformed_cases = [
+        "{not json".to_string(),
+        "{}".to_string(),
+        json!({
+            "schema_version": 2,
+            "golden_set": GOLDEN_SET_PATH,
+            "selection_policy": {
+                "fit_split": "holdout",
+                "eval_split": "holdout",
+                "max_false_reject_rate": 0.05,
+                "criterion": "calibration"
+            },
+            "records": []
+        })
+        .to_string(),
+    ];
+    for raw in malformed_cases {
+        let err = resolve_calibration_from_json(&raw, &golden_raw, &cfg, "any-model")
+            .expect_err("malformed registry must fail");
+        assert!(
+            matches!(err, CalibrationError::InvalidRegistry(_)),
+            "expected InvalidRegistry, got {err:?}"
+        );
+        assert!(
+            !err.is_missing_record(),
+            "malformed registry must not be treated as policy-controlled missing record"
+        );
+        assert!(
+            err.to_string().contains("calibration registry"),
+            "unexpected message: {err}"
+        );
+    }
+}
+
+#[test]
+fn write_validated_record_checks_selection_margin_and_writes_atomically() {
+    use std::ffi::OsString;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("calibration_results.json");
+    let mut probes = Vec::new();
+    for i in 0..10 {
+        probes.push(make_probe(&format!("a{i}"), "ADMIT", -1.0));
+    }
+    for i in 0..5 {
+        probes.push(make_probe(&format!("o{i}"), "OVERLOADED", 1.0));
+    }
+    let refs: Vec<&ProbeRecord> = probes.iter().collect();
+    let selection = Selection::at(&refs, 0.5);
+    validate_selection(&selection).expect("selection is valid");
+
+    let sentinel = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&default_registry()).unwrap()
     );
+    std::fs::write(&path, &sentinel).unwrap();
+
+    let mismatch = valid_record("model-a", 0.75, &"a".repeat(64));
+    let err = write_validated_record(&path, &selection, mismatch, "model-a")
+        .expect_err("a record whose selected_margin differs from Selection must not write");
+    assert!(
+        err.contains("selected_margin") && err.contains("does not equal"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        sentinel,
+        "mismatched record must leave the registry untouched"
+    );
+
+    let good = valid_record("model-a", selection.margin, &"a".repeat(64));
+    write_validated_record(&path, &selection, good, "model-a").expect("matching record writes");
+    let doc: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(doc["records"][0]["selected_margin"], json!(0.5));
+    assert_eq!(doc["records"][0]["selection"]["confusion"]["margin"], json!(0.5));
+
+    // Atomic tempfile + rename leaves no temporary files behind.
+    let entries: Vec<OsString> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(entries, vec![OsString::from("calibration_results.json")]);
 }
 
 #[test]

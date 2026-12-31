@@ -786,6 +786,17 @@ pub async fn run_job_with_engine(
     .await
 }
 
+/// Policy for a DGI calibration failure: a mere missing record (valid registry,
+/// no matching record) follows `dgi_require_calibration` (default fail-open);
+/// a malformed/invalid registry or invalid explicit margin is always fatal so
+/// a broken registry can never silently fail open.
+fn dgi_calibration_failure_fails_closed(
+    err: &crate::mcp::dgi::CalibrationError,
+    strict: bool,
+) -> bool {
+    strict || !err.is_missing_record()
+}
+
 /// Core runner with the slot already acquired. Steps: DGI (bypassed for
 /// `read_only`), prompt build, Executing stamp, executor, session.
 pub async fn run_job_with_engine_core(
@@ -840,23 +851,34 @@ pub async fn run_job_with_engine_core(
         };
         let dgi = match effective_model {
             // The serving engine exposes no model id, so there is no probe
-            // target and no verdict cache identity. Honor `dgi_fail_open`:
-            // a failed-open gate admits the dispatch (logging the same
-            // `PROBE_ERROR` event a failed probe would, and leaving the
-            // task in the ledger as ungated), while a fail-closed gate
-            // fails the dispatch rather than run ungated.
+            // target and no calibration identity can be selected. Use the
+            // same missing-calibration policy as an unmatched record:
+            // default (`dgi_require_calibration == false`) fails open with a
+            // loud warning + `CALIBRATION_MISSING` ledger event, while
+            // explicit strict mode fails the dispatch closed.
+            // `dgi_fail_open` governs only the logprobs-less decode fallback.
             None => {
+                let strict = config.dgi_require_calibration;
                 let err_msg =
-                    "DgiProbeError: no serving model available for the DGI gate".to_string();
+                    "DgiCalibrationError: no serving model available for the DGI gate"
+                        .to_string();
                 let _ = logger.append(json!({
                     "type": "dgi",
-                    "verdict": "PROBE_ERROR",
+                    "verdict": "CALIBRATION_MISSING",
+                    "policy": if strict { "fail_closed" } else { "fail_open" },
                     "margin": serde_json::Value::Null,
                     "reject_margin": serde_json::Value::Null,
-                    "source": "probe_error",
+                    "source": "calibration_error",
+                    "model": serde_json::Value::Null,
+                    "calibration": serde_json::Value::Null,
                     "error": err_msg,
                 }));
-                if !config.dgi_fail_open {
+                if strict {
+                    tracing::warn!(
+                        session_id = %spec.session_id,
+                        "[dgi] no serving model available; rejecting dispatch \
+                         (dgi_require_calibration=true)"
+                    );
                     let _ = registry
                         .transition(&spec.task_id, TaskStatus::Failed, Some(err_msg.clone()))
                         .await;
@@ -865,7 +887,9 @@ pub async fn run_job_with_engine_core(
                 }
                 tracing::warn!(
                     session_id = %spec.session_id,
-                    "[dgi] no serving model available; admitting dispatch (dgi_fail_open=true)"
+                    "[dgi] CALIBRATION MISSING: no serving model available; admitting dispatch \
+                     without a calibrated margin (default fail-open; set \
+                     dgi_require_calibration=true for strict fail-closed)"
                 );
                 crate::mcp::dgi::DgiEvaluation {
                     verdict: crate::mcp::dgi::DgiVerdict::Admit,
@@ -957,10 +981,17 @@ pub async fn run_job_with_engine_core(
                     Err(err) => {
                         let err_msg = format!("DgiCalibrationError: {err}");
                         let strict = config.dgi_require_calibration;
+                        let missing_record = err.is_missing_record();
+                        let fail_closed = dgi_calibration_failure_fails_closed(&err, strict);
+                        let verdict = if missing_record {
+                            "CALIBRATION_MISSING"
+                        } else {
+                            "CALIBRATION_INVALID"
+                        };
                         let _ = logger.append(json!({
                             "type": "dgi",
-                            "verdict": "CALIBRATION_MISSING",
-                            "policy": if strict { "fail_closed" } else { "fail_open" },
+                            "verdict": verdict,
+                            "policy": if fail_closed { "fail_closed" } else { "fail_open" },
                             "margin": serde_json::Value::Null,
                             "reject_margin": serde_json::Value::Null,
                             "source": "calibration_error",
@@ -968,12 +999,13 @@ pub async fn run_job_with_engine_core(
                             "calibration": serde_json::Value::Null,
                             "error": err_msg,
                         }));
-                        if strict {
+                        if fail_closed {
                             tracing::warn!(
                                 session_id = %spec.session_id,
                                 model = %model,
-                                "[dgi] no matching calibration record; rejecting dispatch \
-                                 (dgi_require_calibration=true)"
+                                error = %err,
+                                "[dgi] calibration error; rejecting dispatch \
+                                 (strict={strict}, missing_record={missing_record})"
                             );
                             let _ = registry
                                 .transition(
@@ -3086,10 +3118,82 @@ mod tests {
     }
 
     /// With no serving model resolvable (`model = None` and the engine
-    /// profile unreachable) and `dgi_fail_open = true`, the gate logs the
-    /// `PROBE_ERROR` event but ADMITS the dispatch: the mock engine runs and
-    /// the task completes. Hermetic even with a live engine on port 18020:
-    /// `ports.engine = 0` points the profile probe at a dead port.
+    /// profile unreachable), the default calibration policy
+    /// (`dgi_require_calibration = false`) ADMITS the dispatch with a loud
+    /// warning + `CALIBRATION_MISSING` ledger event, even with
+    /// `dgi_fail_open = false` (that flag governs only the logprobs-less
+    /// decode fallback). Hermetic via `ports.engine = 0`.
+    #[tokio::test]
+    async fn dgi_missing_model_fails_open_by_default() {
+        let (state, dir, _guard) = tmp_state();
+        let registry = TaskRegistry::new(&state);
+        let task_id = registry
+            .create("dgi default fail open", dir.to_str().unwrap(), "sess_dgi_fo_default")
+            .await
+            .unwrap();
+
+        let spec = JobSpec {
+            task_id: task_id.clone(),
+            prompt: "fix something".to_string(),
+            cwd: dir.to_str().unwrap().to_string(),
+            session_id: "sess_dgi_fo_default".to_string(),
+            reasoning_effort: None,
+            extensions: None,
+            skills: None,
+            test_command: None,
+            timeout_ms: None,
+            read_only: false,
+            overrides: Default::default(),
+        };
+
+        let mut config = default_test_config(&dir);
+        config.model = None;
+        config.base_url = Some("http://127.0.0.1:1/v1".to_string());
+        config.ports.engine = 0;
+        config.dgi_enabled = true;
+        config.dgi_fail_open = false;
+        config.dgi_require_calibration = false;
+
+        let engine = ScriptedEngine {
+            responses: tokio::sync::Mutex::new(VecDeque::from(vec![finish_completion(
+                "admitted with default missing-model policy",
+            )])),
+        };
+
+        let res = run_job_with_engine(
+            &spec,
+            &state,
+            &config,
+            &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>),
+            None,
+            &receipt::Baseline::default(),
+        )
+        .await
+        .expect("default calibration policy must admit when no serving model resolves");
+        assert_eq!(res, "admitted with default missing-model policy");
+
+        let rec = registry.get(&task_id).await.unwrap();
+        assert_eq!(rec.status, TaskStatus::Completed);
+
+        let ledger = state
+            .sessions()
+            .join("sess_dgi_fo_default")
+            .join("events.jsonl");
+        let raw = std::fs::read_to_string(&ledger).unwrap_or_default();
+        assert!(
+            raw.contains("\"type\":\"dgi\"")
+                && raw.contains("\"verdict\":\"CALIBRATION_MISSING\"")
+                && raw.contains("\"policy\":\"fail_open\"")
+                && raw.contains("\"source\":\"calibration_error\""),
+            "default missing-model admission must log a loud CALIBRATION_MISSING event, ledger was: {raw}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// With no serving model resolvable and `dgi_fail_open = true`, the
+    /// missing-model gate still uses the calibration policy (admits by
+    /// default) and logs the `CALIBRATION_MISSING` ledger event.
     #[tokio::test]
     async fn dgi_missing_model_fails_open_when_configured() {
         let (state, dir, _guard) = tmp_state();
@@ -3141,23 +3245,26 @@ mod tests {
         let rec = registry.get(&task_id).await.unwrap();
         assert_eq!(rec.status, TaskStatus::Completed);
 
-        // The fail-open admission still leaves a `dgi` PROBE_ERROR trace in
-        // the ledger: the ungated dispatch must be explainable.
+        // The fail-open admission still leaves a `dgi` CALIBRATION_MISSING
+        // trace in the ledger: the ungated dispatch must be explainable.
         let ledger = state.sessions().join("sess_dgi_fo").join("events.jsonl");
         let raw = std::fs::read_to_string(&ledger).unwrap_or_default();
         assert!(
-            raw.contains("\"type\":\"dgi\"") && raw.contains("PROBE_ERROR"),
-            "fail-open admission must log a dgi PROBE_ERROR event, ledger was: {raw}"
+            raw.contains("\"type\":\"dgi\"")
+                && raw.contains("\"verdict\":\"CALIBRATION_MISSING\"")
+                && raw.contains("\"policy\":\"fail_open\""),
+            "fail-open admission must log a dgi CALIBRATION_MISSING event, ledger was: {raw}"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// With no serving model resolvable and `dgi_fail_open = false`, the gate
-    /// fails the dispatch fast with the unadulterated DGI error and flips the
-    /// task to Failed — the engine never runs. Hermetic via `ports.engine = 0`.
+    /// With no serving model resolvable and explicit strict mode
+    /// (`dgi_require_calibration = true`), the gate fails the dispatch fast
+    /// with the unadulterated DGI error and flips the task to Failed — the
+    /// engine never runs. Hermetic via `ports.engine = 0`.
     #[tokio::test]
-    async fn dgi_missing_model_fails_closed_when_fail_open_disabled() {
+    async fn dgi_missing_model_fails_closed_when_calibration_required() {
         let (state, dir, _guard) = tmp_state();
         let registry = TaskRegistry::new(&state);
         let task_id = registry
@@ -3185,9 +3292,10 @@ mod tests {
         config.ports.engine = 0;
         config.dgi_enabled = true;
         config.dgi_fail_open = false;
+        config.dgi_require_calibration = true;
 
         // Empty script: if the gate ever let the dispatch through, the engine
-        // would exhaust its responses — the fail-fast assertion must fire first.
+        // would exhaust its responses - the fail-fast assertion must fire first.
         let engine = ScriptedEngine {
             responses: tokio::sync::Mutex::new(VecDeque::new()),
         };
@@ -3201,24 +3309,45 @@ mod tests {
             &receipt::Baseline::default(),
         )
         .await
-        .expect_err("dgi_fail_open=false must fail the dispatch");
+        .expect_err("dgi_require_calibration=true must fail the dispatch");
         assert_eq!(
             err,
-            "DgiProbeError: no serving model available for the DGI gate"
+            "DgiCalibrationError: no serving model available for the DGI gate"
         );
 
         let rec = registry.get(&task_id).await.unwrap();
         assert_eq!(rec.status, TaskStatus::Failed);
-        assert!(rec.reason.unwrap().starts_with("DgiProbeError:"));
+        assert!(rec.reason.unwrap().starts_with("DgiCalibrationError:"));
 
         let ledger = state.sessions().join("sess_dgi_fc").join("events.jsonl");
         let raw = std::fs::read_to_string(&ledger).unwrap_or_default();
         assert!(
-            raw.contains("\"type\":\"dgi\"") && raw.contains("PROBE_ERROR"),
-            "fail-closed rejection must log a dgi PROBE_ERROR event, ledger was: {raw}"
+            raw.contains("\"type\":\"dgi\"")
+                && raw.contains("\"verdict\":\"CALIBRATION_MISSING\"")
+                && raw.contains("\"policy\":\"fail_closed\"")
+                && raw.contains("\"source\":\"calibration_error\""),
+            "fail-closed rejection must log a dgi CALIBRATION_MISSING event, ledger was: {raw}"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn calibration_failure_policy_fails_closed_for_invalid_registry_even_default() {
+        use crate::mcp::dgi::CalibrationError;
+        let missing = CalibrationError::NoMatchingRecord("no record".into());
+        assert!(!dgi_calibration_failure_fails_closed(&missing, false));
+        assert!(dgi_calibration_failure_fails_closed(&missing, true));
+        for hard in [
+            CalibrationError::InvalidRegistry("bad registry".into()),
+            CalibrationError::InvalidGoldenSet("bad golden".into()),
+            CalibrationError::InvalidExplicitMargin("bad margin".into()),
+        ] {
+            assert!(
+                dgi_calibration_failure_fails_closed(&hard, false),
+                "{hard:?} must fail closed even under default policy"
+            );
+        }
     }
 
     /// The system prompt is a pure function of the workspace's stable shape and

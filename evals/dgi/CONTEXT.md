@@ -81,12 +81,23 @@ reported only.
 
 Runtime selection (`src/mcp/dgi.rs`): an explicit
 `CASTOR_DGI_REJECT_MARGIN` / `config.json` `dgi_reject_margin` is an
-override; otherwise a matching record for the effective serving model is
-applied. If no record matches, the default behavior is fail-open
-(`dgi_require_calibration` defaults to `false`): the dispatch is admitted
-without a calibrated margin, with a loud warning and a
-`CALIBRATION_MISSING` ledger event (`source: "calibration_error"`). Explicit
-strict/fail-closed mode is available via `dgi_require_calibration: true` /
-`CASTOR_DGI_REQUIRE_CALIBRATION=true`, which fails the dispatch with
-`DgiCalibrationError`. `dgi_fail_open` continues to govern probe-decode
-fallbacks.
+override; otherwise the registry is validated (schema + policy) and a
+matching record for the effective serving model is applied. Matching checks
+the model id plus the current `rubric_sha256`, `probe_shape_sha256` (which
+hashes the normalized post-strip `extra_body`; probe-contract/sampling/
+grammar keys are stripped and inert), and the golden `calibration`/`holdout`
+split hashes. A stale record is skipped with a loud warning and never
+applied. If no record matches (or the serving model cannot be resolved), the
+default behavior is fail-open (`dgi_require_calibration` defaults to
+`false`): the dispatch is admitted without a calibrated margin, with a loud
+warning and a `CALIBRATION_MISSING` ledger event (`source:
+"calibration_error"`). Explicit strict/fail-closed mode is available via
+`dgi_require_calibration: true` / `CASTOR_DGI_REQUIRE_CALIBRATION=true`,
+which fails the dispatch with `DgiCalibrationError`. A malformed/invalid
+registry (bad JSON, schema/policy violation, etc.) is always a hard
+`DgiCalibrationError` (`CALIBRATION_INVALID`) that never fails open.
+`dgi_fail_open` continues to govern only the logprobs-less probe-decode
+fallback. The selection tie-break is lower false-reject rate, then higher
+precision, then lower margin; registry writes are atomic (tempfile +
+fsync + rename) and refuse a record whose `selected_margin` differs from the
+validated `Selection.margin`.
