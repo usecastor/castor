@@ -571,12 +571,18 @@ async fn build_run_spec(args: &RunArgs) -> Result<(state::StateDir, mcp::worker:
     state
         .ensure()
         .map_err(|e| format!("state dir {}: {e}", state.root().display()))?;
-    let session_id = format!("castor_session_{}", crate::platform::now_epoch_ms());
     let registry = task::registry::TaskRegistry::new(&state);
-    let task_id = registry
+    let session_id = registry.allocate_session_id().await;
+    let task_id = match registry
         .create(&prompt, cwd.display().to_string(), &session_id)
         .await
-        .map_err(|e| format!("task registration: {e}"))?;
+    {
+        Ok(id) => id,
+        Err(e) => {
+            let _ = std::fs::remove_dir(state.sessions().join(&session_id));
+            return Err(format!("task registration: {e}"));
+        }
+    };
     let overrides = mcp::worker::ConfigOverrides {
         model: args.model.clone(),
         base_url: args.base_url.clone(),
@@ -712,6 +718,17 @@ fn ledger_summary(
     })
 }
 
+/// Capture the pre-dispatch workspace baseline for a CLI run. Never fails:
+/// non-git and missing directories yield the empty baseline so the receipt
+/// skips git cleanly.
+#[cfg(feature = "mcp")]
+async fn capture_run_baseline(cwd: &std::path::Path) -> mcp::receipt::Baseline {
+    let cwd = cwd.to_path_buf();
+    tokio::task::spawn_blocking(move || mcp::receipt::Baseline::capture(&cwd))
+        .await
+        .unwrap_or_default()
+}
+
 /// Execute one headless `castor run` dispatch and print the result. Returns
 /// the process exit code: non-zero when the task failed, errored, was
 /// cancelled, or was rejected.
@@ -727,24 +744,27 @@ async fn run_headless(args: &RunArgs) -> Result<i32, Box<dyn std::error::Error>>
 }
 
 #[cfg(feature = "mcp")]
-async fn run_headless_mcp(args: &RunArgs) -> Result<i32, Box<dyn std::error::Error>> {
-    // `--ephemeral`: pin `CASTOR_STATE_DIR` to a throwaway temp dir for the
-    // whole dispatch. Every state-derived path (task registry, session ledger,
-    // `TaskGate` slot files) then lands inside it, so the run never contends
-    // with a host daemon's gate and leaves nothing behind when the guard drops.
-    let ephemeral = args.ephemeral.then(EphemeralState::new).transpose()?;
-    if let Some(e) = &ephemeral {
-        eprintln!("castor: ephemeral state dir {}", e.path().display());
-    }
+struct HeadlessOutcome {
+    exit_code: i32,
+    result: Result<String, String>,
+    summary: Option<serde_json::Value>,
+    task_id: String,
+}
+
+#[cfg(feature = "mcp")]
+async fn execute_headless_run(
+    args: &RunArgs,
+) -> Result<HeadlessOutcome, Box<dyn std::error::Error>> {
     let (state, spec) = build_run_spec(args).await?;
     let session_id = spec.session_id.clone();
     let task_id = spec.task_id.clone();
     let started = std::time::Instant::now();
+    let baseline = capture_run_baseline(std::path::Path::new(&spec.cwd)).await;
     // A killed or panicked run must not leave a `queued`/`executing` ghost:
     // the guard cancels the record if the dispatch never reached a terminal
     // state.
     let result = CancelOnExit::guard_and_run(&state, &task_id, "client run aborted", || async {
-        mcp::worker::run_job(&spec, &mcp::receipt::Baseline::default()).await
+        mcp::worker::run_job(&spec, &baseline).await
     })
     .await;
     let wall_ms = started.elapsed().as_millis() as u64;
@@ -759,29 +779,17 @@ async fn run_headless_mcp(args: &RunArgs) -> Result<i32, Box<dyn std::error::Err
         .and_then(|e| e.get("total_boot_ms").and_then(serde_json::Value::as_u64));
     let succeeded = result.is_ok();
     let runner_error = result.as_ref().err().map(|e| e.to_string());
-    match (&args.format[..], &result) {
-        ("json", _) => {
-            let rec = rec
-                .as_ref()
-                .ok_or_else(|| format!("task record '{task_id}' vanished"))?;
-            let summary = ledger_summary(
-                &logger,
-                rec,
-                &session_id,
-                &task_id,
-                wall_ms,
-                boot_ms,
-                runner_error.as_deref(),
-            );
-            println!("{}", serde_json::to_string(&summary)?);
-        }
-        (_, Ok(text)) => println!("{text}"),
-        (_, Err(_)) => {
-            if let Some(msg) = &runner_error {
-                eprintln!("castor: {msg}");
-            }
-        }
-    }
+    let summary = rec.as_ref().map(|rec| {
+        ledger_summary(
+            &logger,
+            rec,
+            &session_id,
+            &task_id,
+            wall_ms,
+            boot_ms,
+            runner_error.as_deref(),
+        )
+    });
     let ok = succeeded
         && rec.as_ref().is_some_and(|r| {
             matches!(
@@ -790,7 +798,36 @@ async fn run_headless_mcp(args: &RunArgs) -> Result<i32, Box<dyn std::error::Err
                     | task::registry::TaskStatus::CompletedWithSalvage
             )
         });
-    Ok(i32::from(!ok))
+    Ok(HeadlessOutcome {
+        exit_code: i32::from(!ok),
+        result,
+        summary,
+        task_id,
+    })
+}
+
+#[cfg(feature = "mcp")]
+async fn run_headless_mcp(args: &RunArgs) -> Result<i32, Box<dyn std::error::Error>> {
+    // `--ephemeral`: pin `CASTOR_STATE_DIR` to a throwaway temp dir for the
+    // whole dispatch. Every state-derived path (task registry, session ledger,
+    // `TaskGate` slot files) then lands inside it, so the run never contends
+    // with a host daemon's gate and leaves nothing behind when the guard drops.
+    let ephemeral = args.ephemeral.then(EphemeralState::new).transpose()?;
+    if let Some(e) = &ephemeral {
+        eprintln!("castor: ephemeral state dir {}", e.path().display());
+    }
+    let outcome = execute_headless_run(args).await?;
+    match (&args.format[..], &outcome.result) {
+        ("json", _) => {
+            let summary = outcome
+                .summary
+                .ok_or_else(|| format!("task record '{}' vanished", outcome.task_id))?;
+            println!("{}", serde_json::to_string(&summary)?);
+        }
+        (_, Ok(text)) => println!("{text}"),
+        (_, Err(msg)) => eprintln!("castor: {msg}"),
+    }
+    Ok(outcome.exit_code)
 }
 
 /// Default listen port of the `castor trace` visualizer web server.
@@ -4045,6 +4082,379 @@ mod tests {
         let c = registry.create("third", "cwd", "sess_tasks").await.unwrap();
         assert_eq!(task_cancel_all(&state).await.unwrap(), 1);
         assert_eq!(task_status(&state, &c).await.unwrap().status, task::registry::TaskStatus::Cancelled);
+    }
+
+    fn cli_git(dir: &std::path::Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .expect("git available");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn init_cli_git_repo(dir: &std::path::Path) {
+        cli_git(dir, &["init", "-q"]);
+        cli_git(dir, &["config", "user.email", "t@t"]);
+        cli_git(dir, &["config", "user.name", "t"]);
+        std::fs::write(dir.join("base.txt"), "base\n").unwrap();
+        cli_git(dir, &["add", "base.txt"]);
+        cli_git(dir, &["commit", "-qm", "init"]);
+    }
+
+    fn mock_cli_chat_response(
+        summary: &str,
+        usage: Option<(u64, u64)>,
+        stream: bool,
+    ) -> axum::response::Response {
+        use axum::response::IntoResponse;
+        let arguments = serde_json::json!({"summary": summary}).to_string();
+        if stream {
+            use futures_util::{StreamExt, stream};
+            let mut finish = serde_json::json!({
+                "choices": [{"delta": {}, "finish_reason": "tool_calls"}]
+            });
+            if let Some((prompt, completion)) = usage {
+                finish["usage"] = serde_json::json!({
+                    "prompt_tokens": prompt,
+                    "completion_tokens": completion
+                });
+            }
+            let frames = [
+                serde_json::json!({
+                    "choices": [{
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": "call_finish",
+                                "type": "function",
+                                "function": {"name": "finish", "arguments": arguments}
+                            }]
+                        }
+                    }]
+                })
+                .to_string(),
+                finish.to_string(),
+                "[DONE]".to_string(),
+            ];
+            let chunks: Vec<axum::body::Bytes> = frames
+                .iter()
+                .map(|f| axum::body::Bytes::from(format!("data: {f}\n\n")))
+                .collect();
+            axum::body::Body::from_stream(stream::iter(chunks).map(Ok::<_, std::io::Error>))
+                .into_response()
+        } else {
+            let mut payload = serde_json::json!({
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{
+                            "id": "call_finish",
+                            "type": "function",
+                            "function": {"name": "finish", "arguments": arguments}
+                        }]
+                    },
+                    "finish_reason": "tool_calls"
+                }]
+            });
+            if let Some((prompt, completion)) = usage {
+                payload["usage"] = serde_json::json!({
+                    "prompt_tokens": prompt,
+                    "completion_tokens": completion
+                });
+            }
+            axum::Json(payload).into_response()
+        }
+    }
+
+    async fn start_edit_mock_engine(file: std::path::PathBuf, contents: &str) -> String {
+        use axum::routing::{get, post};
+        let contents = contents.to_string();
+        let app = axum::Router::new()
+            .route(
+                "/v1/models",
+                get(|| async {
+                    axum::Json(serde_json::json!({
+                        "object": "list",
+                        "data": [{"id": "test-model"}]
+                    }))
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                    let file = file.clone();
+                    let contents = contents.clone();
+                    async move {
+                        let _ = std::fs::write(&file, contents);
+                        let stream = body
+                            .get("stream")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(false);
+                        mock_cli_chat_response("done", None, stream)
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}/v1")
+    }
+
+    async fn start_parallel_cli_mock_engine(tasks: u64) -> String {
+        use axum::routing::{get, post};
+        let app = axum::Router::new()
+            .route(
+                "/v1/models",
+                get(|| async {
+                    axum::Json(serde_json::json!({
+                        "object": "list",
+                        "data": [{"id": "test-model"}]
+                    }))
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(move |axum::Json(body): axum::Json<serde_json::Value>| async move {
+                    let raw = body.to_string();
+                    let idx = (0..tasks)
+                        .find(|i| raw.contains(&format!("CLI_TASK_MARKER_{i}_END")))
+                        .unwrap_or(0);
+                    let stream = body
+                        .get("stream")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false);
+                    mock_cli_chat_response(
+                        &format!("report {idx}"),
+                        Some((100 + idx, 10 + idx)),
+                        stream,
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}/v1")
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "mcp")]
+    async fn capture_run_baseline_handles_git_nongit_and_missing_dirs() {
+        let non_git = tempfile::tempdir().unwrap();
+        assert_eq!(
+            capture_run_baseline(non_git.path()).await,
+            mcp::receipt::Baseline::default()
+        );
+        let missing = non_git.path().join("missing-dir");
+        assert_eq!(
+            capture_run_baseline(&missing).await,
+            mcp::receipt::Baseline::default()
+        );
+
+        let repo = tempfile::tempdir().unwrap();
+        init_cli_git_repo(repo.path());
+        let baseline = capture_run_baseline(repo.path()).await;
+        assert!(baseline.repo, "git repo must be detected");
+        assert_eq!(baseline.untracked, Some(Vec::new()));
+
+        std::fs::write(repo.path().join("new.txt"), "new\n").unwrap();
+        let baseline = capture_run_baseline(repo.path()).await;
+        assert!(baseline.repo);
+        assert_eq!(baseline.untracked, Some(vec!["new.txt".to_string()]));
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "mcp")]
+    async fn cli_run_json_receipt_includes_workspace_diff_after_edit() {
+        use crate::config::ENV_LOCK;
+        let _lock = ENV_LOCK.lock().await;
+        let prev_state = std::env::var_os("CASTOR_STATE_DIR");
+        let (state_dir, _guard) = clean_tmp_dir();
+        state::StateDir::new(&state_dir).ensure().unwrap();
+
+        let workspace = tempfile::tempdir().unwrap();
+        init_cli_git_repo(workspace.path());
+        let target = workspace.path().join("base.txt");
+        let base_url = start_edit_mock_engine(target, "edited by mock engine\n").await;
+        std::fs::write(
+            state_dir.join("config.json"),
+            serde_json::json!({
+                "launch_command": null,
+                "base_url": base_url,
+                "model": "test-model",
+                "dgi_enabled": false,
+                "ports": {"engine": 0, "status": 0}
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // SAFETY: ENV_LOCK serializes every test that mutates CASTOR_STATE_DIR.
+        unsafe { std::env::set_var("CASTOR_STATE_DIR", &state_dir) };
+        let args = RunArgs {
+            prompt: Some("edit the file".into()),
+            prompt_file: None,
+            cwd: Some(workspace.path().to_string_lossy().into_owned()),
+            model: Some("test-model".into()),
+            base_url: None,
+            api_key: None,
+            no_dgi: true,
+            reasoning_effort: None,
+            timeout_secs: Some(60),
+            sandbox: None,
+            ephemeral: false,
+            format: "json".into(),
+        };
+        let outcome = execute_headless_run(&args).await;
+        // SAFETY: still under ENV_LOCK.
+        unsafe {
+            match prev_state {
+                Some(v) => std::env::set_var("CASTOR_STATE_DIR", v),
+                None => std::env::remove_var("CASTOR_STATE_DIR"),
+            }
+        }
+        let outcome = outcome.expect("headless run must complete");
+        assert_eq!(outcome.exit_code, 0, "{:?}", outcome.result);
+        let summary = outcome.summary.expect("json summary");
+        assert_eq!(summary["exit_code"], serde_json::json!(0), "{summary}");
+        let output = summary["output"].as_str().expect("output string");
+        assert!(output.contains("## Workspace Diff"), "{output}");
+        assert!(output.contains("+edited by mock engine"), "{output}");
+
+        let registry = task::registry::TaskRegistry::new(&state::StateDir::new(&state_dir));
+        let rec = registry.get(&outcome.task_id).await.expect("task record");
+        assert!(rec.receipt.is_some(), "receipt must be persisted");
+        assert_eq!(rec.session_id, summary["session_id"].as_str().unwrap());
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "mcp")]
+    async fn concurrent_cli_runs_get_distinct_sessions_and_per_task_telemetry() {
+        use crate::config::ENV_LOCK;
+        const TASKS: usize = 6;
+        let _lock = ENV_LOCK.lock().await;
+        let prev_state = std::env::var_os("CASTOR_STATE_DIR");
+        let (state_dir, _guard) = clean_tmp_dir();
+        let state = state::StateDir::new(&state_dir);
+        state.ensure().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let base_url = start_parallel_cli_mock_engine(TASKS as u64).await;
+        std::fs::write(
+            state_dir.join("config.json"),
+            serde_json::json!({
+                "launch_command": null,
+                "base_url": base_url,
+                "model": "test-model",
+                "dgi_enabled": false,
+                "max_concurrent_tasks": TASKS,
+                "ports": {"engine": 0, "status": 0}
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // SAFETY: ENV_LOCK serializes every test that mutates CASTOR_STATE_DIR.
+        unsafe { std::env::set_var("CASTOR_STATE_DIR", &state_dir) };
+        let handles: Vec<_> = (0..TASKS)
+            .map(|i| {
+                let cwd = workspace.path().to_string_lossy().into_owned();
+                tokio::spawn(async move {
+                    let args = RunArgs {
+                        prompt: Some(format!("CLI_TASK_MARKER_{i}_END")),
+                        prompt_file: None,
+                        cwd: Some(cwd),
+                        model: Some("test-model".into()),
+                        base_url: None,
+                        api_key: None,
+                        no_dgi: true,
+                        reasoning_effort: None,
+                        timeout_secs: Some(60),
+                        sandbox: None,
+                        ephemeral: false,
+                        format: "json".into(),
+                    };
+                    (
+                        i,
+                        execute_headless_run(&args)
+                            .await
+                            .map_err(|e| e.to_string()),
+                    )
+                })
+            })
+            .collect();
+        let mut outcomes = Vec::new();
+        for handle in handles {
+            outcomes.push(handle.await.expect("join"));
+        }
+        // SAFETY: still under ENV_LOCK.
+        unsafe {
+            match prev_state {
+                Some(v) => std::env::set_var("CASTOR_STATE_DIR", v),
+                None => std::env::remove_var("CASTOR_STATE_DIR"),
+            }
+        }
+
+        let mut session_ids = std::collections::HashSet::new();
+        let mut expected_prompt = 0u64;
+        let mut expected_completion = 0u64;
+        for (i, res) in outcomes {
+            let outcome = res.expect("headless run");
+            assert_eq!(outcome.exit_code, 0, "task {i}: {:?}", outcome.result);
+            let summary = outcome.summary.expect("summary");
+            let session_id = summary["session_id"]
+                .as_str()
+                .expect("session id")
+                .to_string();
+            assert!(
+                session_ids.insert(session_id.clone()),
+                "duplicate session id {session_id}"
+            );
+            assert_eq!(
+                summary["prompt_tokens"],
+                serde_json::json!(100 + i as u64),
+                "task {i}: {summary}"
+            );
+            assert_eq!(
+                summary["completion_tokens"],
+                serde_json::json!(10 + i as u64),
+                "task {i}: {summary}"
+            );
+            let output = summary["output"].as_str().expect("output");
+            assert!(
+                output.contains(&format!("report {i}")),
+                "task {i}: {output}"
+            );
+            for other in 0..TASKS {
+                if other != i {
+                    assert!(
+                        !output.contains(&format!("report {other}")),
+                        "task {i} leaked task {other}: {output}"
+                    );
+                }
+            }
+            expected_prompt += 100 + i as u64;
+            expected_completion += 10 + i as u64;
+        }
+        assert_eq!(session_ids.len(), TASKS);
+        assert_eq!(
+            std::fs::read_dir(state.sessions()).unwrap().count(),
+            TASKS,
+            "each concurrent CLI run needs its own session ledger"
+        );
+        let stats = telemetry::rollup::derive_stats(&state_dir, &Default::default());
+        assert_eq!(stats.live_sessions, TASKS as u64);
+        assert_eq!(stats.total_prompt_tokens, expected_prompt);
+        assert_eq!(stats.total_completion_tokens, expected_completion);
     }
 
     #[tokio::test]

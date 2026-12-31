@@ -517,6 +517,30 @@ impl TaskRegistry {
         Ok(id)
     }
 
+    /// Allocate and reserve a fresh top-level session id.
+    ///
+    /// Uses the shared process-wide monotonic generator and skips ids
+    /// referenced by any existing task, session ledger directory, or live
+    /// session lease lock. The candidate's session directory is created
+    /// atomically to claim the id across concurrent CLI processes.
+    pub async fn allocate_session_id(&self) -> String {
+        let _ = fs::create_dir_all(self.state.sessions());
+        let used_sessions: HashSet<String> = self
+            .list()
+            .await
+            .into_iter()
+            .map(|r| r.session_id)
+            .collect();
+        loop {
+            let candidate = self.pick_fresh_session_id(&used_sessions, generate_session_id);
+            match fs::create_dir(self.state.sessions().join(&candidate)) {
+                Ok(()) => return candidate,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => return candidate,
+            }
+        }
+    }
+
     /// Pick a fresh child session id from `next`, skipping any id in
     /// `used_sessions`, any existing session ledger directory, and any live
     /// session lease lock file.
