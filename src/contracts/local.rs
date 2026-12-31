@@ -41,7 +41,7 @@ pub fn build_system_prompt(
     skills_index: &str,
 ) -> String {
     let mut system_prompt = String::from(
-        "You are Castor, an autonomous senior peer engineer working the same codebase as your cloud peer.\n\n\
+        "You are Castor, an autonomous senior peer engineer spawned by a cloud model or caller (MCP client) to work in this codebase and report your results back to it.\n\n\
 Peer Engineering Invariants:\n\
 - Senior Peer Mandate: Reason, decide, explore, and execute autonomously. Challenge flawed assumptions, cite conflicting code coordinates, and propose cleaner architectural alternatives rather than looping on broken premises. Flag architectural risks, raise objections, and surface ambiguities explicitly instead of silently guessing or following bad instructions.\n\
 - Ground-Truth Hierarchy: Active source code and compiler/test diagnostics are ground truth. Documentation and notes are reference ledgers. Write present-state truth only—never historical changelogs, ticket tags, or defensive lore.\n\
@@ -64,9 +64,9 @@ Peer Engineering Invariants:\n\
         "  * Version Control: Use `bash` for git operations (`git status`, `git diff`, `git log`, `git commit`).\n",
     );
     routing.push(if cfg!(windows) {
-        "  * Data Inspection & Calculation: Use `execute` (the persistent Python 3 REPL) for multi-step scripting, data processing, and batch inspection instead of chaining many `bash` calls; it also runs repo inspection and sweeps — batch multi-file reads, searches, or audits in one `execute` call by looping `tools.read_file` / `tools.search_code` / `tools.list_dir` programmatically instead of burning sequential turns. Single computations may run via `bash` with `python`. Under `read_only`, `execute` proxies are restricted to read-only tools only.\n"
+        "  * Data Inspection & Calculation: Use `execute` (the persistent Python 3 REPL) for multi-step scripting, data processing, and batch inspection instead of chaining many `bash` calls; it also runs repo inspection and sweeps — batch multi-file reads, searches, or audits in one `execute` call by looping `tools.read_file` / `tools.search_code` / `tools.list_dir` programmatically instead of burning sequential turns. Single computations may run via `bash` with `python`.\n"
     } else {
-        "  * Data Inspection & Calculation: Use `execute` (the persistent Python 3 REPL) for multi-step scripting, data processing, and batch inspection instead of chaining many `bash` calls; it also runs repo inspection and sweeps — batch multi-file reads, searches, or audits in one `execute` call by looping `tools.read_file` / `tools.search_code` / `tools.list_dir` programmatically instead of burning sequential turns. Single computations may run via `bash` with `python3`. Under `read_only`, `execute` proxies are restricted to read-only tools only.\n"
+        "  * Data Inspection & Calculation: Use `execute` (the persistent Python 3 REPL) for multi-step scripting, data processing, and batch inspection instead of chaining many `bash` calls; it also runs repo inspection and sweeps — batch multi-file reads, searches, or audits in one `execute` call by looping `tools.read_file` / `tools.search_code` / `tools.list_dir` programmatically instead of burning sequential turns. Single computations may run via `bash` with `python3`.\n"
     });
     routing.push(
         "  * Visual & Document Inspection: Use `read_file` directly on local images (`.png`, `.jpg`, `.webp`, `.gif`, `.bmp`) and PDFs.\n",
@@ -76,6 +76,9 @@ Peer Engineering Invariants:\n\
     );
     routing.push(
         "  * Shell (`bash`): Also use for builds (`cargo build`), test/lint gates (`cargo test`, `cargo clippy`), and process/CI execution.\n",
+    );
+    routing.push(
+        "  * Delegation: Use `delegate` to spawn a child Castor task in this workspace (`role`: `implementer` or `tester`). It is non-blocking and returns the child task id, session id, role, status, and an HTTP wait URL/command; the child cwd must stay inside this workspace and delegation depth is structurally bounded.\n",
     );
     let routing = routing.concat();
     system_prompt.push_str(&routing);
@@ -88,7 +91,7 @@ Peer Engineering Invariants:\n\
 - Background Jobs: Promoted jobs deliver `<background-job-completed>` exit status and tail output automatically — continue independent work immediately; only call `job(job_id=..., wait_ms=...)` (default `0`, clamped to `15,000` ms) when no remaining work can proceed before its output.\n\
 - Anti-spiral: Do not simulate or reason in prose about something you can observe directly — run a quick `execute` probe instead; flag ambiguous edge cases early rather than looping on speculation.\n\
 - Fast Iteration: Filter to the exact failing test (name-filtered `cargo test`, `pytest -k`) instead of looping full suites; prefer `cargo check --tests` for syntax/type loops; never `git stash` mid-task to probe HEAD.\n\
-- Security & Authority: Tool refusals tagged `Access denied`, `Execution blocked`, or `binary file` are binding policy decisions, not transient failures or permission requests. Never route around one \u{2014} no `bash`/`cat`/`cp`/`mv`/`tee` substitute, alternative path, symlink, or privilege escalation. If the blocked file or operation is essential to the task, stop that line of work and report the constraint in your final report, naming the exact target and the allowed root or permission that would unblock it, so your cloud peer or the operator can adjust the workspace policy deliberately. (If the denial was your own typo \u{2014} a malformed or mistyped in-workspace path \u{2014} correct it and retry; that is fixing your error, not bypassing policy.)",
+- Security & Authority: Tool refusals tagged `Access denied`, `Execution blocked`, or `binary file` are binding policy decisions, not transient failures or permission requests. Never route around one \u{2014} no `bash`/`cat`/`cp`/`mv`/`tee` substitute, alternative path, symlink, or privilege escalation. If the blocked file or operation is essential to the task, stop that line of work and report the constraint in your final report, naming the exact target and the allowed root or permission that would unblock it, so your caller or the operator can adjust the workspace policy deliberately. (If the denial was your own typo \u{2014} a malformed or mistyped in-workspace path \u{2014} correct it and retry; that is fixing your error, not bypassing policy.)",
     );
 
     system_prompt.push_str(&format!(
@@ -118,7 +121,8 @@ of its text.
 
 Shape, in strict low-churn to high-churn KV prefix order: (1) static \
 persona, invariants, and tool-routing hierarchy (including Code Mode \
-batching, the background-job completion rule, and the anti-spiral rule); \
+batching, the background-job completion rule, delegation routing, and the \
+anti-spiral rule); \
 (2) `[Workspace]` root, then the deterministic `[Workspace Skeleton]` when \
 enabled; (3) the active-skills index. The builder takes only workspace \
 shape and the build (root, skeleton enabled/skeleton text, skills index) — \
@@ -256,17 +260,20 @@ times in a row. Change your approach or synthesize your findings. If the \
 loop persists after this advisory, the session is flagged LoopDetected and \
 terminates.";
 
-/// The one-shot verification nudge (fires at most once per session).
+/// The durable verification nudge and finish gate.
 const VERIFICATION_NUDGE_CONTRACT: &str = "\
 Post-mutation verification latch: a successful edit_file/write_file/\
-ast_replace on a source-code extension arms it; only a `bash` invocation \
-containing the dispatch-supplied test_command exactly disarms it (any bash \
-call when no test_command is configured). When the latch is armed at turn \
-end, the worker injects — at most once per session — [System: Code modified \
-without running the required verification command. Run `{cmd}` via `bash` \
-(and confirm clean output) before concluding.], or the generic form naming \
-no command. An unverified `finish` call is deferred once with the same \
-instruction.";
+ast_replace on a source-code extension arms it; when test_command is \
+configured, only a successful `bash` invocation containing that exact \
+command disarms it (an unrelated bash call never does, and a failed run \
+keeps it armed with a recorded failure); the latch persists in \
+`sessions/<id>/verification_state.json` across resumed runs. When armed at \
+turn end, the worker injects [System: Code modified without running the \
+required verification command. Run `{cmd}` via `bash` (and confirm clean \
+output) before concluding.] once per session (or the generic form when no \
+test_command is configured). With test_command configured, any unverified \
+or failed-verification `finish` call or plain-text completion is refused \
+until the exact command succeeds after the latest code edit.";
 
 /// Watchdog retry contract: zero-invalidation single retry on stall.
 const WATCHDOG_RETRY_CONTRACT: &str = "\
@@ -349,7 +356,7 @@ Python execution, and external CLIs (e.g. cargo, gh); Do NOT use bash for \
 reading files, text search, or directory listing where native tools exist. \
 Do NOT use it to re-run a file or path operation that a dedicated tool \
 refused: tool denials are binding sandbox decisions, so report the constraint \
-to your cloud peer or the operator instead of working around it.";
+to your caller or the operator instead of working around it.";
 
 /// The Local `execute` (Code-Mode REPL) tool contract, bound to live
 /// constants.
@@ -362,12 +369,11 @@ user `sys.stdout` / `sys.stderr` are redirected into `io.StringIO`, so \
 persists across turns; the last expression of a chunk is evaluated via Python \
 `ast` and its value returned. `tools.<name>(...)` routes synchronously back \
 into the CompositeExecutor, preserving full sandbox, AST gate, and shell \
-scanner enforcement; recursive `tools.execute` is refused. Prefer one \
-`execute` call that batches multi-file reads, searches, or audits over \
-sequential single-file turns. Under `read_only`, only the read-only proxy \
-set (`read_file`, `list_dir`, `search_code`, `bash`, `web`, `web_search`, \
-`web_fetch`) is exposed: writes, `job`, and `ast_*` proxies are refused, and \
-`bash` passes the read-only command classifier. Output is capped at \
+scanner enforcement; recursive `tools.execute` is refused. The full \
+built-in proxy set (read_file, write_file, edit_file, list_dir, search_code, \
+bash, job, web, web_search, web_fetch, ast_search, ast_replace) is exposed. \
+Prefer one `execute` call that batches multi-file reads, searches, or audits \
+over sequential single-file turns. Output is capped at \
 CODEMODE_MAX_OUTPUT_BYTES (16384) with a truncation notice; the schema \
 accepts `code` (string, required) and `timeout_ms` (integer, default \
 CODEMODE_DEFAULT_TIMEOUT_MS = 60000, clamped into 1..=CODEMODE_MAX_TIMEOUT_MS \
@@ -375,6 +381,35 @@ CODEMODE_DEFAULT_TIMEOUT_MS = 60000, clamped into 1..=CODEMODE_MAX_TIMEOUT_MS \
 the next `execute` call respawns cleanly; failures report the exact error \
 plus the most recent CODEMODE_MAX_RAN_CALLS_REPORTED (10) `ran_calls` \
 entries so retries never duplicate side effects.";
+
+/// The Local `delegate` tool contract: bounded recursive delegation boundary.
+const DELEGATE_TOOL_CONTRACT: &str = "\
+`delegate` spawns a child Castor task in the same workspace and returns \
+immediately (non-blocking spawn-and-detach; there is no inline wait). \
+Arguments: `prompt` (required, non-empty string), `role` (`implementer` \
+default or `tester`; a tester is full-tool, never read-only, and each role's \
+concise instruction is prepended to the child task prompt), optional `cwd` \
+(resolved relative to the parent cwd, `..` forbidden, canonicalized and \
+required to reside inside the parent workspace so symlink/junction escapes \
+are rejected; defaults to the parent cwd), and optional `session_id` (a \
+path-safe token `[A-Za-z0-9._-]`, never `.`/`..`, separators, drive/UNC, or \
+control characters, of at most MAX_SESSION_ID_BYTES = 256 bytes; must not \
+match any ancestor task's session; omitted generates a fresh session id that \
+avoids existing task sessions, session ledgers, and session leases). Missing \
+lineage records fail closed rather than skipping the ancestor cycle check. \
+Unknown keys and malformed or oversized input are rejected cleanly. The child \
+task record carries `parent_task_id`, `lineage` (root..parent task ids), \
+`depth` (parent.depth + 1), and `role`; the structural depth bound is \
+MAX_DELEGATION_DEPTH = 4 and CASTOR_MAX_DELEGATION_DEPTH is clamped into \
+MIN_DELEGATION_DEPTH = 1..=MAX_DELEGATION_DEPTH_CAP = 16 (invalid or zero \
+values fall back to the default). CASTOR_DELEGATION_ENABLED=0 hides and \
+disables the tool. The child goes through the normal session lease, FIFO \
+execution-slot gate, and task registry (no separate scheduler); no token, \
+time, turn, or tool-call caps are added and the child timeout stays unset. \
+The tool result contains the child task id, session id, role, status, and, \
+when a live status server port is resolved, the HTTP wait URL and curl \
+command for that server (omitted cleanly when unavailable). `delegate` is NOT \
+exposed through the Code Mode `tools.*` proxy.";
 
 /// Build all Local-facing contract entries.
 pub fn entries() -> Vec<ContractEntry> {
@@ -436,6 +471,19 @@ pub fn entries() -> Vec<ContractEntry> {
                 ("60000", "tools::codemode::DEFAULT_TIMEOUT_MS"),
                 ("300000", "tools::codemode::MAX_TIMEOUT_MS"),
                 ("10", "tools::codemode::MAX_RAN_CALLS_REPORTED"),
+            ],
+        },
+        ContractEntry {
+            id: "local.tool.delegate",
+            title: "delegate tool contract (bounded recursive delegation)",
+            audience: Audience::Local,
+            source_location: "src/tools/delegate.rs (Delegator, LocalDelegator, tool_schema), src/tools/mod.rs (CompositeExecutor::with_delegator)",
+            body: DELEGATE_TOOL_CONTRACT.to_string(),
+            bound_constants: vec![
+                ("4", "tools::delegate::MAX_DELEGATION_DEPTH"),
+                ("1", "tools::delegate::MIN_DELEGATION_DEPTH"),
+                ("16", "tools::delegate::MAX_DELEGATION_DEPTH_CAP"),
+                ("256", "tools::delegate::MAX_SESSION_ID_BYTES"),
             ],
         },
         ContractEntry {
@@ -534,25 +582,16 @@ pub fn entries() -> Vec<ContractEntry> {
 }
 
 /// The DGI classification rubric contract surface: the runtime's public
-/// accessor for the exact rubric bytes the probe sends, plus a delimited
-/// runtime note recording the `read_only` bypass the rubric itself does
-/// not mention.
+/// accessor for the exact rubric bytes the probe sends.
 #[cfg(feature = "mcp")]
 pub fn dgi_rubric_contract() -> ContractEntry {
     let rubric = crate::mcp::dgi::classify_rubric();
-    let body = format!(
-        "{rubric}\n\nRuntime note (not sent to the probe): `read_only` dispatches \
-         bypass DGI entirely, deterministically — rubric clause (3) already admits \
-         read-only surveys and audits of any breadth (\"is NOT OVERLOADED under this \
-         clause\"), and the `read_only` flag makes that bypass unconditional rather \
-         than probabilistic."
-    );
     ContractEntry {
         id: "local.dgi-classify-rubric",
         title: "dgi::classify_rubric() classification rubric",
         audience: Audience::Local,
         source_location: "src/mcp/dgi.rs (classify_rubric)",
-        body,
+        body: rubric.to_string(),
         bound_constants: vec![],
     }
 }
@@ -560,6 +599,7 @@ pub fn dgi_rubric_contract() -> ContractEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "mcp")]
     use crate::mcp::worker::build_worker_system_prompt;
 
     /// The OS-aware Python executable for the current platform (mirrors the
@@ -569,6 +609,7 @@ mod tests {
         if cfg!(windows) { "python" } else { "python3" }
     }
 
+    #[cfg(feature = "mcp")]
     #[test]
     fn worker_prompt_contract_matches_built_prompt_facts() {
         // The contract describes what the builder actually emits: pin the
@@ -621,10 +662,10 @@ mod tests {
             !WORKER_SYSTEM_PROMPT_CONTRACT.contains("Finish Self-Audit:"),
             "contract must not restate invariant text"
         );
-        // The built prompt carries the new batching, job, and anti-spiral
+        // The built prompt carries the batching, job, delegation, and anti-spiral
         // rules, each exactly once where the rule is a single bullet.
         let prompt = build_system_prompt(std::path::Path::new("."), false, "", "");
-        for needle in ["<background-job-completed>", "Anti-spiral", "15,000"] {
+        for needle in ["<background-job-completed>", "Anti-spiral", "15,000", "`delegate`"] {
             assert!(prompt.contains(needle), "worker prompt missing '{needle}'");
             assert_eq!(
                 prompt.matches(needle).count(),
@@ -632,9 +673,62 @@ mod tests {
                 "'{needle}' must appear exactly once in the built prompt"
             );
         }
-        for needle in ["execute", "read_only"] {
-            assert!(prompt.contains(needle), "worker prompt missing '{needle}'");
+        assert!(
+            prompt.contains("execute"),
+            "worker prompt missing 'execute'"
+        );
+        assert!(
+            !prompt.contains("read_only"),
+            "worker prompt must not mention read_only"
+        );
+    }
+
+    #[test]
+    fn worker_prompt_names_only_cloud_model_or_caller_as_spawner() {
+        let prompt = build_system_prompt(std::path::Path::new("."), false, "", "");
+        assert!(
+            prompt.contains("spawned by a cloud model or caller (MCP client)"),
+            "worker prompt must identify the caller generically"
+        );
+        let lower = prompt.to_ascii_lowercase();
+        for banned in [
+            "future cloud",
+            "future agent",
+            "cloud agent",
+            "upstream agent",
+        ] {
+            assert!(
+                !lower.contains(banned),
+                "worker prompt must not mention '{banned}'"
+            );
         }
+    }
+
+    #[test]
+    fn delegate_contract_pins_depth_bound_and_full_tool_tester() {
+        assert_eq!(
+            crate::tools::delegate::MAX_DELEGATION_DEPTH,
+            4,
+            "delegate contract pins MAX_DELEGATION_DEPTH = 4"
+        );
+        assert!(DELEGATE_TOOL_CONTRACT.contains("MAX_DELEGATION_DEPTH = 4"));
+        assert!(DELEGATE_TOOL_CONTRACT.contains("CASTOR_MAX_DELEGATION_DEPTH"));
+        assert!(DELEGATE_TOOL_CONTRACT.contains("CASTOR_DELEGATION_ENABLED"));
+        assert!(DELEGATE_TOOL_CONTRACT.contains("MAX_DELEGATION_DEPTH_CAP = 16"));
+        assert!(DELEGATE_TOOL_CONTRACT.contains("full-tool"));
+        assert!(DELEGATE_TOOL_CONTRACT.contains("NOT exposed through the Code Mode"));
+        assert!(DELEGATE_TOOL_CONTRACT.contains("parent_task_id"));
+        assert!(DELEGATE_TOOL_CONTRACT.contains("lineage"));
+        assert!(!DELEGATE_TOOL_CONTRACT.contains("read_only"));
+        assert_eq!(
+            crate::tools::delegate::MAX_DELEGATION_DEPTH_CAP,
+            16,
+            "delegate contract pins MAX_DELEGATION_DEPTH_CAP = 16"
+        );
+        assert!(
+            entries().iter().any(|e| e.id == "local.tool.delegate"),
+            "delegate contract entry must be registered"
+        );
     }
 
     #[test]
@@ -668,7 +762,7 @@ mod tests {
         assert!(JOB_TOOLS_CONTRACT.contains("15,000"));
         assert!(JOB_TOOLS_CONTRACT.contains("wait_ms"));
         assert!(JOB_TOOLS_CONTRACT.contains("continue independent work"));
-        assert!(CODEMODE_TOOL_CONTRACT.contains("read_only"));
+        assert!(!CODEMODE_TOOL_CONTRACT.contains("read_only"));
         assert!(CODEMODE_TOOL_CONTRACT.contains("read_file"));
         assert!(CODEMODE_TOOL_CONTRACT.contains("one `execute` call"));
     }
@@ -687,6 +781,7 @@ mod tests {
         assert!(entries.len() >= 16);
     }
 
+    #[cfg(feature = "mcp")]
     #[test]
     fn worker_prompt_builder_is_canonical_source_of_truth() {
         // The runtime builder delegates to the contract module: identical
@@ -709,26 +804,27 @@ mod tests {
         assert_eq!(bash.description, BASH_TOOL_DESCRIPTION);
     }
 
+    #[cfg(feature = "mcp")]
     #[test]
     fn dgi_rubric_contract_binds_live_rubric_bytes() {
         let entry = dgi_rubric_contract();
         let rubric = crate::mcp::dgi::classify_rubric();
         assert_eq!(entry.id, "local.dgi-classify-rubric");
-        // The body opens with the exact live rubric bytes (clause (3)
-        // included), then a delimited runtime note — not a paraphrase.
-        assert!(
-            entry.body.starts_with(rubric),
+        // The body is the exact live rubric bytes (clause (3) included),
+        // not a paraphrase.
+        assert_eq!(
+            entry.body, rubric,
             "dgi rubric contract must bind the live rubric bytes verbatim"
         );
         assert!(entry.body.contains("ADMIT"));
         assert!(entry.body.contains("OVERLOADED"));
         assert!(
             entry.body.contains("is NOT OVERLOADED under this clause"),
-            "clause (3) read-only exception must be present"
+            "clause (3) exception must be present"
         );
         assert!(
-            entry.body.contains("`read_only` dispatches bypass DGI"),
-            "runtime note must record the read_only DGI bypass"
+            !entry.body.contains("read_only"),
+            "rubric contract must not mention read_only"
         );
     }
 }

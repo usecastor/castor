@@ -9,11 +9,12 @@
 //! Semantics:
 //! - **Mutual exclusion**: at most `max_slots` live holders across all
 //!   processes; `max_slots == 1` is the default single-worker gate.
-//! - **FIFO**: in-process waiters queue in arrival order; a release wakes the
-//!   head waiter. Cross-process hand-offs are picked up by a poll timeout.
-//!   A new claimant may fast-path claim any slot that is already free before
-//!   its own turn at the queue head (barging), so ordering among competing
-//!   claimants is best-effort, not a strict FIFO hand-off.
+//! - **FIFO**: every claimant takes a queue position before attempting to
+//!   claim, and only the queue head may claim, so a new claimant can never
+//!   barge ahead of waiters already queued. A release wakes the head; when
+//!   the head claims it hands the wake to the next waiter so multi-slot gates
+//!   still fill in order. Cross-process hand-offs are picked up by a poll
+//!   timeout.
 //! - **Cancel-aware waiting**: while queued, the bound task's on-disk record
 //!   is polled; once it reaches a terminal state the waiter aborts with
 //!   [`GateError::TaskTerminal`] and never claims a slot (a cancel that lands
@@ -26,12 +27,12 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::sync::oneshot;
+use tokio::sync::Notify;
 use tokio::time::sleep;
 
 use crate::platform::now_epoch_ms as now_ms;
@@ -86,19 +87,126 @@ pub struct TaskGate {
 #[derive(Default)]
 struct Waiters {
     queue: VecDeque<u64>,
-    channels: HashMap<u64, oneshot::Sender<()>>,
+    wakes: HashMap<u64, Arc<Notify>>,
+}
+
+/// Process-wide FIFO waiter queues, keyed by slots directory. Separate
+/// `TaskGate` instances over the same state dir (as `acquire_slot` builds
+/// per worker) share one queue, so a latecomer on a fresh gate cannot
+/// barge past a waiter that queued earlier on another gate instance.
+fn shared_waiters_for(slots_dir: &Path) -> Arc<Mutex<Waiters>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<Waiters>>>>> = OnceLock::new();
+    let registry = REGISTRY.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = registry.lock().unwrap_or_else(|e| e.into_inner());
+    map.entry(slots_dir.to_path_buf())
+        .or_insert_with(|| Arc::new(Mutex::new(Waiters::default())))
+        .clone()
+}
+
+/// Process-wide unique waiter id (per-gate counters would collide in the
+/// shared queue's `wakes` map once distinct gates share it).
+fn next_waiter_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::SeqCst)
+}
+
+/// Generation of `reset_aimd` (the `set_concurrency` path) calls for
+/// `state`. A gate snapshots this at construction: a persisted `aimd.json`
+/// written before the gate exists is stale and must not raise capacity
+/// above the gate's cap snapshot, while a `reset_aimd` after construction
+/// is a live raise the gate may follow. Keyed by the `aimd.json` path.
+fn aimd_reset_generations() -> &'static Mutex<HashMap<PathBuf, u64>> {
+    static GENERATIONS: OnceLock<Mutex<HashMap<PathBuf, u64>>> = OnceLock::new();
+    GENERATIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn aimd_reset_generation(state: &StateDir) -> u64 {
+    aimd_reset_generations()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&aimd_path(state))
+        .copied()
+        .unwrap_or(0)
+}
+
+fn bump_aimd_reset_generation(state: &StateDir) {
+    let generations = aimd_reset_generations();
+    *generations
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(aimd_path(state))
+        .or_insert(0) += 1;
+}
+
+/// RAII queue position for one [`TaskGate::acquire`] call. Dropping it removes
+/// the waiter from the FIFO queue and wakes the new head, so a cancelled
+/// acquire future (timeout, abort, task terminal) can never leave a stale head
+/// that blocks every later claimant.
+struct QueueEntry<'a> {
+    gate: &'a TaskGate,
+    id: u64,
+}
+
+impl Drop for QueueEntry<'_> {
+    fn drop(&mut self) {
+        let next = {
+            let mut w = self
+                .gate
+                .inner
+                .waiters
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            w.queue.retain(|&q| q != self.id);
+            w.wakes.remove(&self.id);
+            w.queue.front().and_then(|head| w.wakes.get(head).cloned())
+        };
+        if let Some(wake) = next {
+            wake.notify_one();
+        }
+    }
+}
+
+/// Process-wide wake for queued slot waiters.
+///
+/// `Notify::notify_waiters` only releases waiters currently blocked in
+/// `acquire`'s select, but that is exactly the population a capacity
+/// increase must reach: a waiter that has not entered the select yet
+/// claims on its first loop pass, before it ever waits, so the wake is
+/// never lost. Waking waiters whose capacity has not changed is a
+/// spurious re-check, not an error: `acquire` re-validates headship and
+/// claims atomically via O_EXCL slot files.
+fn slot_wake_notify() -> &'static Notify {
+    static WAKE: OnceLock<Notify> = OnceLock::new();
+    WAKE.get_or_init(Notify::new)
+}
+
+/// Wake every queued in-process slot waiter so it re-reads the live
+/// capacity immediately instead of sleeping until its poll interval (or
+/// until another holder releases a slot). Cross-process waiters pick the
+/// new capacity up on their next poll. Called by `reset_aimd` (the
+/// `set_concurrency` path) and by the MCP `set_concurrency` handler.
+pub fn wake_queued_slots() {
+    slot_wake_notify().notify_waiters();
 }
 
 struct Inner {
     slots_dir: PathBuf,
     state: StateDir,
     max_slots: usize,
+    /// Live-AIMD gates re-read the persisted `cwnd` on every wait
+    /// iteration instead of fixing capacity at construction time, so a
+    /// `set_concurrency` raise is admitted without waiting for a holder
+    /// to release. Fixed gates (`new` / `with_poll_interval`) keep the
+    /// capacity they were built with.
+    live_aimd: bool,
     poll_interval: Duration,
     /// Zero-byte-slot staleness threshold (ms) for [`TaskGate::reap_slots`].
     /// Tests shorten it; production always uses [`ZERO_BYTE_SLOT_STALE_MS`].
     zero_byte_stale_ms: u64,
-    waiters: Mutex<Waiters>,
-    next_id: AtomicU64,
+    waiters: Arc<Mutex<Waiters>>,
+    /// `reset_aimd` generation observed at construction; see
+    /// [`aimd_reset_generation`].
+    aimd_generation_at_creation: u64,
 }
 
 impl TaskGate {
@@ -111,17 +219,65 @@ impl TaskGate {
     /// Build with an explicit poll interval (tests use short intervals to keep
     /// cross-process hand-offs tight).
     pub fn with_poll_interval(state: &StateDir, max_slots: usize, poll_ms: u64) -> Self {
+        Self::with_options(state, max_slots, poll_ms, false)
+    }
+
+    /// Build a gate whose capacity is the live persisted AIMD `cwnd`,
+    /// re-read on every wait iteration. `initial_slots` is the fallback
+    /// only when no `aimd.json` is persisted yet; a later
+    /// `reset_aimd` (via `set_concurrency`) can raise or lower the
+    /// effective capacity above or below it.
+    pub fn with_poll_interval_live_aimd(state: &StateDir, initial_slots: usize, poll_ms: u64) -> Self {
+        Self::with_options(state, initial_slots, poll_ms, true)
+    }
+
+    /// Live-AIMD gate with the default poll interval.
+    pub fn new_live_aimd(state: &StateDir, initial_slots: usize) -> Self {
+        Self::with_poll_interval_live_aimd(state, initial_slots, DEFAULT_POLL_MS)
+    }
+
+    fn with_options(state: &StateDir, max_slots: usize, poll_ms: u64, live_aimd: bool) -> Self {
+        let slots_dir = state.task_slots();
         Self {
             inner: Arc::new(Inner {
-                slots_dir: state.task_slots(),
+                waiters: shared_waiters_for(&slots_dir),
+                aimd_generation_at_creation: aimd_reset_generation(state),
+                slots_dir,
                 state: state.clone(),
                 max_slots: max_slots.max(1),
+                live_aimd,
                 poll_interval: Duration::from_millis(poll_ms.max(1)),
                 zero_byte_stale_ms: ZERO_BYTE_SLOT_STALE_MS,
-                waiters: Mutex::new(Waiters::default()),
-                next_id: AtomicU64::new(0),
             }),
         }
+    }
+
+    /// Effective claimable slot count right now. Fixed gates report the
+    /// capacity they were built with; live-AIMD gates read the persisted
+    /// `aimd.json` directly. The re-read window is clamped to the gate's
+    /// cap snapshot (`max_slots`, as passed at construction) unless a
+    /// `reset_aimd` has run since construction: a stale `aimd.json`
+    /// persisted under an earlier, higher cap must never admit above
+    /// the cap this gate was built with, while a live `set_concurrency`
+    /// raise (which bumps the reset generation) is admitted at once.
+    /// Lowering via AIMD is always honoured, since the clamp is an
+    /// upper bound only.
+    fn effective_slots(&self) -> usize {
+        if !self.inner.live_aimd {
+            return self.inner.max_slots;
+        }
+        fs::read_to_string(aimd_path(&self.inner.state))
+            .ok()
+            .and_then(|raw| serde_json::from_str::<AimdState>(&raw).ok())
+            .map_or(self.inner.max_slots, |aimd| {
+                if aimd_reset_generation(&self.inner.state)
+                    > self.inner.aimd_generation_at_creation
+                {
+                    aimd.cwnd.clamp(1, aimd.max_cap.max(1))
+                } else {
+                    aimd.cwnd.clamp(1, self.inner.max_slots)
+                }
+            })
     }
 
     pub fn max_slots(&self) -> usize {
@@ -133,28 +289,55 @@ impl TaskGate {
         self.inner.slots_dir.join(format!("slot_{i}.json"))
     }
 
-    /// Acquire a slot for `task_id`, waiting (FIFO) until one is available.
+    /// Acquire a slot for `task_id`, waiting in strict FIFO order.
     ///
-    /// Aborts with [`GateError::TaskTerminal`] if the task's on-disk record
-    /// reaches a terminal state while waiting; on that path no slot is held.
+    /// Every claimant queues before attempting to claim, and only the queue
+    /// head may claim a slot: a newcomer can never barge ahead of waiters
+    /// already queued. Aborts with [`GateError::TaskTerminal`] if the task's
+    /// on-disk record reaches a terminal state while waiting; on that path no
+    /// slot is held.
     pub async fn acquire(&self, task_id: &str) -> Result<SlotGuard, GateError> {
+        let id = next_waiter_id();
+        let wake = Arc::new(Notify::new());
+        {
+            let mut w = self.inner.waiters.lock().unwrap_or_else(|e| e.into_inner());
+            w.queue.push_back(id);
+            w.wakes.insert(id, wake.clone());
+        }
+        let entry = QueueEntry { gate: self, id };
+
         loop {
-            // Fast path: try to claim any free (or stale) slot.
-            for i in 0..self.inner.max_slots {
-                if let Some(guard) = self.try_claim(i, task_id) {
-                    return Ok(guard);
+            // Terminal check before any claim attempt (including the
+            // first): a pre-cancelled / pre-failed task must never claim
+            // a free slot, even when it is the queue head.
+            if self.task_is_terminal(task_id) {
+                drop(entry);
+                return Err(GateError::TaskTerminal {
+                    task_id: task_id.to_string(),
+                });
+            }
+            let is_head = {
+                let w = self.inner.waiters.lock().unwrap_or_else(|e| e.into_inner());
+                w.queue.front() == Some(&id)
+            };
+            if is_head {
+                let effective = self.effective_slots();
+                // Count live holders across ALL slot files, not just
+                // `0..effective`: if `cwnd` shrank below the active
+                // count, a free low index must not admit a new holder
+                // while active holders still meet/exceed `effective`.
+                if self.active_holder_count() < effective {
+                    for i in 0..effective {
+                        if let Some(guard) = self.try_claim(i, task_id) {
+                            drop(entry);
+                            return Ok(guard);
+                        }
+                    }
                 }
             }
 
-            // Slow path: enqueue in FIFO order, then wait for a wake (release),
-            // the poll timeout, or the bound task turning terminal.
-            let (tx, rx) = oneshot::channel::<()>();
-            let id = self.inner.next_id.fetch_add(1, Ordering::SeqCst);
-            {
-                let mut w = self.inner.waiters.lock().unwrap_or_else(|e| e.into_inner());
-                w.queue.push_back(id);
-                w.channels.insert(id, tx);
-            }
+            // Wait for a wake (release/queue advance), the poll timeout
+            // (cross-process hand-off), or the bound task turning terminal.
             let result = {
                 let state = self.inner.state.clone();
                 let tid = task_id.to_string();
@@ -172,19 +355,16 @@ impl TaskGate {
                     }
                 };
                 tokio::select! {
-                    _ = rx => false,
+                    _ = wake.notified() => false,
+                    // `set_concurrency` / AIMD changes wake waiters here so
+                    // a capacity raise is admitted at once, not on poll.
+                    _ = slot_wake_notify().notified() => false,
                     _ = sleep(self.inner.poll_interval) => false,
                     done = cancelled => done,
                 }
             };
-
-            // Dequeue (idempotent) before re-checking the fast path.
-            {
-                let mut w = self.inner.waiters.lock().unwrap_or_else(|e| e.into_inner());
-                w.queue.retain(|&q| q != id);
-                w.channels.remove(&id);
-            }
             if result || self.task_is_terminal(task_id) {
+                drop(entry);
                 return Err(GateError::TaskTerminal {
                     task_id: task_id.to_string(),
                 });
@@ -202,6 +382,52 @@ impl TaskGate {
             .ok()
             .and_then(|raw| serde_json::from_str::<crate::task::registry::TaskRecord>(&raw).ok())
             .is_some_and(|rec| rec.status.is_terminal())
+    }
+
+    /// Whether `task_id` names an existing, non-terminal task record. A
+    /// missing/unparseable record is not active, so orphaned slots whose task
+    /// was never persisted or already vanished stay reclaimable.
+    fn task_is_active(&self, task_id: &str) -> bool {
+        if task_id.trim().is_empty() {
+            return false;
+        }
+        let path = self.inner.state.tasks().join(format!("{task_id}.json"));
+        fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<crate::task::registry::TaskRecord>(&raw).ok())
+            .is_some_and(|rec| !rec.status.is_terminal())
+    }
+
+    /// Whether `slot` is held by a live tenant: a foreign pid namespace
+    /// cannot be probed (conservatively live), otherwise a live pid or a
+    /// still-active bound task. Mirrors the refusal conditions in
+    /// [`Self::try_claim`] / [`Self::reap_slots`].
+    fn is_live_holder(&self, slot: &Slot) -> bool {
+        if !crate::platform::pid_scope_is_local(slot.pid_scope.as_deref()) {
+            return true;
+        }
+        pid_alive(slot.tenant) || self.task_is_active(&slot.task_id)
+    }
+
+    /// Count live holders across ALL slot files in the slots dir, not
+    /// just `0..effective_slots()`. Admission is gated on this total so
+    /// shrinking `cwnd` below the active count pauses new admission
+    /// until holders drain back under the window. Unreadable / zero-byte
+    /// files (in-flight or corrupt claims) do not parse as holders.
+    fn active_holder_count(&self) -> usize {
+        let Ok(entries) = fs::read_dir(&self.inner.slots_dir) else {
+            return 0;
+        };
+        entries
+            .flatten()
+            .filter(|entry| {
+                let file_name = entry.file_name();
+                let name = file_name.to_string_lossy();
+                name.starts_with("slot_") && name.ends_with(".json")
+            })
+            .filter_map(|entry| read_slot(&entry.path()))
+            .filter(|slot| self.is_live_holder(slot))
+            .count()
     }
 
     /// Try to claim slot `i` in one step: reclaim if stale, then O_EXCL create
@@ -253,6 +479,9 @@ impl TaskGate {
             // worker is never double-booked onto the same GPU.
             Some(s) if !crate::platform::pid_scope_is_local(s.pid_scope.as_deref()) => return None,
             Some(s) if pid_alive(s.tenant) => return None,
+            // Never steal a slot bound to a still-active task, even if the
+            // recorded pid cannot be probed as alive.
+            Some(s) if self.task_is_active(&s.task_id) => return None,
             _ => {
                 let _ = fs::remove_file(&path);
             }
@@ -313,6 +542,7 @@ impl TaskGate {
             if let Some(slot) = read_slot(&path) {
                 if crate::platform::pid_scope_is_local(slot.pid_scope.as_deref())
                     && !pid_alive(slot.tenant)
+                    && !self.task_is_active(&slot.task_id)
                     && fs::remove_file(&path).is_ok()
                 {
                     reaped += 1;
@@ -462,27 +692,27 @@ impl SlotGuard {
         }
         let _ = fs::remove_file(&self.path);
 
-        // Wake the head in-process waiter (FIFO) so it can try to claim.
-        // Queued waiters whose bound task went terminal while they waited
-        // abort on their own task-record poll (the authoritative cancel
-        // detector); this wake only advances the FIFO head.
-        let woken = {
-            let mut w = self
+        // Wake the head in-process waiter (strict FIFO). The waiter keeps its
+        // queue position until it claims a slot or aborts, so a newcomer
+        // arriving now queues behind it instead of barging ahead. `Notify`
+        // stores a permit if the head has not polled yet, so the wake-up is
+        // never lost.
+        let head_wake = {
+            let w = self
                 .gate
                 .inner
                 .waiters
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if let Some(&head) = w.queue.front() {
-                w.queue.pop_front();
-                w.channels.remove(&head)
-            } else {
-                None
-            }
+            w.queue.front().and_then(|head| w.wakes.get(head).cloned())
         };
-        if let Some(tx) = woken {
-            let _ = tx.send(());
+        if let Some(wake) = head_wake {
+            wake.notify_one();
         }
+        // Also wake every queued waiter (all gate instances share the
+        // queue): only the head can claim, so this is a safe re-check
+        // and covers waiters whose per-waiter notify was not yet armed.
+        wake_queued_slots();
     }
 }
 
@@ -586,6 +816,10 @@ fn apply_aimd(state: &StateDir, max_cap: usize, new_cwnd: usize, reason: &str) -
     aimd.last_update_ms = now_ms();
     aimd.last_reason = reason.to_string();
     let _ = write_aimd(state, &aimd);
+    // The persisted window changed (this is the `reset_aimd` path behind
+    // `set_concurrency`): wake queued waiters so a raise is admitted
+    // immediately instead of on their poll interval / next release.
+    wake_queued_slots();
     aimd
 }
 
@@ -678,7 +912,13 @@ pub fn should_soft_pause_turn(state: &StateDir, effective_max_ctx: Option<u32>) 
 /// when `max_concurrent_tasks` changes so admission follows the new cap
 /// immediately instead of clamping a stale window down.
 pub fn reset_aimd(state: &StateDir, max_cap: usize) -> AimdState {
-    apply_aimd(state, max_cap.max(1), max_cap.max(1), "concurrency_reset")
+    let result = apply_aimd(state, max_cap.max(1), max_cap.max(1), "concurrency_reset");
+    // Mark the write as a live reset *after* the file is persisted, then
+    // wake again so woken gates observe the new generation and may
+    // follow the raised cap instead of their construction snapshot.
+    bump_aimd_reset_generation(state);
+    wake_queued_slots();
+    result
 }
 
 /// Read-only snapshot: `config_cap` hard-clamped by engine slots (unknown
@@ -778,6 +1018,75 @@ mod tests {
         let _ = fs::remove_dir_all(state.root());
     }
 
+    /// Strict FIFO: a new claimant must not barge into a free slot while an
+    /// earlier waiter is still queued ahead of it.
+    #[tokio::test]
+    async fn fifo_head_is_not_barged_by_new_claimant() {
+        let (state, _guard) = tmp_state("fifo_no_barge");
+        let gate = TaskGate::with_poll_interval(&state, 1, 25);
+        let holder = gate.acquire("holder").await.unwrap();
+
+        let (b_claimed_tx, b_claimed_rx) = tokio::sync::oneshot::channel::<()>();
+        let b_gate = gate.clone();
+        let b_task = tokio::spawn(async move {
+            let guard = b_gate.acquire("b").await.unwrap();
+            let _ = b_claimed_tx.send(());
+            // Hold long enough that a barging newcomer would win the slot.
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            drop(guard);
+        });
+        // Let B enqueue behind the holder.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        holder.release();
+        // C arrives while the released slot is free on disk but B has not been
+        // polled yet on this current-thread runtime. With barging, C would
+        // claim immediately; strict FIFO queues C behind B.
+        let c_fut = gate.acquire("c");
+        tokio::pin!(c_fut);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(60), &mut c_fut)
+                .await
+                .is_err(),
+            "C must not barge ahead of queued B"
+        );
+        tokio::time::timeout(Duration::from_secs(2), b_claimed_rx)
+            .await
+            .expect("B must be woken and claim the released slot")
+            .unwrap();
+        let c_guard = tokio::time::timeout(Duration::from_secs(2), &mut c_fut)
+            .await
+            .expect("C must acquire after B releases")
+            .unwrap();
+        assert_eq!(c_guard.task_id(), "c");
+        b_task.await.unwrap();
+        drop(c_guard);
+        let _ = fs::remove_dir_all(state.root());
+    }
+
+    /// Dropping a queued acquire future (e.g. a caller timeout) removes its
+    /// queue position; a stale head must never block later claimants.
+    #[tokio::test]
+    async fn dropped_queued_acquire_does_not_wedge_fifo() {
+        let (state, _guard) = tmp_state("fifo_drop");
+        let gate = TaskGate::with_poll_interval(&state, 1, 25);
+        let holder = gate.acquire("holder").await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_millis(50), gate.acquire("dropped")).await;
+
+        let c_gate = gate.clone();
+        let c = tokio::spawn(async move { c_gate.acquire("c").await });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        holder.release();
+        let c_guard = tokio::time::timeout(Duration::from_secs(2), c)
+            .await
+            .expect("C must not be blocked behind a dropped waiter")
+            .unwrap()
+            .unwrap();
+        assert_eq!(c_guard.task_id(), "c");
+        drop(c_guard);
+        let _ = fs::remove_dir_all(state.root());
+    }
+
     #[tokio::test]
     async fn stale_slot_of_dead_pid_is_reclaimed() {
         let (state, _guard) = tmp_state("stale");
@@ -799,6 +1108,60 @@ mod tests {
         assert_eq!(guard.task_id(), "live");
         assert_eq!(gate.reap_slots(), 0, "live slot must not be reaped");
         guard.release();
+        let _ = fs::remove_dir_all(state.root());
+    }
+
+    /// The slot reaper checks the slot's bound task_id against the task
+    /// record: a dead-owner slot bound to a still-active task is kept, while
+    /// terminal or missing task records let the stale slot be reclaimed.
+    #[tokio::test]
+    async fn reap_slots_preserves_active_task_slot_and_reclaims_terminal_or_orphan() {
+        let (state, _guard) = tmp_state("reap_active");
+        let gate = TaskGate::new(&state, 4);
+        let dead = spawn_and_wait_dead_pid();
+        let write_task = |id: &str, status: &str| {
+            let rec = serde_json::json!({
+                "id": id, "status": status, "prompt": "p", "cwd": "/tmp",
+                "session_id": "s", "heartbeat": now_ms(), "created_at": now_ms(),
+                "last_prompt_tokens": null,
+            });
+            fs::write(state.tasks().join(format!("{id}.json")), rec.to_string()).unwrap();
+        };
+        write_task("active_task", "executing");
+        write_task("terminal_task", "cancelled");
+        for (idx, task_id) in ["active_task", "terminal_task", "missing_task"]
+            .into_iter()
+            .enumerate()
+        {
+            fs::write(
+                gate.slot_path(idx),
+                serde_json::to_string(&Slot {
+                    tenant: dead,
+                    pid_scope: None,
+                    task_id: task_id.into(),
+                    at: now_ms(),
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            gate.reap_slots(),
+            2,
+            "terminal and missing-task slots are stale; the active task's slot must be preserved"
+        );
+        assert!(
+            gate.slot_path(0).exists(),
+            "active task's slot must not be reclaimed"
+        );
+        assert!(!gate.slot_path(1).exists());
+        assert!(!gate.slot_path(2).exists());
+
+        // A claimant must not steal the active task's slot either.
+        assert!(
+            gate.try_claim(0, "other_task").is_none(),
+            "try_claim must not steal an active task's slot"
+        );
         let _ = fs::remove_dir_all(state.root());
     }
 
@@ -846,6 +1209,8 @@ mod tests {
         let holder = gate.acquire("holder").await.unwrap();
         // Create the waiting task's record as `queued`.
         let rec = crate::task::registry::TaskRecord {
+            evidence: Default::default(),
+            serving_context: None,
             id: "waiter".into(),
             status: crate::task::registry::TaskStatus::Queued,
             reason: None,
@@ -853,16 +1218,21 @@ mod tests {
             prompt: "p".into(),
             cwd: "/tmp".into(),
             session_id: "s".into(),
+            parent_task_id: None,
+            lineage: Vec::new(),
+            depth: 0,
+            role: None,
             pid: None,
             heartbeat: now_ms(),
             last_prompt_tokens: None,
             queue_reason: None,
-            read_only: false,
             pid_scope: None,
             created_at: now_ms(),
             started_at: None,
             ended_at: None,
+            #[cfg(feature = "mcp")]
             baseline: None,
+            receipt: None,
         };
         fs::write(
             state.tasks().join("waiter.json"),
@@ -1078,6 +1448,11 @@ mod tests {
     /// Cross-process holder: when `CASTOR_SEM_CHILD_*` env vars are set, this
     /// test process acts as a `__sem_child` worker (acquire, print HELD,
     /// hold, release). Without them it is a no-op so the suite stays green.
+    ///
+    /// The holder keeps its slot until the parent writes the release marker
+    /// file `CASTOR_SEM_CHILD_RELEASE` (or `CASTOR_SEM_CHILD_HOLD_SECS`
+    /// elapses as a safety timeout), so the observation window never races a
+    /// fixed sleep.
     #[tokio::test]
     async fn __sem_child_holder() {
         let Ok(state_root) = std::env::var("CASTOR_SEM_CHILD_STATE") else {
@@ -1085,9 +1460,16 @@ mod tests {
         };
         let task_id = std::env::var("CASTOR_SEM_CHILD_TASK").unwrap_or_default();
         let max_slots: usize = std::env::var("CASTOR_SEM_CHILD_MAX_SLOTS")
-            .ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1);
         let hold_secs: u64 = std::env::var("CASTOR_SEM_CHILD_HOLD_SECS")
-            .ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(30);
+        let release_marker = std::env::var("CASTOR_SEM_CHILD_RELEASE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from(&state_root).join("__release"));
         let state = StateDir::new(state_root);
         let _ = state.ensure();
         let gate = TaskGate::with_poll_interval(&state, max_slots, 50);
@@ -1095,7 +1477,10 @@ mod tests {
         println!("HELD {task_id}");
         use std::io::Write as _;
         let _ = std::io::stdout().flush();
-        tokio::time::sleep(Duration::from_secs(hold_secs)).await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(hold_secs);
+        while !release_marker.exists() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
         guard.release();
     }
 
@@ -1103,13 +1488,20 @@ mod tests {
     fn cross_process_four_slots_concurrent_and_cap_enforced() {
         let (state, _guard) = tmp_state("xproc");
         let exe = std::env::current_exe().unwrap();
+        let release_marker = state.root().join("__release");
         let spawn = |task: &str| {
             std::process::Command::new(&exe)
-                .args(["--exact", "task::semaphore::tests::__sem_child_holder", "--nocapture", "--test-threads=1"])
+                .args([
+                    "--exact",
+                    "task::semaphore::tests::__sem_child_holder",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
                 .env("CASTOR_SEM_CHILD_STATE", state.root())
                 .env("CASTOR_SEM_CHILD_TASK", task)
                 .env("CASTOR_SEM_CHILD_MAX_SLOTS", "4")
-                .env("CASTOR_SEM_CHILD_HOLD_SECS", "3")
+                .env("CASTOR_SEM_CHILD_HOLD_SECS", "30")
+                .env("CASTOR_SEM_CHILD_RELEASE", &release_marker)
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::null())
                 .spawn()
@@ -1159,15 +1551,26 @@ mod tests {
             }
         });
         let deadline = std::time::Instant::now() + Duration::from_millis(800);
+        let mut cap_violation: Option<String> = None;
         while std::time::Instant::now() < deadline {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             match rx5.recv_timeout(remaining) {
-                Ok(line) => assert!(!line.contains("HELD"), "fifth claimant broke the 4-slot cap: {line}"),
+                Ok(line) if line.contains("HELD") => {
+                    cap_violation = Some(line);
+                    break;
+                }
+                Ok(_) => continue,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
                 Err(e) => panic!("fifth claimant channel closed early: {e}"),
             }
         }
-        // After holders release (~3s), the fifth acquires.
+        // Signal holders to release only after the observation window closes.
+        // The marker is written even on a cap violation so no child lingers.
+        fs::write(&release_marker, "release").expect("write release marker");
+        if let Some(line) = cap_violation {
+            panic!("fifth claimant broke the 4-slot cap: {line}");
+        }
+        // After holders release, the fifth acquires.
         let line = wait_held(&rx5, 10);
         assert!(line.contains("HELD"), "fifth line: {line}");
         for mut c in children.into_iter().chain([fifth]) {

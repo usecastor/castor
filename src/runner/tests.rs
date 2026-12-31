@@ -738,6 +738,11 @@ async fn reasoning_ceiling_salvage_preserves_history_and_writes_report() {
     ));
     let engine_handle: Arc<dyn crate::runner::ChatEngine> = engine.clone();
     let executor = MockExecutor::new(vec!["RESULT-A".into(), "RESULT-B".into()]);
+    let workspace = tempfile::tempdir().unwrap();
+    let mut options = SessionOptions::with_state(state.clone());
+    // Deliberately distinct from the state dir so the assertion proves the
+    // report lands under the workspace `.scratch`, not the state root.
+    options.workspace = Some(workspace.path().to_path_buf());
 
     let res = run_session(
         &engine_handle,
@@ -746,7 +751,7 @@ async fn reasoning_ceiling_salvage_preserves_history_and_writes_report() {
         "SYS",
         "THE-PROMPT",
         &[tool_schema("bash")],
-        Some(&SessionOptions::with_state(state.clone())),
+        Some(&options),
     )
     .await
     .unwrap();
@@ -807,14 +812,23 @@ async fn reasoning_ceiling_salvage_preserves_history_and_writes_report() {
         "salvage prompt must not carry a coercive 'land now' imperative"
     );
 
-    // (4) The report was written to <state>/.scratch/salvage_<session_id>.md.
-    let report = state
-        .root()
+    // (4) The report was written to <workspace>/.scratch/salvage_<session_id>.md,
+    // never under the state root.
+    let report = workspace
+        .path()
         .join(".scratch")
         .join("salvage_test_session.md");
     assert!(
         report.exists(),
         "salvage report must be written: {report:?}"
+    );
+    assert!(
+        !state
+            .root()
+            .join(".scratch")
+            .join("salvage_test_session.md")
+            .exists(),
+        "salvage report must not land under the state root"
     );
     let body = std::fs::read_to_string(&report).unwrap();
     assert!(body.contains("reasoning_budget_exhausted"));
@@ -921,6 +935,9 @@ async fn reasoning_ceiling_salvage_empty_does_not_crash_or_mask() {
     ));
     let engine_handle: Arc<dyn crate::runner::ChatEngine> = engine.clone();
     let executor = MockExecutor::new(vec!["ok".into()]);
+    let workspace = tempfile::tempdir().unwrap();
+    let mut options = SessionOptions::with_state(state.clone());
+    options.workspace = Some(workspace.path().to_path_buf());
 
     let res = run_session(
         &engine_handle,
@@ -929,7 +946,7 @@ async fn reasoning_ceiling_salvage_empty_does_not_crash_or_mask() {
         "SYS",
         "THE-PROMPT",
         &[tool_schema("bash")],
-        Some(&SessionOptions::with_state(state.clone())),
+        Some(&options),
     )
     .await
     .unwrap();
@@ -942,12 +959,21 @@ async fn reasoning_ceiling_salvage_empty_does_not_crash_or_mask() {
         "final_text must say no salvage content was available: {}",
         res.final_text
     );
-    // No report file is written when the salvage is empty.
-    let report = state
-        .root()
+    // No report file is written when the salvage is empty (neither under the
+    // workspace scratch nor under the state root).
+    let report = workspace
+        .path()
         .join(".scratch")
         .join("salvage_test_session.md");
     assert!(!report.exists(), "no report when the salvage is empty");
+    assert!(
+        !state
+            .root()
+            .join(".scratch")
+            .join("salvage_test_session.md")
+            .exists(),
+        "empty salvage must leave the state root untouched"
+    );
 
     // The ledger still records the (empty) salvage attempt.
     let events = logger.read_all();
@@ -1243,19 +1269,29 @@ fn tool_output_spill_below_threshold_returns_unchanged() {
 }
 
 #[test]
-fn tool_output_spill_above_threshold_spills_to_scratch() {
+fn tool_output_spill_above_threshold_spills_to_workspace_scratch_only() {
     let (state, _guard) = tmp_state();
+    let workspace = tempfile::tempdir().unwrap();
     let large = "x".repeat(SPILL_THRESHOLD_BYTES + 5000);
-    let (pointer, spilled) = spill_tool_output(&large, "sess", "call_99", Some(state.root()), None);
+    let (pointer, spilled) =
+        spill_tool_output(&large, "sess", "call_99", Some(workspace.path()), None);
     assert!(spilled.is_some());
     let (bytes, path) = spilled.unwrap();
     assert_eq!(bytes, large.len());
     assert!(path.exists());
+    let scratch = dunce::canonicalize(workspace.path()).unwrap().join(".scratch");
+    assert!(
+        path.starts_with(&scratch),
+        "spill must land under <workspace>/.scratch: {path:?}"
+    );
+    assert!(
+        !state.root().join(".scratch").exists(),
+        "spill must not fall back to the state dir"
+    );
     assert_eq!(std::fs::read_to_string(&path).unwrap(), large);
     assert!(pointer.contains("Tool output spilled to disk"));
     assert!(pointer.contains("--- Head preview"));
     assert!(pointer.contains("--- Tail preview"));
-    let _ = std::fs::remove_dir_all(state.root());
 }
 
 // --- workspace skeleton & custom spill threshold -----------------------
@@ -1343,6 +1379,7 @@ fn build_workspace_skeleton_is_deterministic_sorted_and_excludes_build_state() {
 #[test]
 fn spill_tool_output_respects_custom_threshold() {
     let (state, _guard) = tmp_state();
+    let workspace = tempfile::tempdir().unwrap();
     // A payload that exceeds a *custom* low threshold but is well below the
     // default 8 KiB — proves the caller's `threshold` overrides the default.
     let custom = 100usize;
@@ -1353,7 +1390,7 @@ fn spill_tool_output_respects_custom_threshold() {
         &payload,
         "sess",
         "custom_1",
-        Some(state.root()),
+        Some(workspace.path()),
         Some(custom),
     );
     assert!(
@@ -1363,6 +1400,15 @@ fn spill_tool_output_respects_custom_threshold() {
     let (bytes, path) = spilled.unwrap();
     assert_eq!(bytes, payload.len());
     assert!(path.exists());
+    let scratch = dunce::canonicalize(workspace.path()).unwrap().join(".scratch");
+    assert!(
+        path.starts_with(&scratch),
+        "custom-threshold spill must use the workspace scratch: {path:?}"
+    );
+    assert!(
+        !state.root().join(".scratch").exists(),
+        "custom-threshold spill must not use the state dir"
+    );
     assert_eq!(std::fs::read_to_string(&path).unwrap(), payload);
     assert!(pointer.contains("Tool output spilled to disk"));
 
@@ -1371,13 +1417,11 @@ fn spill_tool_output_respects_custom_threshold() {
         &payload,
         "sess",
         "custom_2",
-        Some(state.root()),
+        Some(workspace.path()),
         Some(payload.len()),
     );
     assert_eq!(output, payload);
     assert!(spilled2.is_none());
-
-    let _ = std::fs::remove_dir_all(state.root());
 }
 
 // --- Session-history persistence & 95% watermark ----------------------

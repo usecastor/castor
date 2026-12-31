@@ -470,6 +470,27 @@ pub fn ast_replace(
     lang: &str,
     path: Option<&str>,
 ) -> Result<ReplaceSummary, AstError> {
+    ast_replace_with_config(
+        root,
+        pattern,
+        replacement,
+        lang,
+        path,
+        &super::write_lock::PathLockConfig::default(),
+    )
+}
+
+/// [`ast_replace`] with an explicit advisory write-lock configuration. Each
+/// target file is locked around its read/rewrite/write so concurrent editors
+/// (other tasks or processes) never tear or clobber a file mid-rewrite.
+pub fn ast_replace_with_config(
+    root: &Path,
+    pattern: &str,
+    replacement: &str,
+    lang: &str,
+    path: Option<&str>,
+    lock_config: &super::write_lock::PathLockConfig,
+) -> Result<ReplaceSummary, AstError> {
     if pattern.trim().is_empty() {
         return Err(AstError::InvalidArgs(
             "AST replace requires a non-empty pattern".into(),
@@ -500,6 +521,17 @@ pub fn ast_replace(
         if file_lang != target_lang {
             continue;
         }
+
+        // Advisory per-file write lock held across this file's read, rewrite,
+        // syntax gate and atomic write (released on drop / early continue /
+        // error / panic unwind).
+        let _write_lock = match super::write_lock::acquire_path_write_lock(lock_config, file) {
+            Ok(guard) => guard,
+            Err(e) => {
+                errors.push(format!("{}: {e}", display_of(file, &display_root)));
+                continue;
+            }
+        };
 
         let original = match fs::read_to_string(file) {
             Ok(c) => c,
@@ -2462,6 +2494,51 @@ mod tests {
             summary.errors
         );
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ast_replace_acquires_per_file_write_lock() {
+        use super::super::write_lock::{PathLockConfig, acquire_path_write_lock};
+
+        let (root, _guard) = test_root("replace_lock");
+        fs::create_dir_all(root.join("src")).unwrap();
+        let file = root.join("src").join("lib.rs");
+        fs::write(&file, "fn old() {}\n").unwrap();
+        let lock_dir = root.join(".lockdir");
+        let cfg = PathLockConfig::new(&lock_dir).with_wait_ms(80);
+        let held = acquire_path_write_lock(&cfg, &file).unwrap();
+        let summary = ast_replace_with_config(
+            &root,
+            "fn old() {}",
+            "fn new() {}",
+            "rs",
+            Some("src/lib.rs"),
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(summary.files_applied, 0, "locked file must not be written");
+        assert!(
+            summary
+                .errors
+                .iter()
+                .any(|e| e.contains("PathLockedError")),
+            "lock conflict must be surfaced: {:?}",
+            summary.errors
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), "fn old() {}\n");
+        drop(held);
+        let summary = ast_replace_with_config(
+            &root,
+            "fn old() {}",
+            "fn new() {}",
+            "rs",
+            Some("src/lib.rs"),
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(summary.files_applied, 1);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "fn new() {}\n");
         let _ = fs::remove_dir_all(&root);
     }
 

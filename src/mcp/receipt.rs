@@ -581,6 +581,157 @@ fn find_sub(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
         .map(|p| from + p)
 }
 
+/// Build the bounded completion receipt sections rendered for a task at
+/// terminal transition. `test_command` is honored here, exactly once, so the
+/// persisted command ledger keeps the verification command's output.
+pub fn build_task_receipt(
+    state: &crate::state::StateDir,
+    cwd: &std::path::Path,
+    session_id: &str,
+    baseline: &Baseline,
+    test_command: Option<&str>,
+) -> crate::task::registry::TaskReceipt {
+    let diff = build_workspace_diff_section(cwd, baseline);
+    let commands = collect_commands(state, session_id, test_command);
+    crate::task::registry::TaskReceipt {
+        diff,
+        commands: format_commands_section(&commands),
+    }
+}
+
+/// Compose a completed task's receipt from its persisted receipt sections:
+/// sanitized final text plus the stored workspace-diff and executed-command
+/// sections. Never recomputes from the live workspace or session ledger, so
+/// every wait/status/batch reader sees the worker's exact completion receipt
+/// and historical completed results cannot mutate after later workspace
+/// changes. Legacy records without a persisted receipt render sanitized final
+/// text only; callers that need the documented legacy recomputation use
+/// [`render_task_output`].
+pub fn format_record_receipt(
+    rec: &crate::task::registry::TaskRecord,
+    final_text: &str,
+) -> String {
+    match rec.receipt.as_ref() {
+        Some(receipt) => format_completion(final_text, &receipt.diff, &receipt.commands),
+        None => format_completion(final_text, "", ""),
+    }
+}
+
+/// Render a completed/salvaged record that carries a persisted receipt. The
+/// final text comes from `rec.output` (or `fallback` when absent); an absent /
+/// empty final text is never replaced with a fabricated `"Task completed."`
+/// body - only the receipt sections are appended.
+fn render_persisted_receipt(rec: &crate::task::registry::TaskRecord, fallback: &str) -> String {
+    let final_text = rec.output.as_deref().unwrap_or(fallback);
+    format_record_receipt(rec, final_text)
+}
+
+/// Render output for failed/rejected/cancelled/active records consistently:
+/// sanitize reasoning spillover, and reuse a persisted receipt when present.
+/// Returns `None` when there is no output (and no receipt) to render.
+fn render_noncompleted_output(
+    rec: &crate::task::registry::TaskRecord,
+    fallback: &str,
+) -> Option<String> {
+    let raw = match rec.output.as_deref() {
+        Some(out) => Some(out),
+        None if !fallback.is_empty() => Some(fallback),
+        None => None,
+    };
+    match (raw, rec.receipt.as_ref()) {
+        (Some(text), Some(receipt)) => Some(format_completion(
+            text,
+            &receipt.diff,
+            &receipt.commands,
+        )),
+        (Some(text), None) => Some(sanitize_final_text(text)),
+        (None, Some(receipt)) => Some(format_completion("", &receipt.diff, &receipt.commands)),
+        (None, None) => None,
+    }
+}
+
+/// The one shared terminal-output renderer used by worker, MCP `status`,
+/// single HTTP wait, batch wait, and the CLI summary.
+///
+/// Completed/salvaged records with a persisted receipt render that immutable
+/// receipt verbatim (even when `output` is `None` / final text is empty; no
+/// text is fabricated). Legacy records without a persisted receipt keep the
+/// pre-receipt documented behavior: final text (`output`, else `reason`, else
+/// `"Task completed."`) plus the workspace diff and command ledger recomputed
+/// from the record's persisted baseline and the session ledger. This legacy
+/// branch is the only place baseline/workspace/ledger are read.
+///
+/// Failed/rejected/cancelled records go through [`render_noncompleted_output`];
+/// they are never prefixed with a fabricated completion body.
+pub fn render_task_output(
+    state: &crate::state::StateDir,
+    rec: &crate::task::registry::TaskRecord,
+) -> Option<String> {
+    render_task_output_with_fallback(state, rec, "")
+}
+
+/// [`render_task_output`] with an explicit final-text fallback (the session
+/// ledger's `final.final_text`, used by `castor run --format json`).
+pub fn render_task_output_with_fallback(
+    state: &crate::state::StateDir,
+    rec: &crate::task::registry::TaskRecord,
+    fallback_final_text: &str,
+) -> Option<String> {
+    use crate::task::registry::TaskStatus;
+    match rec.status {
+        TaskStatus::Completed | TaskStatus::CompletedWithSalvage => {
+            if rec.receipt.is_some() {
+                Some(render_persisted_receipt(rec, fallback_final_text))
+            } else {
+                // Legacy record without a persisted receipt: render from the
+                // persisted baseline + command ledger exactly as the pre-receipt
+                // status/wait parity path did, rather than masking the sections.
+                let final_text = rec
+                    .output
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        (!fallback_final_text.trim().is_empty()).then_some(fallback_final_text)
+                    })
+                    .or_else(|| rec.reason.as_deref().filter(|s| !s.trim().is_empty()))
+                    .unwrap_or("Task completed.");
+                let baseline = rec.baseline.clone().unwrap_or_default();
+                let diff =
+                    build_workspace_diff_section(std::path::Path::new(&rec.cwd), &baseline);
+                let commands = format_commands_section(&collect_commands(
+                    state,
+                    &rec.session_id,
+                    None,
+                ));
+                Some(format_completion(final_text, &diff, &commands))
+            }
+        }
+        _ => render_noncompleted_output(rec, fallback_final_text),
+    }
+}
+
+/// Render the `output` field of `castor run --format json`: sanitize every
+/// status consistently, and render the persisted receipt for a
+/// completed/salvaged record that has one. Legacy completed records without a
+/// receipt keep their raw (sanitized) ledger final text without recomputing a
+/// workspace diff in the CLI summary.
+pub fn render_cli_output(
+    rec: &crate::task::registry::TaskRecord,
+    ledger_final_text: &str,
+) -> String {
+    use crate::task::registry::TaskStatus;
+    let raw = match rec.output.as_deref() {
+        Some(o) if !o.is_empty() => o,
+        _ => ledger_final_text,
+    };
+    match rec.status {
+        TaskStatus::Completed | TaskStatus::CompletedWithSalvage if rec.receipt.is_some() => {
+            format_record_receipt(rec, raw)
+        }
+        _ => sanitize_final_text(raw),
+    }
+}
+
 /// Format a completed task's return: sanitized final text, then the
 /// workspace-diff and command sections when non-empty. Single formatter for
 /// both the sync `castor_coworker` completion and the HTTP long-poll wait
@@ -918,5 +1069,136 @@ mod tests {
         assert!(!got.iter().any(|d| d == "ERROR: repeated failure 3"));
         assert_eq!(got.len(), DIAGNOSTIC_MAX_LINES);
         assert!(got.iter().all(|d| d != "ERROR: repeated failure 3"));
+    }
+
+    #[test]
+    fn stored_receipt_is_immutable_and_preserves_test_command() {
+        use crate::task::registry::{TaskReceipt, TaskRecord, TaskStatus};
+
+        let (_dir, root) = init_repo();
+        let baseline = Baseline::capture(&root);
+        std::fs::write(root.join("base.txt"), "task change\n").unwrap();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let state = crate::state::StateDir::new(tmp.path().join("state"));
+        let sess = state.sessions().join("s1");
+        std::fs::create_dir_all(&sess).unwrap();
+        let lines = [
+            serde_json::json!({
+                "type": "dispatch",
+                "tool_calls": [
+                    {"id": "c0", "name": "bash", "arguments": "{\"command\":\"cargo test\"}"},
+                    {"id": "c1", "name": "bash", "arguments": "{\"command\":\"echo after\"}"}
+                ]
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "tool_result",
+                "tool_call_id": "c0",
+                "name": "bash",
+                "is_error": false,
+                "output": "TESTS PASSED"
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "tool_result",
+                "tool_call_id": "c1",
+                "name": "bash",
+                "is_error": false,
+                "output": "after"
+            })
+            .to_string(),
+        ];
+        std::fs::write(sess.join("events.jsonl"), lines.join("\n")).unwrap();
+
+        let task_receipt = build_task_receipt(&state, &root, "s1", &baseline, Some("cargo test"));
+        assert!(
+            task_receipt.diff.contains("+task change"),
+            "{}",
+            task_receipt.diff
+        );
+        assert!(
+            task_receipt.commands.contains("TESTS PASSED"),
+            "test_command tail must be captured even when it is not the last command: {}",
+            task_receipt.commands
+        );
+
+        let rec = TaskRecord {
+            evidence: Default::default(),
+            serving_context: None,
+            id: "task_receipt".into(),
+            status: TaskStatus::Completed,
+            reason: None,
+            output: Some("final answer".into()),
+            prompt: "p".into(),
+            cwd: root.to_string_lossy().into_owned(),
+            session_id: "s1".into(),
+            parent_task_id: None,
+            lineage: Vec::new(),
+            depth: 0,
+            role: None,
+            pid: None,
+            pid_scope: None,
+            heartbeat: 0,
+            last_prompt_tokens: None,
+            queue_reason: None,
+            created_at: 0,
+            started_at: None,
+            ended_at: None,
+            baseline: Some(baseline),
+            receipt: Some(task_receipt.clone()),
+        };
+        let rendered = format_record_receipt(&rec, "final answer");
+        assert!(rendered.contains("final answer"), "{rendered}");
+        assert!(rendered.contains("## Workspace Diff"), "{rendered}");
+        assert!(rendered.contains("+task change"), "{rendered}");
+        assert!(rendered.contains("## Commands Executed"), "{rendered}");
+        assert!(rendered.contains("TESTS PASSED"), "{rendered}");
+        assert_eq!(
+            rendered,
+            format_completion(
+                "final answer",
+                &task_receipt.diff,
+                &task_receipt.commands
+            )
+        );
+
+        // Later workspace changes must not mutate the rendered receipt.
+        std::fs::write(root.join("base.txt"), "later edit\n").unwrap();
+        std::fs::write(root.join("later.txt"), "later file\n").unwrap();
+        assert_eq!(format_record_receipt(&rec, "final answer"), rendered);
+
+        // The receipt survives serde round-trips; legacy JSON without the
+        // field deserializes to None and renders sanitized text only.
+        let value = serde_json::to_value(&rec).unwrap();
+        let round: TaskRecord = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(round.receipt, Some(task_receipt));
+        let mut legacy_value = value;
+        legacy_value.as_object_mut().unwrap().remove("receipt");
+        let legacy: TaskRecord = serde_json::from_value(legacy_value).unwrap();
+        assert_eq!(legacy.receipt, None);
+        // The low-level formatter renders text only, but the shared terminal
+        // renderer restores the documented legacy behavior: recompute the
+        // receipt sections from the persisted baseline + session command ledger.
+        assert_eq!(format_record_receipt(&legacy, "final answer"), "final answer");
+        let legacy_rendered = render_task_output(&state, &legacy).unwrap();
+        assert!(legacy_rendered.starts_with("final answer"), "{legacy_rendered}");
+        assert!(
+            legacy_rendered.contains("## Workspace Diff"),
+            "legacy baseline must be used: {legacy_rendered}"
+        );
+        assert!(
+            legacy_rendered.contains("later edit"),
+            "legacy baseline diff must render current workspace state: {legacy_rendered}"
+        );
+        assert!(
+            legacy_rendered.contains("## Commands Executed"),
+            "legacy ledger commands must render: {legacy_rendered}"
+        );
+        assert!(
+            legacy_rendered.contains("echo after") && legacy_rendered.contains("cargo test"),
+            "legacy command ledger must render: {legacy_rendered}"
+        );
+        let _ = TaskReceipt::default();
     }
 }

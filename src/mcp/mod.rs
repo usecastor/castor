@@ -9,8 +9,6 @@ pub mod dgi;
 pub mod receipt;
 pub mod worker;
 
-use std::path::PathBuf;
-
 use rmcp::model::{
     CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock,
     ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
@@ -39,8 +37,7 @@ pub const TOOL_SERVER: &str = "server";
 pub const TOOL_BASE_NAMES: [&str; 3] = [TOOL_COWORKER, TOOL_TASK, TOOL_SERVER];
 
 /// One item of a batch `coworker` dispatch (`tasks`). `cwd` falls back to
-/// the top-level `cwd` when omitted; `read_only` is OR-ed with the
-/// top-level flag.
+/// the top-level `cwd` when omitted.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct BatchTaskItem {
     /// Single-concern task for this item.
@@ -61,9 +58,6 @@ pub struct BatchTaskItem {
     pub test_command: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
-    /// Restrict this item to read-only tools.
-    #[serde(default)]
-    pub read_only: bool,
 }
 
 /// Input schema for the `coworker` tool.
@@ -80,9 +74,6 @@ pub struct CoworkerParams {
     /// per-item fallback) and each item spawns-and-detaches immediately.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tasks: Option<Vec<BatchTaskItem>>,
-    /// Restrict the dispatch to read-only tools (native + Code Mode).
-    #[serde(default)]
-    pub read_only: bool,
     /// Named persistent session ID (maintains KV-cache and conversation context across turns).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
@@ -103,10 +94,6 @@ pub struct CoworkerParams {
     /// Task timeout in ms.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
-    /// Pre-dispatch git baseline for the completion receipt (populated by
-    /// `handle_coworker` before the worker spawns; not client input).
-    #[serde(default, skip)]
-    pub(crate) baseline: Option<receipt::Baseline>,
 }
 
 /// Input schema for the `task` tool.
@@ -224,18 +211,12 @@ pub fn clamp_task_list_limit(limit: usize) -> usize {
     limit.clamp(TASK_LIST_LIMIT_MIN, TASK_LIST_LIMIT_MAX)
 }
 
-/// Monotonic/atomic counter folded into auto-generated default session ids so
-/// two dispatches within the same millisecond cannot collide on
-/// `castor_session_{ms}`.
-static DEFAULT_SESSION_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Generate a collision-resistant default session id:
-/// `castor_session_{epoch_ms}_{seq}` where `seq` is a process-local monotonic
-/// counter, so back-to-back dispatches in the same millisecond get distinct
-/// ids.
+/// Generate a collision-resistant default session id using the single
+/// process-wide generator shared with delegated child tasks, so top-level
+/// dispatch and delegation can never collide on
+/// `castor_session_{ms}_{pid}_{seq}_{nonce}`.
 pub fn generate_default_session_id() -> String {
-    let seq = DEFAULT_SESSION_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    format!("castor_session_{}_{}", now_epoch_ms(), seq)
+    crate::task::registry::generate_session_id()
 }
 
 /// Validate a dispatch `cwd` at dispatch time, before any worker spawn: the
@@ -284,11 +265,12 @@ pub async fn live_slots_text(
     format_slots(active, cwnd, cap.max(1))
 }
 
-/// Batch HTTP long-poll wait command for `ids` (all must finish).
+/// Batch HTTP long-poll wait command for `ids` (wakes on the first terminal
+/// task and returns `next_wait_url` for the rest).
 pub fn batch_wait_command(status_port: u16, ids: &[String]) -> String {
     let curl = if cfg!(windows) { "curl.exe" } else { "curl" };
     format!(
-        "{curl} -fsS --max-time 3600 --retry 10 --retry-delay 2 --retry-connrefused --retry-all-errors --keepalive-time 30 http://127.0.0.1:{status_port}/tasks/wait?ids={}&mode=all&timeout_s=3600",
+        "{curl} -fsS --max-time 3600 --retry 10 --retry-delay 2 --retry-connrefused --retry-all-errors --keepalive-time 30 http://127.0.0.1:{status_port}/tasks/wait?ids={}&mode=any&timeout_s=3600",
         ids.join(",")
     )
 }
@@ -344,18 +326,17 @@ fn format_task_list_with_slots(
     terminal.sort_by_key(|t| std::cmp::Reverse(recency(t)));
 
     let mut out = String::from(
-        "Status | ID | Created (UTC) | read_only | last_prompt_tokens | queue_reason\n---|---|---|---|---|---|---\n",
+        "Status | ID | Created (UTC) | last_prompt_tokens | queue_reason\n---|---|---|---|---\n",
     );
     if let Some(slots) = slots {
         out.push_str(&format!("{slots}\n"));
     }
     let push_row = |t: &crate::task::registry::TaskRecord, out: &mut String| {
         out.push_str(&format!(
-            "{} | {} | {} | {} | {} | {}\n",
+            "{} | {} | {} | {} | {}\n",
             t.status,
             t.id,
             crate::telemetry::iso_from_ms(t.created_at),
-            t.read_only,
             t.last_prompt_tokens
                 .map_or_else(|| "-".to_string(), |v| v.to_string()),
             t.queue_reason.as_deref().unwrap_or("-")
@@ -376,10 +357,6 @@ fn format_task_list_with_slots(
         ));
     }
     out
-}
-
-fn now_epoch_ms() -> u64 {
-    crate::platform::now_epoch_ms()
 }
 
 /// Valid reasoning-effort tiers for OpenAI-compatible serving engines
@@ -474,6 +451,35 @@ impl CastorMcpServer {
         crate::config::load_with(|key| std::env::var(key).ok())
     }
 
+    /// Reject the removed legacy `read_only` dispatch field explicitly instead
+    /// of silently accepting it as an unknown JSON key.
+    fn reject_legacy_coworker_fields(v: &Value) -> Result<(), String> {
+        let Some(obj) = v.as_object() else {
+            return Ok(());
+        };
+        if obj.contains_key("read_only") {
+            return Err(
+                "Error: 'read_only' is no longer supported; removal of read-only dispatch mode \
+                 means this field must be omitted."
+                    .to_string(),
+            );
+        }
+        if let Some(tasks) = obj.get("tasks").and_then(Value::as_array) {
+            for (i, item) in tasks.iter().enumerate() {
+                if item
+                    .as_object()
+                    .is_some_and(|task| task.contains_key("read_only"))
+                {
+                    return Err(format!(
+                        "Error: tasks[{i}]: 'read_only' is no longer supported; removal of \
+                         read-only dispatch mode means this field must be omitted."
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Parse and validate the `coworker` tool's JSON arguments: single-task
     /// (`prompt`/`cwd`) or batch (`tasks`, 1..=8). Normalizes batch items
     /// (cwd fallback + validation, reasoning-tier validation, timeout
@@ -482,8 +488,19 @@ impl CastorMcpServer {
         let Some(v) = args else {
             return Err("Missing arguments for coworker tool".into());
         };
+        Self::reject_legacy_coworker_fields(&v)?;
         let mut params: CoworkerParams =
             serde_json::from_value(v).map_err(|e| format!("Invalid coworker arguments: {e}"))?;
+        // A caller-supplied `session_id` names a directory under
+        // `state/sessions`; validate it with the same strict validator
+        // `create_child` uses (rejects `..`, separators, drive prefixes,
+        // NUL/control chars, whitespace, Windows reserved names, empty and
+        // over-long ids) before any dispatch shape is accepted.
+        if let Some(session_id) = &params.session_id {
+            crate::tools::delegate::validate_session_id(session_id).map_err(|reason| {
+                format!("Error: invalid 'session_id' '{session_id}': {reason}")
+            })?;
+        }
         if let Some(tasks) = &mut params.tasks {
             if tasks.is_empty() {
                 return Err(
@@ -497,9 +514,19 @@ impl CastorMcpServer {
                 ));
             }
             for (i, item) in tasks.iter_mut().enumerate() {
+                if let Some(session_id) = &item.session_id {
+                    crate::tools::delegate::validate_session_id(session_id).map_err(|reason| {
+                        format!("Error: tasks[{i}]: invalid 'session_id' '{session_id}': {reason}")
+                    })?;
+                }
                 if item.prompt.trim().is_empty() {
                     return Err(format!("Error: tasks[{i}] prompt cannot be empty."));
                 }
+                crate::task::preflight::lint_verification_contract(
+                    &item.prompt,
+                    item.test_command.as_deref(),
+                )
+                .map_err(|e| format!("Error: tasks[{i}]: {e}"))?;
                 validate_reasoning_effort(item.reasoning_effort.as_deref())
                     .map_err(|e| format!("Error: tasks[{i}]: {e}"))?;
                 if let Some(ms) = item.timeout_ms {
@@ -513,7 +540,6 @@ impl CastorMcpServer {
                 };
                 validate_cwd_dir(cwd.trim())?;
                 item.cwd = Some(cwd);
-                item.read_only = item.read_only || params.read_only;
             }
             return Ok(params);
         }
@@ -525,6 +551,11 @@ impl CastorMcpServer {
         if prompt.trim().is_empty() {
             return Err("Error: Prompt cannot be empty.".into());
         }
+        crate::task::preflight::lint_verification_contract(
+            &prompt,
+            params.test_command.as_deref(),
+        )
+        .map_err(|e| format!("Error: {e}"))?;
         let Some(cwd) = params.cwd.clone() else {
             return Err("Error: 'cwd' is required unless 'tasks' is non-empty.".to_string());
         };
@@ -535,36 +566,6 @@ impl CastorMcpServer {
             params.timeout_ms = Some(clamp_timeout_ms(ms));
         }
         Ok(params)
-    }
-
-    /// Compose the Ground-Truth Receipt for a completed task: sanitized
-    /// final text, the `## Workspace Diff` section (only when workspace
-    /// files changed), and the `## Commands Executed` ledger (only when
-    /// commands ran), shared with the HTTP long-poll wait response.
-    async fn format_receipt_text(
-        state: &StateDir,
-        params: &CoworkerParams,
-        cwd: &str,
-        session_id: &str,
-        final_text: &str,
-    ) -> String {
-        let baseline = params.baseline.clone().unwrap_or_default();
-        let diff = tokio::task::spawn_blocking({
-            let cwd = PathBuf::from(cwd);
-            move || receipt::build_workspace_diff_section(&cwd, &baseline)
-        })
-        .await
-        .unwrap_or_default();
-        let commands = tokio::task::spawn_blocking({
-            let state = state.clone();
-            let session_id = session_id.to_string();
-            let test_command = params.test_command.clone();
-            move || receipt::collect_commands(&state, &session_id, test_command.as_deref())
-        })
-        .await
-        .unwrap_or_default();
-        let commands = receipt::format_commands_section(&commands);
-        receipt::format_completion(final_text, &diff, &commands)
     }
 
     async fn handle_coworker(&self, args: Option<Value>) -> CallToolResult {
@@ -599,7 +600,6 @@ impl CastorMcpServer {
             skills: Option<Vec<String>>,
             test_command: Option<String>,
             timeout_ms: Option<u64>,
-            read_only: bool,
         }
         let rows: Vec<Row> = match &params.tasks {
             Some(tasks) => tasks
@@ -613,7 +613,6 @@ impl CastorMcpServer {
                     skills: item.skills.clone(),
                     test_command: item.test_command.clone(),
                     timeout_ms: item.timeout_ms,
-                    read_only: item.read_only,
                 })
                 .collect(),
             None => vec![Row {
@@ -625,12 +624,21 @@ impl CastorMcpServer {
                 skills: params.skills.clone(),
                 test_command: params.test_command.clone(),
                 timeout_ms: params.timeout_ms,
-                read_only: params.read_only,
             }],
         };
 
         let mut dispatched: Vec<(String, String)> = Vec::with_capacity(rows.len());
         for row in rows {
+            // Defensive re-validation at the dispatch boundary: `parse_coworker_args`
+            // already validates, but never mint a ledger directory from an
+            // unchecked user-supplied id on this path either.
+            if let Some(session_id) = &row.session_id
+                && let Err(reason) = crate::tools::delegate::validate_session_id(session_id)
+            {
+                return CallToolResult::error(vec![ContentBlock::text(format!(
+                    "Error: invalid 'session_id' '{session_id}': {reason}"
+                ))]);
+            }
             let session_id = row
                 .session_id
                 .unwrap_or_else(generate_default_session_id);
@@ -642,12 +650,31 @@ impl CastorMcpServer {
                     ))]);
                 }
             };
-            let baseline = tokio::task::spawn_blocking({
-                let cwd = PathBuf::from(&row.cwd);
-                move || receipt::Baseline::capture(&cwd)
-            })
+            let baseline = match crate::tools::delegate::capture_child_baseline(
+                std::path::Path::new(&row.cwd),
+            )
             .await
-            .unwrap_or_default();
+            {
+                Ok(b) => b,
+                Err(e) => {
+                    let msg = format!(
+                        "Failed to capture pre-dispatch baseline for task '{task_id}': {e}"
+                    );
+                    let logger = events::EventLogger::new(&state, &session_id);
+                    worker::fail_task_with_final_event(&registry, &logger, &task_id, &msg).await;
+                    return CallToolResult::error(vec![ContentBlock::text(msg)]);
+                }
+            };
+            if let Err(e) =
+                crate::tools::delegate::stamp_task_launch(&registry, &task_id, &baseline).await
+            {
+                let msg = format!(
+                    "Failed to record launch metadata for task '{task_id}': {e}"
+                );
+                let logger = events::EventLogger::new(&state, &session_id);
+                worker::fail_task_with_final_event(&registry, &logger, &task_id, &msg).await;
+                return CallToolResult::error(vec![ContentBlock::text(msg)]);
+            }
             let spec = worker::JobSpec {
                 task_id: task_id.clone(),
                 prompt: row.prompt,
@@ -658,22 +685,10 @@ impl CastorMcpServer {
                 skills: row.skills,
                 test_command: row.test_command,
                 timeout_ms: row.timeout_ms,
-                read_only: row.read_only,
                 overrides: Default::default(),
             };
             // Spawn-and-detach immediately: no blocking wait on the worker.
             let _child = worker::spawn_in_process_worker(spec, baseline.clone());
-            let pid = std::process::id();
-            let scope = crate::platform::host_scope().to_string();
-            let read_only = row.read_only;
-            let _ = registry
-                .update(&task_id, |r| {
-                    r.pid = Some(pid);
-                    r.pid_scope = Some(scope.clone());
-                    r.baseline = Some(baseline.clone());
-                    r.read_only = read_only;
-                })
-                .await;
             dispatched.push((task_id, session_id));
         }
 
@@ -777,6 +792,7 @@ impl CastorMcpServer {
                 worker::abort_all_in_process_workers();
                 // Reap any stale slots left behind by killed workers.
                 let _ = gate.reap_slots();
+                worker::refresh_telemetry_stats(&state).await;
                 CallToolResult::success(vec![ContentBlock::text(format!(
                     "Cancelled {count} active/queued task(s)."
                 ))])
@@ -847,6 +863,7 @@ impl CastorMcpServer {
                 }
                 // Reap any stale slot left behind by the killed worker.
                 let _ = gate.reap_slots();
+                worker::refresh_telemetry_stats(&state).await;
                 CallToolResult::success(vec![ContentBlock::text(format!(
                     "Task '{task_id}' cancelled."
                 ))])
@@ -1023,9 +1040,17 @@ impl CastorMcpServer {
                     )]);
                 };
                 match crate::cli::set_concurrency_live(n as u32, &loaded.config, &state).await {
-                    Ok(snapshot) => CallToolResult::success(vec![ContentBlock::text(
-                        crate::cli::render_concurrency_snapshot(&snapshot),
-                    )]),
+                    Ok(snapshot) => {
+                        // `reset_aimd` inside `set_concurrency_live` already
+                        // wakes queued waiters; wake again explicitly so a
+                        // capacity raise admits queued tasks even if that
+                        // reset path changes, instead of stranding them
+                        // until a holder releases a slot.
+                        crate::task::semaphore::wake_queued_slots();
+                        CallToolResult::success(vec![ContentBlock::text(
+                            crate::cli::render_concurrency_snapshot(&snapshot),
+                        )])
+                    }
                     Err(msg) => CallToolResult::error(vec![ContentBlock::text(msg)]),
                 }
             }
@@ -1057,31 +1082,27 @@ fn kill_task_tree_if_local(pid: Option<u32>, scope: Option<&str>) {
 
 /// Close a cancelled task's session ledger with a terminal `final` tombstone
 /// so Trace UI and `castor stats` never see a cancelled session left open.
-/// Idempotent by construction: the tombstone is appended only when the
-/// session's ledger does not already end with a `final` event, so a worker
-/// that wrote its own terminal event first is never overwritten.
+///
+/// Creates the ledger when none exists. Idempotent per task: the tombstone is
+/// appended unless the ledger already carries a `final` event for this exact
+/// `taskId` *anywhere* (full scan via the shared
+/// `worker::ledger_has_final_for_task`, not just the last event: a `final`
+/// buried under a later event must still suppress a duplicate, while a
+/// trailing `final` belonging to another task must not).
 pub(crate) fn append_cancelled_tombstone(state: &StateDir, task_id: &str, session_id: &str) {
-    let session_dir = state.sessions().join(session_id);
-    let Some(raw) = events::read_session_ledger(&session_dir) else {
-        return;
-    };
-    let last_final = raw
-        .lines()
-        .rev()
-        .filter(|line| !line.trim().is_empty())
-        .find_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .filter(|ev| ev.get("type").and_then(|t| t.as_str()) == Some("final"))
-        .is_some();
-    if last_final {
+    if let Err(reason) = crate::tools::delegate::validate_session_id(session_id) {
+        tracing::warn!(
+            task_id = %task_id,
+            session_id = %session_id,
+            "refusing to append cancelled tombstone for invalid session_id: {reason}"
+        );
         return;
     }
     let logger = events::EventLogger::new(state, session_id);
-    let _ = logger.append(serde_json::json!({
-        "type": "final",
-        "status": "cancelled",
-        "taskId": task_id,
-        "reason": "Cancelled by request",
-    }));
+    if crate::mcp::worker::ledger_has_final_for_task(&logger, task_id) {
+        return;
+    }
+    events::append_final_event(state, session_id, task_id, "cancelled", "Cancelled by request");
 }
 
 impl ServerHandler for CastorMcpServer {
@@ -1172,10 +1193,7 @@ async fn ensure_daemons_alive(state: &StateDir, config: &crate::config::Config) 
 /// the task is still running — a false "done" signal that makes callers
 /// believe the task finished early.
 pub fn wait_command(status_port: u16, task_id: &str) -> String {
-    let curl = if cfg!(windows) { "curl.exe" } else { "curl" };
-    format!(
-        "{curl} -fsS --max-time 3600 --retry 10 --retry-delay 2 --retry-connrefused --retry-all-errors --keepalive-time 30 http://127.0.0.1:{status_port}/task/{task_id}/wait?timeout_s=3600"
-    )
+    crate::tools::delegate::wait_command(status_port, task_id)
 }
 
 /// The last `tail_bytes` of a ledger's decoded bytes: the compressed form
@@ -1218,10 +1236,9 @@ async fn status_text_with_slots(
     slots: Option<&str>,
 ) -> String {
     let header = format!(
-        "[task] id={} status={} read_only={} last_prompt_tokens={} queue_reason={}",
+        "[task] id={} status={} last_prompt_tokens={} queue_reason={}",
         rec.id,
         rec.status,
-        rec.read_only,
         rec.last_prompt_tokens
             .map_or_else(|| "-".to_string(), |v| v.to_string()),
         rec.queue_reason.as_deref().unwrap_or("-")
@@ -1229,37 +1246,10 @@ async fn status_text_with_slots(
     use crate::task::registry::TaskStatus;
     match rec.status {
         TaskStatus::Completed | TaskStatus::CompletedWithSalvage => {
-            // Prefer the worker's full final report (`output`) over the short
-            // reason line so a >sync-window task never truncates its answer.
-            let body = rec
-                .output
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| rec.reason.as_deref().unwrap_or("Task completed."));
-            // Single receipt-rendering path: same baseline, diff, and
-            // command-ledger rendering as the sync completion and `wait`.
-            let baseline = rec.baseline.clone().unwrap_or_default();
-            let params = CoworkerParams {
-                prompt: Some(rec.prompt.clone()),
-                cwd: Some(rec.cwd.clone()),
-                tasks: None,
-                read_only: rec.read_only,
-                session_id: Some(rec.session_id.clone()),
-                reasoning_effort: None,
-                extensions: None,
-                skills: None,
-                test_command: None,
-                timeout_ms: None,
-                baseline: Some(baseline),
-            };
-            let text = CastorMcpServer::format_receipt_text(
-                state,
-                &params,
-                &rec.cwd,
-                &rec.session_id,
-                body,
-            )
-            .await;
+            // Single shared renderer used by worker/wait/batch: persisted
+            // receipts render verbatim (no fabricated "Task completed." when
+            // output is absent); legacy records recompute baseline/commands.
+            let text = receipt::render_task_output(state, rec).unwrap_or_default();
             let mut out = format!("{header}\n{text}");
             if let Some(slots) = slots {
                 out.push_str(&format!("\n{slots}"));
@@ -1268,6 +1258,12 @@ async fn status_text_with_slots(
         }
         TaskStatus::Failed | TaskStatus::RejectedDecomposition => {
             let mut out = format!("{header}\nReason: {}", rec.reason.as_deref().unwrap_or("Unknown failure."));
+            if let Some(output) = receipt::render_task_output(state, rec)
+                .filter(|s| !s.trim().is_empty())
+            {
+                out.push_str("\n\n");
+                out.push_str(&output);
+            }
             if let Some(slots) = slots {
                 out.push_str(&format!("\n{slots}"));
             }
@@ -1275,6 +1271,15 @@ async fn status_text_with_slots(
         }
         TaskStatus::Cancelled => {
             let mut out = header.to_string();
+            if let Some(reason) = rec.reason.as_deref().filter(|r| !r.is_empty()) {
+                out.push_str(&format!("\nReason: {reason}"));
+            }
+            if let Some(output) = receipt::render_task_output(state, rec)
+                .filter(|s| !s.trim().is_empty())
+            {
+                out.push_str("\n\n");
+                out.push_str(&output);
+            }
             if let Some(slots) = slots {
                 out.push_str(&format!("\n{slots}"));
             }
@@ -1318,6 +1323,14 @@ pub fn format_live_turn_status(
     let start_ms = rec.started_at.unwrap_or(rec.created_at);
     let elapsed_s = now_ms.saturating_sub(start_ms) / 1000;
 
+    if let Err(reason) = crate::tools::delegate::validate_session_id(&rec.session_id) {
+        tracing::warn!(
+            task_id = %rec.id,
+            session_id = %rec.session_id,
+            "refusing to read session ledger for invalid session_id: {reason}"
+        );
+        return None;
+    }
     let dir = state.sessions().join(&rec.session_id);
     let path = events::session_ledger_path(&dir)?;
     // For huge session ledgers, read only the last 64 KiB of the decoded
@@ -1449,6 +1462,8 @@ mod tests {
     #[tokio::test]
     async fn status_text_returns_full_output_for_completed_tasks() {
         let rec = crate::task::registry::TaskRecord {
+            evidence: Default::default(),
+            serving_context: None,
             id: "task_full".into(),
             status: crate::task::registry::TaskStatus::Completed,
             reason: Some("short reason".into()),
@@ -1456,16 +1471,20 @@ mod tests {
             prompt: "p".into(),
             cwd: "/tmp".into(),
             session_id: "s".into(),
+            parent_task_id: None,
+            lineage: Vec::new(),
+            depth: 0,
+            role: None,
             pid: None,
             pid_scope: None,
             heartbeat: 0,
             last_prompt_tokens: None,
             queue_reason: None,
-            read_only: false,
             created_at: 0,
             started_at: None,
             ended_at: None,
             baseline: None,
+            receipt: None,
         };
         // `status_text` only touches the record for terminal statuses; a
         // throwaway state dir is never read.
@@ -1486,6 +1505,54 @@ mod tests {
         no_output.output = None;
         let text2 = status_text_with_slots(&state, 18021, &no_output, None).await;
         assert!(text2.contains("short reason"), "got: {text2}");
+    }
+
+    #[tokio::test]
+    async fn status_text_sanitizes_failed_and_rejected_output() {
+        use crate::task::registry::TaskStatus;
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::state::StateDir::new(dir.path());
+        for status in [
+            TaskStatus::Failed,
+            TaskStatus::RejectedDecomposition,
+            TaskStatus::Cancelled,
+        ] {
+            let rec = crate::task::registry::TaskRecord {
+                evidence: Default::default(),
+                serving_context: None,
+                id: "task_sanitize".into(),
+                status,
+                reason: Some("boom".into()),
+                output: Some(
+                    "visible report\n<thinking>secret plans</thinking>\nstill visible \
+                     <reasoning>hidden</reasoning>"
+                        .into(),
+                ),
+                prompt: "p".into(),
+                cwd: dir.path().to_string_lossy().into_owned(),
+                session_id: "s".into(),
+                parent_task_id: None,
+                lineage: Vec::new(),
+                depth: 0,
+                role: None,
+                pid: None,
+                pid_scope: None,
+                heartbeat: 0,
+                last_prompt_tokens: None,
+                queue_reason: None,
+                created_at: 0,
+                started_at: None,
+                ended_at: None,
+                baseline: None,
+                receipt: None,
+            };
+            let text = status_text_with_slots(&state, 18021, &rec, None).await;
+            assert!(text.contains("visible report"), "{text}");
+            assert!(text.contains("still visible"), "{text}");
+            assert!(!text.contains("secret plans"), "{text}");
+            assert!(!text.contains("hidden"), "{text}");
+            assert!(!text.contains("<thinking>"), "{text}");
+        }
     }
 
     #[test]
@@ -1590,13 +1657,82 @@ mod tests {
             a.starts_with("castor_session_") && b.starts_with("castor_session_"),
             "ids keep the castor_session_ prefix: {a}, {b}"
         );
-        // Format: castor_session_{ms}_{seq}
+        // Format: castor_session_{ms}_{pid}_{seq}_{nonce} — the pid and
+        // nonce segments keep ids distinct across concurrent processes
+        // minting in the same millisecond with the same starting seq.
         for id in [&a, &b] {
             let parts: Vec<&str> = id.split('_').collect();
-            assert_eq!(parts.len(), 4, "unexpected id shape: {id}");
+            assert_eq!(parts.len(), 6, "unexpected id shape: {id}");
             assert!(parts[2].parse::<u64>().is_ok(), "ms slot: {id}");
-            assert!(parts[3].parse::<u64>().is_ok(), "seq slot: {id}");
+            assert_eq!(parts[3], std::process::id().to_string(), "pid slot: {id}");
+            assert!(parts[4].parse::<u64>().is_ok(), "seq slot: {id}");
+            assert_eq!(parts[5].len(), 16, "nonce slot: {id}");
+            assert!(
+                parts[5].chars().all(|c| c.is_ascii_hexdigit()),
+                "nonce slot must be hex: {id}"
+            );
+            assert!(
+                crate::tools::delegate::validate_session_id(id).is_ok(),
+                "generated id must pass the strict validator: {id}"
+            );
         }
+    }
+
+    #[test]
+    fn parse_coworker_args_rejects_unsafe_session_ids() {
+        let dir = std::env::temp_dir().to_string_lossy().into_owned();
+        let bad_ids = [
+            "",
+            ".",
+            "..",
+            "../escape",
+            "a/b",
+            "a\\b",
+            "/absolute",
+            "C:\\abs",
+            "C:drive",
+            "\\\\server\\share",
+            "bad id",
+            "bad\nid",
+            "bad\u{0}id",
+            "CON",
+            "con.txt",
+            "COM1",
+            "lpt9.log",
+            "x",
+        ];
+        // Single dispatch: every unsafe id is rejected and named.
+        for bad in bad_ids.iter().take(17) {
+            let err = CastorMcpServer::parse_coworker_args(Some(json!({
+                "prompt": "x", "cwd": dir, "session_id": bad,
+            }))).unwrap_err();
+            assert!(err.contains("session_id"), "error for '{bad}' must name session_id: {err}");
+        }
+        // Over-long single id.
+        let too_long = "x".repeat(crate::tools::delegate::MAX_SESSION_ID_BYTES + 1);
+        let err = CastorMcpServer::parse_coworker_args(Some(json!({
+            "prompt": "x", "cwd": dir, "session_id": too_long,
+        }))).unwrap_err();
+        assert!(err.contains("session_id"), "{err}");
+        // Batch item: the offending index is reported.
+        let err = CastorMcpServer::parse_coworker_args(Some(json!({
+            "cwd": dir,
+            "tasks": [{"prompt": "x"}, {"prompt": "y", "session_id": "../escape"}],
+        }))).unwrap_err();
+        assert!(err.contains("tasks[1]") && err.contains("session_id"), "{err}");
+        // Batch item with a reserved name is rejected too.
+        let err = CastorMcpServer::parse_coworker_args(Some(json!({
+            "cwd": dir,
+            "tasks": [{"prompt": "x", "session_id": "NUL"}],
+        }))).unwrap_err();
+        assert!(err.contains("tasks[0]") && err.contains("session_id"), "{err}");
+        // Valid ids still parse on both shapes.
+        assert!(CastorMcpServer::parse_coworker_args(Some(json!({
+            "prompt": "x", "cwd": dir, "session_id": "sess_ok-1.2",
+        }))).is_ok());
+        assert!(CastorMcpServer::parse_coworker_args(Some(json!({
+            "cwd": dir, "tasks": [{"prompt": "x", "session_id": "s1"}],
+        }))).is_ok());
     }
 
     #[test]
@@ -1627,6 +1763,8 @@ mod tests {
         created_at: u64,
     ) -> crate::task::registry::TaskRecord {
         crate::task::registry::TaskRecord {
+            evidence: Default::default(),
+            serving_context: None,
             id: id.into(),
             status,
             reason: None,
@@ -1634,16 +1772,20 @@ mod tests {
             prompt: "p".into(),
             cwd: "/tmp".into(),
             session_id: format!("sess_{id}"),
+            parent_task_id: None,
+            lineage: Vec::new(),
+            depth: 0,
+            role: None,
             pid: None,
             pid_scope: None,
             heartbeat: 0,
             last_prompt_tokens: None,
             queue_reason: None,
-            read_only: false,
             created_at,
             started_at: None,
             ended_at: None,
             baseline: None,
+            receipt: None,
         }
     }
 
@@ -1680,6 +1822,16 @@ mod tests {
 
         // Default window: both active tasks + the 10 newest terminal tasks.
         let out = format_task_list_with_slots(&tasks, TASK_LIST_LIMIT_DEFAULT, None);
+        // Header, separator, and rows all have exactly 5 columns.
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines[0].split(" | ").count(), 5, "{}", lines[0]);
+        assert_eq!(lines[1], "---|---|---|---|---");
+        assert_eq!(
+            lines[1].split('|').count(),
+            5,
+            "separator must have 5 columns"
+        );
+        assert_eq!(lines[2].split(" | ").count(), 5, "{}", lines[2]);
         let rows: Vec<&str> = out.lines().skip(2).take(12).collect();
         assert_eq!(rows.len(), 12, "expected 12 task rows, got: {out}");
         assert!(
@@ -1870,7 +2022,10 @@ mod tests {
         // when `tasks` is non-empty); the batch field must be present.
         let props = schema.get("properties").expect("coworker properties");
         assert!(props.get("tasks").is_some(), "coworker schema must expose `tasks`");
-        assert!(props.get("read_only").is_some(), "coworker schema must expose `read_only`");
+        assert!(
+            props.get("read_only").is_none(),
+            "coworker schema must not expose `read_only`"
+        );
         assert!(
             required.as_ref().is_none_or(|r| !r.contains(&"prompt") && !r.contains(&"cwd")),
             "prompt/cwd must be schema-optional for batch mode, got {required:?}"
@@ -1940,6 +2095,8 @@ mod tests {
         drop(f);
 
         let rec = crate::task::registry::TaskRecord {
+            evidence: Default::default(),
+            serving_context: None,
             id: "task_live_1".into(),
             status: crate::task::registry::TaskStatus::Executing,
             reason: None,
@@ -1947,16 +2104,20 @@ mod tests {
             prompt: "p".into(),
             cwd: "/tmp".into(),
             session_id: session_id.into(),
+            parent_task_id: None,
+            lineage: Vec::new(),
+            depth: 0,
+            role: None,
             pid: None,
             heartbeat: 0,
             last_prompt_tokens: None,
             queue_reason: None,
-            read_only: false,
             pid_scope: None,
             created_at: 0,
             started_at: Some(0),
             ended_at: None,
             baseline: None,
+            receipt: None,
         };
 
         let line = format_live_turn_status(&state, &rec).expect("live status line");
@@ -1975,6 +2136,8 @@ mod tests {
         // No ledger → None (omitted from the status response).
         let ghost = StateDir::new(dir.join("ghost"));
         let ghost_rec = crate::task::registry::TaskRecord {
+            evidence: Default::default(),
+            serving_context: None,
             session_id: "does_not_exist".into(),
             ..rec.clone()
         };
@@ -2113,19 +2276,17 @@ mod tests {
     }
 
     #[test]
-    fn parse_coworker_args_batch_and_read_only() {
+    fn parse_coworker_args_batch() {
         let dir = std::env::temp_dir().to_string_lossy().into_owned();
-        // Batch without top-level prompt/cwd: item cwd used, read_only inherited.
+        // Batch without top-level prompt/cwd: item cwd used, timeout clamped.
         let params = CastorMcpServer::parse_coworker_args(Some(json!({
             "tasks": [
-                {"prompt": "inspect a", "cwd": dir, "read_only": true},
+                {"prompt": "inspect a", "cwd": dir},
                 {"prompt": "inspect b", "cwd": dir, "timeout_ms": 1}
-            ],
-            "read_only": true
+            ]
         }))).expect("batch must parse");
         let tasks = params.tasks.as_ref().unwrap();
         assert_eq!(tasks.len(), 2);
-        assert!(tasks[0].read_only && tasks[1].read_only, "top-level read_only must propagate");
         assert_eq!(tasks[1].timeout_ms, Some(TIMEOUT_MS_MIN));
         // Item cwd falls back to top-level cwd.
         let params = CastorMcpServer::parse_coworker_args(Some(json!({
@@ -2149,9 +2310,122 @@ mod tests {
         assert!(err.contains("'prompt' is required"), "{err}");
         let err = CastorMcpServer::parse_coworker_args(Some(json!({"prompt": "x"}))).unwrap_err();
         assert!(err.contains("'cwd' is required"), "{err}");
-        // Single dispatch read_only defaults false and parses.
-        let params = CastorMcpServer::parse_coworker_args(Some(json!({"prompt": "x", "cwd": dir}))).unwrap();
-        assert!(!params.read_only);
+        // Single dispatch parses.
+        let params = CastorMcpServer::parse_coworker_args(Some(json!({"prompt": "x", "cwd": dir})))
+            .unwrap();
+        assert_eq!(params.prompt.as_deref(), Some("x"));
+    }
+
+    #[test]
+    fn parse_coworker_args_rejects_verification_contradiction() {
+        let dir = std::env::temp_dir().to_string_lossy().into_owned();
+        for (prompt, cmd) in [
+            ("Fix it. Do not run `cargo test`.", "cargo test"),
+            ("Fix it without running tests.", "pytest -q"),
+            ("Fix it. No tests.", "npm test"),
+            ("Fix it and do not test.", "go test ./..."),
+        ] {
+            let err = CastorMcpServer::parse_coworker_args(Some(json!({
+                "prompt": prompt,
+                "cwd": dir,
+                "test_command": cmd,
+            })))
+            .unwrap_err();
+            assert!(err.contains("contradicts"), "{err}");
+            assert!(err.contains(cmd), "error must name command: {err}");
+        }
+        // Batch item reports its index.
+        let err = CastorMcpServer::parse_coworker_args(Some(json!({
+            "tasks": [{
+                "prompt": "Fix it. Do not run tests.",
+                "cwd": dir,
+                "test_command": "pytest",
+            }]
+        })))
+        .unwrap_err();
+        assert!(err.contains("tasks[0]"), "{err}");
+        // Prompt-required command without test_command is also linted.
+        let err = CastorMcpServer::parse_coworker_args(Some(json!({
+            "prompt": "You must run `cargo test` before finishing. Do not run cargo test.",
+            "cwd": dir,
+        })))
+        .unwrap_err();
+        assert!(err.contains("contradicts"), "{err}");
+
+        // Normal prompts and an ordinary test_command remain unaffected.
+        for (prompt, cmd) in [
+            ("Fix it and run cargo test.", "cargo test"),
+            ("Do not modify docs; run `pytest -q`.", "pytest -q"),
+            ("Do not run `cargo fmt`; run `cargo test`.", "cargo test"),
+        ] {
+            CastorMcpServer::parse_coworker_args(Some(json!({
+                "prompt": prompt,
+                "cwd": dir,
+                "test_command": cmd,
+            })))
+            .expect("normal prompt must parse");
+        }
+    }
+
+    #[test]
+    fn parse_coworker_args_rejects_legacy_read_only() {
+        let dir = std::env::temp_dir().to_string_lossy().into_owned();
+        // Single dispatch: `read_only` is rejected for any value.
+        for value in [json!(true), json!(false), json!("yes")] {
+            let err = CastorMcpServer::parse_coworker_args(Some(json!({
+                "prompt": "x",
+                "cwd": dir,
+                "read_only": value,
+            })))
+            .unwrap_err();
+            assert!(err.contains("read_only"), "{err}");
+            assert!(err.contains("no longer supported"), "{err}");
+        }
+        // Batch top-level `read_only` is rejected.
+        let err = CastorMcpServer::parse_coworker_args(Some(json!({
+            "tasks": [{"prompt": "x", "cwd": dir}],
+            "read_only": true,
+        })))
+        .unwrap_err();
+        assert!(err.contains("read_only"), "{err}");
+        assert!(err.contains("no longer supported"), "{err}");
+        // Batch item `read_only` is rejected and names the offending index.
+        let err = CastorMcpServer::parse_coworker_args(Some(json!({
+            "tasks": [
+                {"prompt": "x", "cwd": dir},
+                {"prompt": "y", "cwd": dir, "read_only": true},
+            ],
+        })))
+        .unwrap_err();
+        assert!(err.contains("tasks[1]"), "{err}");
+        assert!(err.contains("read_only"), "{err}");
+        assert!(err.contains("no longer supported"), "{err}");
+
+        // All other optional parameters still parse.
+        let params = CastorMcpServer::parse_coworker_args(Some(json!({
+            "prompt": "x",
+            "cwd": dir,
+            "session_id": "sess_ok",
+            "reasoning_effort": "low",
+            "timeout_ms": 1,
+            "extensions": ["ext"],
+            "skills": ["skill"],
+            "test_command": "cargo test",
+        })))
+        .expect("valid dispatch must still parse");
+        assert_eq!(params.session_id.as_deref(), Some("sess_ok"));
+        assert_eq!(params.reasoning_effort.as_deref(), Some("low"));
+        assert_eq!(params.test_command.as_deref(), Some("cargo test"));
+        assert_eq!(params.timeout_ms, Some(TIMEOUT_MS_MIN));
+        let batch = CastorMcpServer::parse_coworker_args(Some(json!({
+            "cwd": dir,
+            "tasks": [{"prompt": "x", "session_id": "s1"}],
+        })))
+        .expect("valid batch must still parse");
+        assert_eq!(
+            batch.tasks.unwrap()[0].session_id.as_deref(),
+            Some("s1")
+        );
     }
 
     #[test]
@@ -2169,7 +2443,7 @@ mod tests {
             18021,
         );
         assert!(ack.contains("tasks=task_a:sess_a,task_b:sess_b"), "{ack}");
-        assert!(ack.contains("/tasks/wait?ids=task_a,task_b&mode=all&timeout_s=3600"), "{ack}");
+        assert!(ack.contains("/tasks/wait?ids=task_a,task_b&mode=any&timeout_s=3600"), "{ack}");
         assert!(!ack.contains("/task/task_a/wait"), "batch must use /tasks/wait only: {ack}");
         assert_eq!(batch_wait_command(9000, &["x".into(), "y".into()]).matches("/tasks/wait").count(), 1);
     }
@@ -2295,26 +2569,96 @@ mod tests {
             "repeat cancel must not duplicate: {finals:?}"
         );
 
-        // A session whose worker already wrote its own `final` keeps it.
+        // A session whose worker already wrote its own `final` for THIS task
+        // keeps it untouched.
         let logger2 = events::EventLogger::new(&state, "sess_done");
         logger2
-            .append(json!({"type": "final", "status": "completed"}))
+            .append(json!({"type": "final", "status": "completed", "taskId": "task_done"}))
             .unwrap();
         append_cancelled_tombstone(&state, "task_done", "sess_done");
         let events2 = logger2.read_all();
         assert_eq!(events2.len(), 1, "existing final must survive: {events2:?}");
         assert_eq!(events2[0]["status"], "completed");
 
-        // A session with no ledger at all is skipped without error.
-        append_cancelled_tombstone(&state, "task_ghost", "sess_ghost");
-        assert!(
-            !state
-                .sessions()
-                .join("sess_ghost")
-                .join("events.jsonl")
-                .exists()
+        // A reused session whose trailing `final` belongs to ANOTHER task must
+        // not be treated as this cancelled task's final: append one with this
+        // task's taskId.
+        let logger3 = events::EventLogger::new(&state, "sess_reused");
+        logger3
+            .append(json!({"type": "final", "status": "completed", "taskId": "task_other"}))
+            .unwrap();
+        append_cancelled_tombstone(&state, "task_reused", "sess_reused");
+        let events3 = logger3.read_all();
+        let finals3: Vec<_> = events3.iter().filter(|e| e["type"] == "final").collect();
+        assert_eq!(
+            finals3.len(),
+            2,
+            "reused session must get a final for the cancelled task: {events3:?}"
+        );
+        assert_eq!(finals3[1]["status"], "cancelled");
+        assert_eq!(finals3[1]["taskId"], "task_reused");
+        // Repeat for the same task is now a no-op.
+        append_cancelled_tombstone(&state, "task_reused", "sess_reused");
+        assert_eq!(
+            logger3
+                .read_all()
+                .iter()
+                .filter(|e| e["type"] == "final")
+                .count(),
+            2
         );
 
+        // A session with no ledger gets one created with the cancelled final.
+        append_cancelled_tombstone(&state, "task_ghost", "sess_ghost");
+        let ghost = events::EventLogger::new(&state, "sess_ghost").read_all();
+        assert_eq!(ghost.len(), 1, "tombstone must create the ledger: {ghost:?}");
+        assert_eq!(ghost[0]["type"], "final");
+        assert_eq!(ghost[0]["status"], "cancelled");
+        assert_eq!(ghost[0]["taskId"], "task_ghost");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cancel_action_refreshes_telemetry_stats_json() {
+        let _lock = crate::config::ENV_LOCK.lock().await;
+        let dir = std::env::temp_dir().join(format!(
+            "castor_cancel_stats_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = StateDir::new(&dir);
+        state.ensure().unwrap();
+        let registry = crate::task::registry::TaskRegistry::new(&state);
+        let task_id = registry
+            .create("cancel me", dir.to_str().unwrap(), "sess_cancel_stats")
+            .await
+            .unwrap();
+        let prev = std::env::var_os("CASTOR_STATE_DIR");
+        // SAFETY: ENV_LOCK serializes env mutation across the test suite.
+        unsafe { std::env::set_var("CASTOR_STATE_DIR", &dir) };
+        let server = CastorMcpServer::new(DEFAULT_TOOL_PREFIX);
+        let res = server
+            .handle_task(Some(json!({"action": "cancel", "task_id": task_id})))
+            .await;
+        match prev {
+            Some(v) => unsafe { std::env::set_var("CASTOR_STATE_DIR", v) },
+            None => unsafe { std::env::remove_var("CASTOR_STATE_DIR") },
+        }
+        assert_eq!(res.is_error, Some(false), "{res:?}");
+        let stats_path = state.root().join("telemetry/stats.json");
+        assert!(
+            stats_path.exists(),
+            "cancel must refresh telemetry/stats.json"
+        );
+        let stats: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&stats_path).unwrap()).unwrap();
+        assert_eq!(stats["total_tasks_cancelled"], 1, "{stats}");
+        assert_eq!(stats["total_tasks_completed"], 0, "{stats}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2339,6 +2683,8 @@ mod tests {
         .unwrap();
 
         let rec = crate::task::registry::TaskRecord {
+            evidence: Default::default(),
+            serving_context: None,
             id: "task_live".into(),
             status: crate::task::registry::TaskStatus::Queued,
             reason: None,
@@ -2346,16 +2692,20 @@ mod tests {
             prompt: "p".into(),
             cwd: "/tmp".into(),
             session_id: "sess_live".into(),
+            parent_task_id: None,
+            lineage: Vec::new(),
+            depth: 0,
+            role: None,
             pid: None,
             pid_scope: None,
             heartbeat: 0,
             last_prompt_tokens: None,
             queue_reason: None,
-            read_only: false,
             created_at: crate::platform::now_epoch_ms(),
             started_at: None,
             ended_at: None,
             baseline: None,
+            receipt: None,
         };
         let text = status_text_with_slots(&state, 18021, &rec, None).await;
         assert!(text.contains("status=queued"), "{text}");
@@ -2385,6 +2735,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let state = StateDir::new(&dir);
         let rec = crate::task::registry::TaskRecord {
+            evidence: Default::default(),
+            serving_context: None,
             id: "task_tail".into(),
             status: crate::task::registry::TaskStatus::Executing,
             reason: None,
@@ -2392,16 +2744,20 @@ mod tests {
             prompt: "p".into(),
             cwd: "/tmp".into(),
             session_id: "sess_tail".into(),
+            parent_task_id: None,
+            lineage: Vec::new(),
+            depth: 0,
+            role: None,
             pid: None,
             pid_scope: None,
             heartbeat: 0,
             last_prompt_tokens: None,
             queue_reason: None,
-            read_only: false,
             created_at: crate::platform::now_epoch_ms(),
             started_at: Some(crate::platform::now_epoch_ms()),
             ended_at: None,
             baseline: None,
+            receipt: None,
         };
 
         let sess = state.sessions().join("sess_tail");
@@ -2446,6 +2802,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let state = StateDir::new(&dir);
         let rec = crate::task::registry::TaskRecord {
+            evidence: Default::default(),
+            serving_context: None,
             id: "task_zst".into(),
             status: crate::task::registry::TaskStatus::Executing,
             reason: None,
@@ -2453,16 +2811,20 @@ mod tests {
             prompt: "p".into(),
             cwd: "/tmp".into(),
             session_id: "sess_zst".into(),
+            parent_task_id: None,
+            lineage: Vec::new(),
+            depth: 0,
+            role: None,
             pid: None,
             pid_scope: None,
             heartbeat: 0,
             last_prompt_tokens: None,
             queue_reason: None,
-            read_only: false,
             created_at: crate::platform::now_epoch_ms(),
             started_at: Some(crate::platform::now_epoch_ms()),
             ended_at: None,
             baseline: None,
+            receipt: None,
         };
         let sess = state.sessions().join("sess_zst");
         std::fs::create_dir_all(&sess).unwrap();
@@ -2507,6 +2869,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let state = StateDir::new(&dir);
         let rec = crate::task::registry::TaskRecord {
+            evidence: Default::default(),
+            serving_context: None,
             id: "task_zst_tail".into(),
             status: crate::task::registry::TaskStatus::Executing,
             reason: None,
@@ -2514,16 +2878,20 @@ mod tests {
             prompt: "p".into(),
             cwd: "/tmp".into(),
             session_id: "sess_zst_tail".into(),
+            parent_task_id: None,
+            lineage: Vec::new(),
+            depth: 0,
+            role: None,
             pid: None,
             pid_scope: None,
             heartbeat: 0,
             last_prompt_tokens: None,
             queue_reason: None,
-            read_only: false,
             created_at: crate::platform::now_epoch_ms(),
             started_at: Some(crate::platform::now_epoch_ms()),
             ended_at: None,
             baseline: None,
+            receipt: None,
         };
         let sess = state.sessions().join("sess_zst_tail");
         std::fs::create_dir_all(&sess).unwrap();
@@ -2576,6 +2944,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let state = StateDir::new(&dir);
         let rec = crate::task::registry::TaskRecord {
+            evidence: Default::default(),
+            serving_context: None,
             id: "task_tr".into(),
             status: crate::task::registry::TaskStatus::Executing,
             reason: None,
@@ -2583,16 +2953,20 @@ mod tests {
             prompt: "p".into(),
             cwd: "/tmp".into(),
             session_id: "sess_tr".into(),
+            parent_task_id: None,
+            lineage: Vec::new(),
+            depth: 0,
+            role: None,
             pid: None,
             pid_scope: None,
             heartbeat: 0,
             last_prompt_tokens: None,
             queue_reason: None,
-            read_only: false,
             created_at: crate::platform::now_epoch_ms(),
             started_at: Some(crate::platform::now_epoch_ms()),
             ended_at: None,
             baseline: None,
+            receipt: None,
         };
         let sess = state.sessions().join("sess_tr");
         std::fs::create_dir_all(&sess).unwrap();
@@ -2650,6 +3024,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let state = StateDir::new(&dir);
         let rec = crate::task::registry::TaskRecord {
+            evidence: Default::default(),
+            serving_context: None,
             id: "task_edge".into(),
             status: crate::task::registry::TaskStatus::Executing,
             reason: None,
@@ -2657,16 +3033,20 @@ mod tests {
             prompt: "p".into(),
             cwd: "/tmp".into(),
             session_id: "sess_edge".into(),
+            parent_task_id: None,
+            lineage: Vec::new(),
+            depth: 0,
+            role: None,
             pid: None,
             pid_scope: None,
             heartbeat: 0,
             last_prompt_tokens: None,
             queue_reason: None,
-            read_only: false,
             created_at: crate::platform::now_epoch_ms(),
             started_at: Some(crate::platform::now_epoch_ms()),
             ended_at: None,
             baseline: None,
+            receipt: None,
         };
 
         // No ledger at all → None.
@@ -2716,6 +3096,8 @@ mod tests {
         let state = StateDir::new(&dir);
 
         let base = || crate::task::registry::TaskRecord {
+            evidence: Default::default(),
+            serving_context: None,
             id: "task_shape".into(),
             status: crate::task::registry::TaskStatus::Queued,
             reason: None,
@@ -2723,16 +3105,20 @@ mod tests {
             prompt: "p".into(),
             cwd: "/tmp".into(),
             session_id: "sess_shape".into(),
+            parent_task_id: None,
+            lineage: Vec::new(),
+            depth: 0,
+            role: None,
             pid: None,
             pid_scope: None,
             heartbeat: 0,
             last_prompt_tokens: None,
             queue_reason: None,
-            read_only: false,
             created_at: crate::platform::now_epoch_ms(),
             started_at: None,
             ended_at: None,
             baseline: None,
+            receipt: None,
         };
 
         // Failed with a reason.
@@ -2760,7 +3146,7 @@ mod tests {
         let mut rec = base();
         rec.status = crate::task::registry::TaskStatus::Cancelled;
         let text = status_text_with_slots(&state, 18021, &rec, None).await;
-        assert!(text.contains("[task] id=task_shape status=cancelled") && text.contains("read_only=false"), "{text}");
+        assert!(text.contains("[task] id=task_shape status=cancelled"), "{text}");
 
         // Queued: the live block with the wait command.
         let rec = base();

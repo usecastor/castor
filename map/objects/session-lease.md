@@ -65,7 +65,7 @@ Reusing `Locks::acquire` (`src/task/session_lease.rs:3`) inherits
 ## Surfaces
 
 - `<state>/locks/session_<slug>_<hash>.lock` lockfiles.
-- Dispatch ack `session=` field (`src/mcp/mod.rs:306`).
+- Dispatch ack `session=` field (`src/mcp/mod.rs:287`).
 
 ## See
 

@@ -1,9 +1,12 @@
-//! Once-per-session engine provenance for the session event ledger.
+//! Once-per-session engine-serving context for the session event ledger.
 //!
 //! The first `session_start` of a session records which engine actually served
-//! it: the configured `base_url` / `model` / `max_context`, the OS-resolved
-//! launch command parsed down to the underlying engine binary (path, mtime,
-//! size, sha256 prefix) and its CLI flags — with secret flag values redacted.
+//! it: the active profile name, configured `base_url` / `model` / `max_context`,
+//! effective slot/concurrency capacity, reasoning-effort and DGI calibration
+//! settings, the OS-resolved launch command parsed down to the underlying
+//! engine binary (path, mtime, size, sha256 prefix) and its CLI flags, any
+//! engine-reported model/build info, and the Castor build identity. Secret
+//! flag values and command-line credentials are redacted.
 //! Remote engines without a launch command record just the connection facts;
 //! leading shell wrappers (`cmd`/`cmd.exe` `/c`|`/k`, `sh`/`bash` with
 //! optional `-c`, `powershell`/`pwsh` with `-File`) are unwrapped first, then
@@ -11,7 +14,8 @@
 //! the executable they invoke, bounded to 64 KiB of script text.
 //!
 //! Later turns and warm dispatches to the same session never re-emit: the
-//! worker checks `events.jsonl` for an existing `engine_provenance` key first.
+//! worker checks `events.jsonl` for an existing `engine_provenance` key first,
+//! and mirrors the first record onto the task record for status/wait readers.
 //!
 //! The sha256 prefix is memoized in memory by `(path, mtime, size)`: an
 //! unchanged binary is hashed once per process.
@@ -60,34 +64,123 @@ fn segment_is_secret(segment: &str) -> bool {
         .any(|m| squashed.eq_ignore_ascii_case(m))
 }
 
-/// The engine provenance record stamped on a session's first `session_start`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+/// The engine-serving context record stamped on a session's first
+/// `session_start` (and mirrored onto the task record).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct EngineProvenance {
     /// Configured engine base URL (`None` for pure-local launch configs).
+    #[serde(default)]
     pub base_url: Option<String>,
-    /// Configured model id.
+    /// Configured model id / alias on the effective config.
+    #[serde(default)]
     pub model: Option<String>,
     /// Configured max context (tokens).
+    #[serde(default)]
     pub max_context: Option<u32>,
-    /// The OS-resolved launch command exactly as configured.
+    /// The OS-resolved launch command with secret values redacted.
+    #[serde(default)]
     pub launch_command: Option<String>,
     /// The engine binary the launch command resolves to (launcher scripts are
     /// unwrapped to the executable they invoke).
+    #[serde(default)]
     pub binary_path: Option<String>,
     /// Last-modified time of `binary_path`, in whole seconds since the Unix epoch.
+    #[serde(default)]
     pub binary_mtime_secs: Option<u64>,
     /// Size of `binary_path` in bytes.
+    #[serde(default)]
     pub binary_size_bytes: Option<u64>,
     /// First 16 hex chars of the binary's SHA-256.
+    #[serde(default)]
     pub binary_sha256_prefix: Option<String>,
     /// CLI flags passed to the binary, with secret values redacted.
+    #[serde(default)]
     pub cli_flags: Vec<String>,
+    /// Name of the active configured engine profile, when selected.
+    #[serde(default)]
+    pub profile_name: Option<String>,
+    /// Effective served model id (the live engine-reported id when discovered,
+    /// else the configured model/alias).
+    #[serde(default)]
+    pub served_model: Option<String>,
+    /// Model id reported by the serving engine (`/v1/models`), when probed.
+    #[serde(default)]
+    pub engine_reported_model: Option<String>,
+    /// Engine-reported build/version string (`/version`), when published.
+    #[serde(default)]
+    pub engine_version: Option<String>,
+    /// Whether Castor manages the engine process (a launch command is set).
+    #[serde(default)]
+    pub engine_is_managed: Option<bool>,
+    /// Effective slot capacity: engine-discovered slots, else configured
+    /// profile/top-level `max_slots`.
+    #[serde(default)]
+    pub max_slots: Option<usize>,
+    /// Configured concurrency cap (`max_concurrent_tasks`).
+    #[serde(default)]
+    pub max_concurrent_tasks: Option<u32>,
+    /// Engine batch size when known (`None` when the engine/config does not report one).
+    #[serde(default)]
+    pub batch_size: Option<u64>,
+    /// Effective per-session reasoning-effort tier.
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    /// Reasoning delimiter tags configured for the session.
+    #[serde(default)]
+    pub reasoning_open_tag: Option<String>,
+    #[serde(default)]
+    pub reasoning_close_tag: Option<String>,
+    /// DGI gate settings and the selected calibration identity/margin, when
+    /// the DGI gate ran for this session.
+    #[serde(default)]
+    pub dgi_enabled: bool,
+    #[serde(default)]
+    pub dgi_reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub dgi_calibration: Option<serde_json::Value>,
+    #[serde(default)]
+    pub dgi_margin: Option<f64>,
+    /// Castor build identity: crate version, current executable path and its
+    /// SHA-256 prefix, and the compile-time build SHA when provided.
+    #[serde(default)]
+    pub castor_version: Option<String>,
+    #[serde(default)]
+    pub castor_binary_path: Option<String>,
+    #[serde(default)]
+    pub castor_binary_sha256_prefix: Option<String>,
+    #[serde(default)]
+    pub castor_build_sha: Option<String>,
+}
+
+/// Redact secret flag values inside a raw command line while preserving the
+/// original text when nothing needs redaction.
+fn redact_command_line(cmd: &str) -> String {
+    let tokens = split_command_line(cmd);
+    let redacted = redact_flags(&tokens);
+    if redacted == tokens {
+        cmd.to_string()
+    } else {
+        redacted.join(" ")
+    }
 }
 
 /// Build the provenance record from the effective configuration. Pure
 /// filesystem reads only (launcher scripts + binary metadata/hash); never
 /// spawns anything.
 pub fn engine_provenance_from_config(config: &Config) -> EngineProvenance {
+    engine_provenance_from_config_with(config, None, None, None, None)
+}
+
+/// Build the full serving-context provenance from effective configuration,
+/// an optionally discovered live engine profile, the session's effective
+/// reasoning-effort tier, and the selected DGI calibration identity/margin.
+pub fn engine_provenance_from_config_with(
+    config: &Config,
+    engine_profile: Option<&crate::engine::EngineProfile>,
+    reasoning_effort: Option<&str>,
+    dgi_calibration: Option<&serde_json::Value>,
+    dgi_margin: Option<f64>,
+) -> EngineProvenance {
     let launch_command = config.effective_launch_command().map(str::to_string);
     let mut binary_path: Option<PathBuf> = None;
     let mut cli_flags: Vec<String> = Vec::new();
@@ -124,16 +217,56 @@ pub fn engine_provenance_from_config(config: &Config) -> EngineProvenance {
         .map(binary_fingerprint)
         .unwrap_or((None, None, None));
 
+    let castor_exe = std::env::current_exe().ok();
+    let castor_binary_path = castor_exe
+        .as_deref()
+        .map(|p| p.to_string_lossy().into_owned());
+    let castor_sha = castor_exe
+        .as_deref()
+        .map(binary_fingerprint)
+        .and_then(|(_, _, sha)| sha);
+    let castor_build_sha = option_env!("CASTOR_BUILD_SHA")
+        .map(str::to_string)
+        .or_else(|| castor_sha.clone());
+
+    let configured_launch_command = launch_command.as_deref().map(redact_command_line);
+    let engine_reported_model = engine_profile.map(|p| p.model_id.clone());
+    let served_model = engine_reported_model
+        .clone()
+        .or_else(|| config.model.clone());
+    let max_context = config
+        .max_context
+        .or_else(|| engine_profile.and_then(|p| p.max_context));
+
     EngineProvenance {
         base_url: config.base_url.clone(),
         model: config.model.clone(),
-        max_context: config.max_context,
-        launch_command,
+        max_context,
+        launch_command: configured_launch_command,
         binary_path: binary_path.map(|p| p.to_string_lossy().into_owned()),
         binary_mtime_secs: mtime_secs,
         binary_size_bytes: size_bytes,
         binary_sha256_prefix: sha_prefix,
         cli_flags: redact_flags(&cli_flags),
+        profile_name: config.active_profile.clone(),
+        served_model,
+        engine_reported_model,
+        engine_version: engine_profile.and_then(|p| p.engine_version.clone()),
+        engine_is_managed: engine_profile.map(|p| p.is_managed),
+        max_slots: config.effective_max_slots(engine_profile.and_then(|p| p.max_slots)),
+        max_concurrent_tasks: Some(config.max_concurrent_tasks),
+        batch_size: None,
+        reasoning_effort: reasoning_effort.map(str::to_string),
+        reasoning_open_tag: Some(config.reasoning_open_tag.clone()),
+        reasoning_close_tag: Some(config.reasoning_close_tag.clone()),
+        dgi_enabled: config.dgi_enabled,
+        dgi_reasoning_effort: Some(config.dgi_reasoning_effort.clone()),
+        dgi_calibration: dgi_calibration.cloned(),
+        dgi_margin,
+        castor_version: Some(crate::CASTOR_VERSION.to_string()),
+        castor_binary_path,
+        castor_binary_sha256_prefix: castor_sha,
+        castor_build_sha,
     }
 }
 
@@ -1220,6 +1353,89 @@ mod tests {
         assert_eq!(prov.base_url.as_deref(), Some("http://127.0.0.1:9/v1"));
         assert_eq!(prov.model.as_deref(), Some("test-model"));
         crate::config::remove_isolated_cfg_dir(&config.state_dir);
+    }
+
+    #[test]
+    fn full_serving_context_records_profile_engine_build_calibration_and_redacts_secrets() {
+        let mut config = isolated_config();
+        config.active_profile = Some("custom-profile".to_string());
+        config.base_url = Some("http://127.0.0.1:19001/v1".to_string());
+        config.model = Some("configured-alias".to_string());
+        config.max_context = Some(65536);
+        config.max_slots = Some(4);
+        config.max_concurrent_tasks = 3;
+        config.reasoning_effort = "xhigh".to_string();
+        config.dgi_enabled = true;
+        config.dgi_reasoning_effort = "low".to_string();
+        config.launch_command = Some(
+            "C:\\engines\\engine.exe --api-key sk-secret --hf-token=hf_secret --ctx 65536"
+                .to_string(),
+        );
+
+        let profile = crate::engine::EngineProfile {
+            model_id: "actual-served-model".to_string(),
+            max_context: Some(65536),
+            engine_version: Some("9.9.9".to_string()),
+            is_managed: true,
+            max_slots: Some(6),
+            active_seqs: Some(1),
+            vram_free_gb: Some(12.0),
+            max_ctx: Some(65536),
+        };
+        let calibration = serde_json::json!({
+            "model_id": "actual-served-model",
+            "source": "calibration_record",
+            "margin": 1.25,
+        });
+
+        let prov = engine_provenance_from_config_with(
+            &config,
+            Some(&profile),
+            Some("xhigh"),
+            Some(&calibration),
+            Some(1.25),
+        );
+        assert_eq!(prov.profile_name.as_deref(), Some("custom-profile"));
+        assert_eq!(prov.model.as_deref(), Some("configured-alias"));
+        assert_eq!(prov.served_model.as_deref(), Some("actual-served-model"));
+        assert_eq!(
+            prov.engine_reported_model.as_deref(),
+            Some("actual-served-model")
+        );
+        assert_eq!(prov.engine_version.as_deref(), Some("9.9.9"));
+        assert_eq!(prov.engine_is_managed, Some(true));
+        assert_eq!(prov.max_context, Some(65536));
+        assert_eq!(prov.max_slots, Some(6), "discovered slots win over config");
+        assert_eq!(prov.max_concurrent_tasks, Some(3));
+        assert_eq!(prov.reasoning_effort.as_deref(), Some("xhigh"));
+        assert_eq!(prov.reasoning_open_tag.as_deref(), Some(concat!("<th", "ink>")));
+        assert!(prov.dgi_enabled);
+        assert_eq!(prov.dgi_reasoning_effort.as_deref(), Some("low"));
+        assert_eq!(prov.dgi_margin, Some(1.25));
+        assert_eq!(prov.dgi_calibration.as_ref(), Some(&calibration));
+        assert_eq!(prov.castor_version.as_deref(), Some(crate::CASTOR_VERSION));
+        assert_eq!(
+            prov.castor_binary_sha256_prefix.as_deref().map(str::len),
+            Some(16)
+        );
+        assert!(prov.castor_binary_path.is_some());
+        assert!(prov.castor_build_sha.is_some());
+        assert_eq!(
+            prov.cli_flags,
+            vec![
+                "--api-key".to_string(),
+                "[REDACTED]".to_string(),
+                "--hf-token=[REDACTED]".to_string(),
+                "--ctx".to_string(),
+                "65536".to_string()
+            ]
+        );
+
+        let serialized = serde_json::to_string(&prov).unwrap();
+        assert!(
+            !serialized.contains("sk-secret") && !serialized.contains("hf_secret"),
+            "secrets must never leak into serving context: {serialized}"
+        );
     }
 
     #[test]

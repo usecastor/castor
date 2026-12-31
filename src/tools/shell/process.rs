@@ -381,9 +381,15 @@ pub async fn execute(
             .and_then(|(program, args)| resolve_direct_program(&program).map(|p| (p, args))),
     };
     // The scratch tmp dir every child temp file lands in: the one sanctioned
-    // temp location (the global temp dir is never a sandbox root).
-    let scratch_tmp = cwd.join(".scratch").join("tmp");
-    let _ = std::fs::create_dir_all(&scratch_tmp);
+    // temp location (the global temp dir is never a sandbox root). Refuse a
+    // symlink/reparse `.scratch` or `.scratch/tmp` rather than writing through
+    // it.
+    let scratch_tmp = crate::scratch::safe_scratch_tmp_dir(cwd, true).ok_or_else(|| {
+        ShellError::Spawn(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            crate::scratch::unsafe_scratch_message(&cwd.join(".scratch").join("tmp")),
+        ))
+    })?;
     let mut child_env = crate::tools::sandbox::env::scrubbed_child_env(
         sandbox_cfg,
         &scratch_tmp,
@@ -454,6 +460,8 @@ pub async fn execute(
                     .arg(posix)
                     .arg("--")
                     .arg("bash")
+                    .arg("-o")
+                    .arg("pipefail")
                     .arg("-lc")
                     .arg(cmd);
                 spawn_spec = (
@@ -465,6 +473,8 @@ pub async fn execute(
                         posix.as_str().into(),
                         "--".into(),
                         "bash".into(),
+                        "-o".into(),
+                        "pipefail".into(),
                         "-lc".into(),
                         cmd.into(),
                     ],
@@ -486,10 +496,14 @@ pub async fn execute(
             }
             (None, None) => {
                 let mut c = tokio::process::Command::new(crate::platform::bash_path());
-                c.arg("-c").arg(cmd).current_dir(cwd);
+                c.arg("-o")
+                    .arg("pipefail")
+                    .arg("-c")
+                    .arg(cmd)
+                    .current_dir(cwd);
                 spawn_spec = (
                     crate::platform::bash_path().into_os_string(),
-                    vec!["-c".into(), cmd.into()],
+                    vec!["-o".into(), "pipefail".into(), "-c".into(), cmd.into()],
                     Some(cwd.to_path_buf()),
                 );
                 c
@@ -506,7 +520,11 @@ pub async fn execute(
             }
             None => {
                 let mut c = tokio::process::Command::new(crate::platform::bash_path());
-                c.arg("-c").arg(cmd).current_dir(cwd);
+                c.arg("-o")
+                    .arg("pipefail")
+                    .arg("-c")
+                    .arg(cmd)
+                    .current_dir(cwd);
                 c
             }
         };
@@ -992,5 +1010,44 @@ mod tests {
             "stdout: {}",
             out.stdout
         );
+    }
+
+    #[tokio::test]
+    async fn shell_refuses_linked_scratch_components() {
+        for link_tmp in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let ws = tmp.path().join("ws");
+            let target = tmp.path().join("target");
+            std::fs::create_dir_all(&ws).unwrap();
+            if link_tmp {
+                std::fs::create_dir_all(ws.join(".scratch")).unwrap();
+            }
+            std::fs::create_dir_all(&target).unwrap();
+            let link = if link_tmp {
+                ws.join(".scratch").join("tmp")
+            } else {
+                ws.join(".scratch")
+            };
+            crate::scratch::require_dir_link(&link, &target);
+
+            let err = super::super::process::execute(
+                "echo must-not-run",
+                &ws,
+                std::time::Duration::from_secs(5),
+                false,
+                &super::super::jobs::BackgroundJobRegistry::new(),
+                &crate::config::SandboxConfig::default(),
+            )
+            .await
+            .expect_err("a linked scratch component must be refused");
+            assert!(
+                err.to_string().contains("refusing"),
+                "refusal must be explicit: {err}"
+            );
+            assert!(
+                std::fs::read_dir(&target).unwrap().next().is_none(),
+                "shell must not create/write through a linked scratch component"
+            );
+        }
     }
 }

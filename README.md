@@ -51,7 +51,7 @@ Prefer no client? Run a task headless:
 ```bash
 export CASTOR_BASE_URL="http://127.0.0.1:11434/v1"   # any OpenAI-compatible endpoint
 export CASTOR_MODEL="your-served-model-id"
-castor run "Refactor the auth middleware to JWT and verify with cargo test"
+castor run "Refactor the auth middleware to JWT" --test-command "cargo test"
 ```
 
 The same settings can live in `~/.castor/config.json`:
@@ -68,7 +68,7 @@ Once registered, check in with `castor stats` for the telemetry card or `castor 
 ## How it works
 
 ```
-Cloud model (plan / review)  <->  3 MCP tools  <->  Local 10-tool sandboxed coworker  <->  OpenAI-compatible engine
+Cloud model (plan / review)  <->  3 MCP tools  <->  Local 11-tool sandboxed coworker  <->  OpenAI-compatible engine
 ```
 
 Castor exposes exactly three tools over stdio:
@@ -85,7 +85,7 @@ OpenAI-compatible engine. Discover profiles with `profiles` / `status`;
 never assume a profile, model, or engine name. The CLI mirrors these
 surfaces: `server`, `tasks`, `concurrency`, and `doctor`.
 
-The coworker is a ten-tool agent under OS-native confinement:
+The coworker is an eleven-tool agent under OS-native confinement:
 
 | Tool | Purpose |
 |---|---|
@@ -98,6 +98,7 @@ The coworker is a ten-tool agent under OS-native confinement:
 | `job` | List, read, wait on, and kill background jobs. |
 | `web` | Fetch URLs as clean Markdown, or search the web. |
 | `execute` | Sandboxed Python REPL that can compose the other tools. |
+| `delegate` | Spawn a bounded child Castor task (`implementer` or `tester`) in this workspace; non-blocking, returns task/session ids and an HTTP wait URL. |
 | `finish` | Return the grounded completion report for the slice. |
 
 Writes from `write_file` and `edit_file` pass an AST syntax gate before they reach disk. Sessions are persistent and KV-warm: the coworker reuses one named session across the slices of a task so the engine's prefix cache stays hot, and rotates when moving between repositories. Any OpenAI-compatible engine works: Seppia, llama.cpp, llamAmpere, vLLM, SGLang, LM Studio, Ollama, Strata.
@@ -107,7 +108,7 @@ Writes from `write_file` and `edit_file` pass an AST syntax gate before they rea
 | Command | Purpose |
 |---|---|
 | `castor mcp` | stdio MCP server (default when no subcommand is given) |
-| `castor run "<task>"` | one headless agent task; prints the result |
+| `castor run "<task>" [--test-command <cmd>]` | one headless agent task; prints the result. `--test-command` sets the required verification command enforced by the post-edit latch and recorded in task evidence |
 | `castor status` | status / long-poll HTTP server (singleton) |
 | `castor wait <task-id>` | long-poll a background task to completion |
 | `castor trace` | interactive trace viewer on port 18022 |

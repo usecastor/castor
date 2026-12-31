@@ -1,6 +1,7 @@
 //! OpenAI-compatible chat client: streaming SSE and non-streaming.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -1380,13 +1381,23 @@ static RE_TOOL_CALL: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r"(?s)<tool_call>(.*?)</tool_call>").expect("valid tool_call regex")
 });
 static RE_FUNC: LazyLock<regex::Regex> = LazyLock::new(|| {
-    regex::Regex::new(r"(?s)<function=([a-zA-Z0-9_\-]+)>(.*?)</function>")
+    regex::Regex::new(r"(?s)<function=([a-zA-Z0-9_\-\.]+)>(.*?)</function>")
         .expect("valid function regex")
 });
 static RE_PARAM: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r"(?s)<parameter=([a-zA-Z0-9_\-]+)>(.*?)</parameter>")
         .expect("valid parameter regex")
 });
+
+/// Process-wide sequence for synthesized fallback tool-call ids. A
+/// per-response counter (`call_fallback_0`, ...) collides across turns once
+/// history carries several responses, breaking tool_call_id pairing.
+static FALLBACK_TOOL_CALL_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn next_fallback_tool_call_id() -> String {
+    let seq = FALLBACK_TOOL_CALL_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("call_fallback_{seq}")
+}
 
 fn extract_fallback_tool_calls(raw_content: &str) -> (String, Vec<ToolCall>) {
     let mut tool_calls = Vec::new();
@@ -1479,8 +1490,8 @@ fn extract_fallback_tool_calls(raw_content: &str) -> (String, Vec<ToolCall>) {
 
             let index = tool_calls.len();
             tool_calls.push(ToolCall {
-                id: format!("call_fallback_{index}"),
-                name: func_name.to_string(),
+                id: next_fallback_tool_call_id(),
+                name: crate::tools::canonicalize_tool_name(func_name),
                 arguments: args_str,
                 index,
             });
@@ -1514,8 +1525,8 @@ fn extract_fallback_tool_calls(raw_content: &str) -> (String, Vec<ToolCall>) {
 
                 let index = tool_calls.len();
                 tool_calls.push(ToolCall {
-                    id: format!("call_fallback_{index}"),
-                    name: name.to_string(),
+                    id: next_fallback_tool_call_id(),
+                    name: crate::tools::canonicalize_tool_name(name),
                     arguments: args_str,
                     index,
                 });
@@ -1570,6 +1581,13 @@ fn assemble(
                 finish_reason = Some("tool_calls".to_string());
             }
         }
+    }
+
+    // Canonicalize every tool name at the parse boundary so prefix/duplicate
+    // spellings (`bash.bash_command`, `ns.bash`) route identically to the
+    // bare builtin in telemetry, validation, loop detection, and dispatch.
+    for tc in tool_calls.values_mut() {
+        tc.name = crate::tools::canonicalize_tool_name(&tc.name);
     }
 
     let total = t0.elapsed();
@@ -2452,6 +2470,31 @@ data: [DONE]
     }
 
     #[test]
+    fn test_extract_fallback_canonicalizes_dotted_tool_names() {
+        let raw = "<tool_call>\n<function=bash.bash_command>\n<parameter=command>\necho hi\n</parameter>\n</function>\n</tool_call>";
+        let (_, tcs) = extract_fallback_tool_calls(raw);
+        assert_eq!(tcs.len(), 1);
+        assert_eq!(tcs[0].name, "bash");
+    }
+
+    #[test]
+    fn test_extract_fallback_ids_are_unique_across_responses() {
+        let raw = "<tool_call>\n<function=read_file>\n<parameter=path>a</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=read_file>\n<parameter=path>b</parameter>\n</function>\n</tool_call>";
+        let (_, first) = extract_fallback_tool_calls(raw);
+        let (_, second) = extract_fallback_tool_calls(raw);
+        let ids: BTreeSet<String> = first
+            .iter()
+            .chain(second.iter())
+            .map(|tc| tc.id.clone())
+            .collect();
+        assert_eq!(
+            ids.len(),
+            4,
+            "four fallback calls across two responses must have four distinct ids: {ids:?}"
+        );
+    }
+
+    #[test]
     fn test_assemble_populates_fallback_tool_calls() {
         let raw = "<tool_call>\n<function=bash>\n<parameter=command>\necho 1\n</parameter>\n</function>\n</tool_call>";
         let completion = assemble(
@@ -2665,10 +2708,12 @@ data: [DONE]
             boot_timeout_secs: 10,
             dgi_enabled: true,
             dgi_reject_margin: 1.5,
+            dgi_reject_margin_explicit: true,
             dgi_bypass_warm_session: true,
             dgi_reasoning_effort: "low".to_string(),
             dgi_timeout_secs: 30,
             dgi_fail_open: false,
+            dgi_require_calibration: false,
             reasoning_open_tag: concat!("<th", "ink>").into(),
             reasoning_close_tag: concat!("</th", "ink>").into(),
             turn_timeout_secs: 0,
@@ -2740,10 +2785,12 @@ data: [DONE]
             boot_timeout_secs: 10,
             dgi_enabled: true,
             dgi_reject_margin: 1.5,
+            dgi_reject_margin_explicit: true,
             dgi_bypass_warm_session: true,
             dgi_reasoning_effort: "low".to_string(),
             dgi_timeout_secs: 30,
             dgi_fail_open: false,
+            dgi_require_calibration: false,
             reasoning_open_tag: concat!("<th", "ink>").into(),
             reasoning_close_tag: concat!("</th", "ink>").into(),
             turn_timeout_secs: 0,
@@ -2820,10 +2867,12 @@ data: [DONE]
             boot_timeout_secs: 10,
             dgi_enabled: true,
             dgi_reject_margin: 1.5,
+            dgi_reject_margin_explicit: true,
             dgi_bypass_warm_session: true,
             dgi_reasoning_effort: "low".to_string(),
             dgi_timeout_secs: 30,
             dgi_fail_open: false,
+            dgi_require_calibration: false,
             reasoning_open_tag: concat!("<th", "ink>").into(),
             reasoning_close_tag: concat!("</th", "ink>").into(),
             turn_timeout_secs: 0,
@@ -2924,10 +2973,12 @@ data: [DONE]
             boot_timeout_secs: 10,
             dgi_enabled: true,
             dgi_reject_margin: 1.5,
+            dgi_reject_margin_explicit: true,
             dgi_bypass_warm_session: true,
             dgi_reasoning_effort: "low".to_string(),
             dgi_timeout_secs: 30,
             dgi_fail_open: false,
+            dgi_require_calibration: false,
             reasoning_open_tag: concat!("<th", "ink>").into(),
             reasoning_close_tag: concat!("</th", "ink>").into(),
             turn_timeout_secs: 0,

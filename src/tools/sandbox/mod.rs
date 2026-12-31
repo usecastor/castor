@@ -83,7 +83,7 @@ pub enum SandboxError {
 ///      policy only blocks *destructive* commands, not path reads, so the
 ///      bypass would actually succeed).
 ///   3. Give the *correct* action: stop, and surface the constraint in the
-///      final report to the cloud peer / operator, with the exact target and the
+///      final report to the caller or operator, with the exact target and the
 ///      root/permission that would unblock it.
 ///
 /// Kept as a single source of truth so every sandbox denial carries identical
@@ -97,7 +97,7 @@ This refusal is a binding sandbox policy decision, not a transient failure. \
 Do NOT attempt to bypass it with `bash` (or `cat`/`cp`/`mv`/`tee`), alternative paths, \
 or any other tool. \
 If this file or resource is essential to the task, stop and report the constraint \
-in your final report to the cloud peer / operator, naming the exact target and the \
+in your final report to the caller or operator, naming the exact target and the \
 allowed root or permission that would unblock it.";
 
 // ---------------------------------------------------------------------------
@@ -296,8 +296,8 @@ impl SandboxPolicy {
             }
         }
         let mut read_roots = vec![ws];
-        // The state dir anchors the runner's spill scratch; `strict` runs
-        // without it entirely.
+        // The state dir is readable for session/ledger inspection; `strict`
+        // runs without it entirely.
         if let (Some(sd), false) = (state_dir, cfg.level == crate::config::SandboxLevel::Strict) {
             read_roots.push(path::canonical_or_self(sd));
         }
@@ -326,9 +326,11 @@ impl SandboxPolicy {
 
     /// The per-workspace temp dir tool and child processes write through
     /// (`<workspace>/.scratch/tmp`): the only sanctioned temp location, so a
-    /// child can never stage files in the shared system temp dir.
-    pub fn scratch_tmp_dir(&self) -> PathBuf {
-        self.workspace.join(".scratch").join("tmp")
+    /// child can never stage files in the shared system temp dir. `None` when
+    /// `.scratch` or `.scratch/tmp` is a symlink/reparse point or not a
+    /// directory (see [`crate::scratch::safe_scratch_tmp_dir`]).
+    pub fn scratch_tmp_dir(&self) -> Option<PathBuf> {
+        crate::scratch::safe_scratch_tmp_dir(&self.workspace, false)
     }
 
     /// The sandbox knobs this policy enforces.
@@ -368,7 +370,10 @@ impl SandboxPolicy {
     /// confinement grants the workspace-write capability SID on exactly
     /// these directories.
     pub fn child_write_roots(&self) -> Vec<PathBuf> {
-        let mut roots = vec![self.workspace.clone(), self.scratch_tmp_dir()];
+        let mut roots = vec![self.workspace.clone()];
+        if let Some(tmp) = self.scratch_tmp_dir() {
+            roots.push(tmp);
+        }
         for p in &self.cfg.extra_write_paths {
             let candidate = PathBuf::from(p);
             if candidate.exists() {

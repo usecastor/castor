@@ -200,6 +200,11 @@ pub struct RunArgs {
     /// tier, `high`; `none` sends no override)
     #[arg(long, value_parser = ["none", "low", "medium", "high", "xhigh"])]
     pub reasoning_effort: Option<String>,
+    /// Required verification command for the run: injected into the worker's
+    /// prompt, enforced by the post-edit verification latch, and recorded in
+    /// the task evidence
+    #[arg(long)]
+    pub test_command: Option<String>,
     /// Wall-clock timeout for the whole run, in seconds
     #[arg(long)]
     pub timeout_secs: Option<u64>,
@@ -489,18 +494,10 @@ impl CancelOnExit {
         out
     }
 
-    /// Idempotent: cancel only while the record is still non-terminal.
+    /// Idempotent: cancel the run's task and any still-active or queued
+    /// descendants while they are non-terminal.
     async fn settle(&self, reason: &'static str) {
-        let registry = task::registry::TaskRegistry::new(&self.state);
-        let Some(rec) = registry.get(&self.task_id).await else {
-            return;
-        };
-        if rec.status.is_terminal() {
-            return;
-        }
-        let _ = registry
-            .cancel(&self.task_id, Some(reason.to_string()))
-            .await;
+        cancel_run_lineage(&self.state, &self.task_id, reason).await;
     }
 }
 
@@ -520,24 +517,114 @@ impl Drop for CancelOnExit {
             else {
                 return;
             };
-            rt.block_on(async move {
-                let registry = task::registry::TaskRegistry::new(&state);
-                if registry
-                    .get(&task_id)
-                    .await
-                    .is_some_and(|r| !r.status.is_terminal())
-                {
-                    let _ = registry
-                        .cancel(
-                            &task_id,
-                            Some("client exited before the task finished".into()),
-                        )
-                        .await;
-                }
-            });
+            rt.block_on(cancel_run_lineage(
+                &state,
+                &task_id,
+                "client exited before the task finished",
+            ));
         })
         .join()
         .ok();
+    }
+}
+
+/// Poll cadence while draining a run's descendant lineage.
+#[cfg(feature = "mcp")]
+const DESCENDANT_POLL_MS: u64 = 25;
+
+/// How long a terminal descendant without its own `final` event is given to
+/// let its worker's terminal writer land before the CLI closes the ledger.
+#[cfg(feature = "mcp")]
+const FINAL_EVENT_SETTLE_MS: u64 = 250;
+
+/// Whether the descendant's session ledger already carries a `final` event
+/// tagging its exact task id.
+#[cfg(feature = "mcp")]
+fn has_final_event(state: &state::StateDir, rec: &task::registry::TaskRecord) -> bool {
+    runner::events::EventLogger::new(state, &rec.session_id)
+        .read_all()
+        .iter()
+        .any(|ev| {
+            ev.get("type").and_then(serde_json::Value::as_str) == Some("final")
+                && ev.get("taskId").and_then(serde_json::Value::as_str) == Some(rec.id.as_str())
+        })
+}
+
+/// Append the terminal `final` event for a record that already reached a
+/// terminal state.
+#[cfg(feature = "mcp")]
+fn append_terminal_event(state: &state::StateDir, rec: &task::registry::TaskRecord) {
+    runner::events::append_final_event(
+        state,
+        &rec.session_id,
+        &rec.id,
+        &rec.status.to_string(),
+        rec.reason.as_deref().unwrap_or(""),
+    );
+}
+
+/// Wait until every descendant of `root_task_id` (any depth, including queued
+/// and newly spawned) is terminal and has its `taskId`-bearing `final` event.
+/// In-process workers share this process's Tokio runtime and the same
+/// `TaskGate`, so a child queued behind the parent's slot proceeds as soon as
+/// the parent releases it; the CLI must stay alive until the lineage settles.
+#[cfg(feature = "mcp")]
+async fn drain_run_descendants(state: &state::StateDir, root_task_id: &str) {
+    let registry = task::registry::TaskRegistry::new(state);
+    loop {
+        let descendants = registry.descendants_of(root_task_id).await;
+        if descendants.iter().any(|r| !r.status.is_terminal()) {
+            tokio::time::sleep(std::time::Duration::from_millis(DESCENDANT_POLL_MS)).await;
+            continue;
+        }
+        let mut waiting_on_final = false;
+        for rec in &descendants {
+            if has_final_event(state, rec) {
+                continue;
+            }
+            let settled = rec
+                .ended_at
+                .is_none_or(|at| now_epoch_ms().saturating_sub(at) >= FINAL_EVENT_SETTLE_MS);
+            if settled {
+                append_terminal_event(state, rec);
+            } else {
+                waiting_on_final = true;
+            }
+        }
+        if !waiting_on_final {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(DESCENDANT_POLL_MS)).await;
+    }
+}
+
+/// Transition `root_task_id` and every still-active or queued descendant to a
+/// terminal state with a `taskId`-bearing final ledger event, aborting any
+/// in-process worker. Used by the CLI's Ctrl+C and abnormal-exit paths so no
+/// orphaned task or open session ledger survives process shutdown.
+#[cfg(feature = "mcp")]
+async fn cancel_run_lineage(state: &state::StateDir, root_task_id: &str, reason: &str) {
+    let registry = task::registry::TaskRegistry::new(state);
+    loop {
+        let mut pending = registry.descendants_of(root_task_id).await;
+        if let Some(root) = registry.get(root_task_id).await {
+            pending.push(root);
+        }
+        pending.retain(|rec| !rec.status.is_terminal());
+        if pending.is_empty() {
+            return;
+        }
+        for rec in pending {
+            // Cancel the record before aborting the worker so its drop guard
+            // sees a terminal state and never resurrects or double-transitions it.
+            let outcome = registry.cancel(&rec.id, Some(reason.to_string())).await;
+            mcp::worker::abort_in_process_worker(&rec.id);
+            if let Ok(terminal) = outcome
+                && !has_final_event(state, &terminal)
+            {
+                append_terminal_event(state, &terminal);
+            }
+        }
     }
 }
 
@@ -549,6 +636,8 @@ async fn build_run_spec(args: &RunArgs) -> Result<(state::StateDir, mcp::worker:
     if prompt.trim().is_empty() {
         return Err("the prompt is empty".to_string());
     }
+    crate::task::preflight::lint_verification_contract(&prompt, args.test_command.as_deref())
+        .map_err(|e| format!("prompt preflight: {e}"))?;
     let cwd = match &args.cwd {
         Some(c) => crate::platform::to_host_path(c),
         None => std::env::current_dir().map_err(|e| format!("current dir: {e}"))?,
@@ -571,12 +660,18 @@ async fn build_run_spec(args: &RunArgs) -> Result<(state::StateDir, mcp::worker:
     state
         .ensure()
         .map_err(|e| format!("state dir {}: {e}", state.root().display()))?;
-    let session_id = format!("castor_session_{}", crate::platform::now_epoch_ms());
     let registry = task::registry::TaskRegistry::new(&state);
-    let task_id = registry
+    let session_id = registry.allocate_session_id().await;
+    let task_id = match registry
         .create(&prompt, cwd.display().to_string(), &session_id)
         .await
-        .map_err(|e| format!("task registration: {e}"))?;
+    {
+        Ok(id) => id,
+        Err(e) => {
+            let _ = std::fs::remove_dir(state.sessions().join(&session_id));
+            return Err(format!("task registration: {e}"));
+        }
+    };
     let overrides = mcp::worker::ConfigOverrides {
         model: args.model.clone(),
         base_url: args.base_url.clone(),
@@ -593,9 +688,8 @@ async fn build_run_spec(args: &RunArgs) -> Result<(state::StateDir, mcp::worker:
         reasoning_effort: args.reasoning_effort.clone(),
         extensions: None,
         skills: None,
-        test_command: None,
+        test_command: args.test_command.clone(),
         timeout_ms: args.timeout_secs.map(|s| s.saturating_mul(1000)),
-        read_only: false,
         overrides,
     };
     Ok((state, spec))
@@ -626,7 +720,13 @@ fn ledger_summary(
     let mut tool_errors = 0u64;
     let mut final_status: Option<String> = None;
     let mut final_text = String::new();
-    for event in logger.read_all() {
+    let events = logger.read_all();
+    let evidence = if rec.evidence.is_empty() {
+        crate::task::verification::derive_verification_from_events(&events, None)
+    } else {
+        rec.evidence.clone()
+    };
+    for event in &events {
         match event.get("type").and_then(serde_json::Value::as_str) {
             Some("dispatch") => {
                 turns += 1;
@@ -681,10 +781,7 @@ fn ledger_summary(
         | task::registry::TaskStatus::CompletedWithSalvage => 0,
         _ => 1,
     };
-    let output = match &rec.output {
-        Some(o) if !o.is_empty() => o.clone(),
-        _ => final_text,
-    };
+    let output = crate::mcp::receipt::render_cli_output(rec, &final_text);
     let error = match &rec.status {
         task::registry::TaskStatus::Completed
         | task::registry::TaskStatus::CompletedWithSalvage => rec.reason.clone(),
@@ -695,7 +792,7 @@ fn ledger_summary(
                 .unwrap_or_else(|| format!("task ended with status {}", rec.status)),
         ),
     };
-    serde_json::json!({
+    let mut summary = serde_json::json!({
         "session_id": session_id,
         "task_id": task_id,
         "status": rec.status.to_string(),
@@ -713,7 +810,20 @@ fn ledger_summary(
         "tool_errors": tool_errors,
         "exit_code": exit_code,
         "final_status": final_status,
-    })
+    });
+    evidence.insert_into(&mut summary);
+    summary
+}
+
+/// Capture the pre-dispatch workspace baseline for a CLI run. Never fails:
+/// non-git and missing directories yield the empty baseline so the receipt
+/// skips git cleanly.
+#[cfg(feature = "mcp")]
+async fn capture_run_baseline(cwd: &std::path::Path) -> mcp::receipt::Baseline {
+    let cwd = cwd.to_path_buf();
+    tokio::task::spawn_blocking(move || mcp::receipt::Baseline::capture(&cwd))
+        .await
+        .unwrap_or_default()
 }
 
 /// Execute one headless `castor run` dispatch and print the result. Returns
@@ -731,26 +841,66 @@ async fn run_headless(args: &RunArgs) -> Result<i32, Box<dyn std::error::Error>>
 }
 
 #[cfg(feature = "mcp")]
-async fn run_headless_mcp(args: &RunArgs) -> Result<i32, Box<dyn std::error::Error>> {
-    // `--ephemeral`: pin `CASTOR_STATE_DIR` to a throwaway temp dir for the
-    // whole dispatch. Every state-derived path (task registry, session ledger,
-    // `TaskGate` slot files) then lands inside it, so the run never contends
-    // with a host daemon's gate and leaves nothing behind when the guard drops.
-    let ephemeral = args.ephemeral.then(EphemeralState::new).transpose()?;
-    if let Some(e) = &ephemeral {
-        eprintln!("castor: ephemeral state dir {}", e.path().display());
+struct HeadlessOutcome {
+    exit_code: i32,
+    result: Result<String, String>,
+    summary: Option<serde_json::Value>,
+    task_id: String,
+}
+
+/// Run the parent dispatch, then wait for its whole descendant lineage to
+/// reach terminal. Ctrl+C at either phase cancels the lineage and returns a
+/// non-zero interrupted outcome instead of orphaning queued children.
+#[cfg(feature = "mcp")]
+async fn run_parent_and_drain(
+    state: &state::StateDir,
+    spec: &mcp::worker::JobSpec,
+    baseline: &mcp::receipt::Baseline,
+) -> (Result<String, String>, bool) {
+    let ctrl_c = tokio::signal::ctrl_c();
+    tokio::pin!(ctrl_c);
+    let parent = mcp::worker::run_job(spec, baseline);
+    tokio::pin!(parent);
+    let mut interrupted = false;
+    let parent_result = tokio::select! {
+        res = &mut parent => res,
+        _ = &mut ctrl_c => {
+            interrupted = true;
+            cancel_run_lineage(state, &spec.task_id, "Interrupted by Ctrl+C").await;
+            Err("interrupted by Ctrl+C".to_string())
+        }
+    };
+    if !interrupted {
+        let drain = drain_run_descendants(state, &spec.task_id);
+        tokio::pin!(drain);
+        tokio::select! {
+            _ = &mut drain => {}
+            _ = &mut ctrl_c => {
+                interrupted = true;
+                cancel_run_lineage(state, &spec.task_id, "Interrupted by Ctrl+C").await;
+            }
+        }
     }
+    (parent_result, interrupted)
+}
+
+#[cfg(feature = "mcp")]
+async fn execute_headless_run(
+    args: &RunArgs,
+) -> Result<HeadlessOutcome, Box<dyn std::error::Error>> {
     let (state, spec) = build_run_spec(args).await?;
     let session_id = spec.session_id.clone();
     let task_id = spec.task_id.clone();
     let started = std::time::Instant::now();
+    let baseline = capture_run_baseline(std::path::Path::new(&spec.cwd)).await;
     // A killed or panicked run must not leave a `queued`/`executing` ghost:
-    // the guard cancels the record if the dispatch never reached a terminal
-    // state.
-    let result = CancelOnExit::guard_and_run(&state, &task_id, "client run aborted", || async {
-        mcp::worker::run_job(&spec, &mcp::receipt::Baseline::default()).await
-    })
-    .await;
+    // the guard cancels the record (and any descendants) if the dispatch never
+    // reached a terminal state.
+    let (result, interrupted) =
+        CancelOnExit::guard_and_run(&state, &task_id, "client run aborted", || async {
+            run_parent_and_drain(&state, &spec, &baseline).await
+        })
+        .await;
     let wall_ms = started.elapsed().as_millis() as u64;
     let registry = task::registry::TaskRegistry::new(&state);
     let rec = registry.get(&task_id).await;
@@ -763,29 +913,17 @@ async fn run_headless_mcp(args: &RunArgs) -> Result<i32, Box<dyn std::error::Err
         .and_then(|e| e.get("total_boot_ms").and_then(serde_json::Value::as_u64));
     let succeeded = result.is_ok();
     let runner_error = result.as_ref().err().map(|e| e.to_string());
-    match (&args.format[..], &result) {
-        ("json", _) => {
-            let rec = rec
-                .as_ref()
-                .ok_or_else(|| format!("task record '{task_id}' vanished"))?;
-            let summary = ledger_summary(
-                &logger,
-                rec,
-                &session_id,
-                &task_id,
-                wall_ms,
-                boot_ms,
-                runner_error.as_deref(),
-            );
-            println!("{}", serde_json::to_string(&summary)?);
-        }
-        (_, Ok(text)) => println!("{text}"),
-        (_, Err(_)) => {
-            if let Some(msg) = &runner_error {
-                eprintln!("castor: {msg}");
-            }
-        }
-    }
+    let summary = rec.as_ref().map(|rec| {
+        ledger_summary(
+            &logger,
+            rec,
+            &session_id,
+            &task_id,
+            wall_ms,
+            boot_ms,
+            runner_error.as_deref(),
+        )
+    });
     let ok = succeeded
         && rec.as_ref().is_some_and(|r| {
             matches!(
@@ -794,7 +932,36 @@ async fn run_headless_mcp(args: &RunArgs) -> Result<i32, Box<dyn std::error::Err
                     | task::registry::TaskStatus::CompletedWithSalvage
             )
         });
-    Ok(i32::from(!ok))
+    Ok(HeadlessOutcome {
+        exit_code: if interrupted { 130 } else { i32::from(!ok) },
+        result,
+        summary,
+        task_id,
+    })
+}
+
+#[cfg(feature = "mcp")]
+async fn run_headless_mcp(args: &RunArgs) -> Result<i32, Box<dyn std::error::Error>> {
+    // `--ephemeral`: pin `CASTOR_STATE_DIR` to a throwaway temp dir for the
+    // whole dispatch. Every state-derived path (task registry, session ledger,
+    // `TaskGate` slot files) then lands inside it, so the run never contends
+    // with a host daemon's gate and leaves nothing behind when the guard drops.
+    let ephemeral = args.ephemeral.then(EphemeralState::new).transpose()?;
+    if let Some(e) = &ephemeral {
+        eprintln!("castor: ephemeral state dir {}", e.path().display());
+    }
+    let outcome = execute_headless_run(args).await?;
+    match (&args.format[..], &outcome.result) {
+        ("json", _) => {
+            let summary = outcome
+                .summary
+                .ok_or_else(|| format!("task record '{}' vanished", outcome.task_id))?;
+            println!("{}", serde_json::to_string(&summary)?);
+        }
+        (_, Ok(text)) => println!("{text}"),
+        (_, Err(msg)) => eprintln!("castor: {msg}"),
+    }
+    Ok(outcome.exit_code)
 }
 
 /// Default listen port of the `castor trace` visualizer web server.
@@ -2413,6 +2580,8 @@ mod tests {
             "--no-dgi",
             "--reasoning-effort",
             "high",
+            "--test-command",
+            "cargo test --lib",
             "--timeout-secs",
             "120",
             "--sandbox",
@@ -2431,6 +2600,7 @@ mod tests {
         assert_eq!(args.api_key.as_deref(), Some("k"));
         assert!(args.no_dgi);
         assert_eq!(args.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(args.test_command.as_deref(), Some("cargo test --lib"));
         assert_eq!(args.timeout_secs, Some(120));
         assert_eq!(args.sandbox.as_deref(), Some("strict"));
         assert_eq!(args.format, "json");
@@ -2449,6 +2619,7 @@ mod tests {
         // No `--reasoning-effort` flag: the run inherits the configured
         // session tier (default `high`) instead of pinning a CLI value.
         assert_eq!(args.reasoning_effort, None);
+        assert_eq!(args.test_command, None);
 
         let cli = Cli::parse_from(["castor", "run", "--ephemeral", "x"]);
         let Some(Command::Run(args)) = cli.command else {
@@ -2582,6 +2753,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "mcp")]
     fn run_no_dgi_override_disables_the_gate_in_memory() {
         // `--no-dgi` maps to `dgi_enabled: Some(false)` in the override, and
         // applying it flips the gate off without touching anything else.
@@ -2637,6 +2809,8 @@ mod tests {
             .append(serde_json::json!({"type": "final", "status": "completed", "final_text": "the answer"}))
             .unwrap();
         let rec = task::registry::TaskRecord {
+            evidence: Default::default(),
+            serving_context: None,
             id: "t1".into(),
             status: task::registry::TaskStatus::Completed,
             reason: None,
@@ -2644,17 +2818,21 @@ mod tests {
             prompt: "p".into(),
             cwd: ".".into(),
             session_id: "sess_sum".into(),
+            parent_task_id: None,
+            lineage: Vec::new(),
+            depth: 0,
+            role: None,
             pid: None,
             pid_scope: None,
             heartbeat: 0,
             last_prompt_tokens: None,
             queue_reason: None,
-            read_only: false,
             created_at: 0,
             started_at: None,
             ended_at: None,
             #[cfg(feature = "mcp")]
             baseline: None,
+            receipt: None,
         };
         let summary = ledger_summary(&logger, &rec, "sess_sum", "t1", 1234, Some(56), None);
         assert_eq!(summary["session_id"], serde_json::json!("sess_sum"));
@@ -2674,6 +2852,8 @@ mod tests {
         assert_eq!(summary["exit_code"], serde_json::json!(0));
         // A failed record exits non-zero.
         let failed = task::registry::TaskRecord {
+            evidence: Default::default(),
+            serving_context: None,
             status: task::registry::TaskStatus::Failed,
             output: None,
             ..rec.clone()
@@ -2695,6 +2875,8 @@ mod tests {
         );
         // The task record's terminal reason is surfaced verbatim.
         let failed_with_reason = task::registry::TaskRecord {
+            evidence: Default::default(),
+            serving_context: None,
             reason: Some("connection refused".into()),
             ..failed.clone()
         };
@@ -2710,6 +2892,117 @@ mod tests {
             )["error"],
             serde_json::json!("connection refused")
         );
+    }
+
+    #[test]
+    #[cfg(feature = "mcp")]
+    fn ledger_summary_sanitizes_all_terminal_statuses_and_uses_receipt() {
+        let (state_dir, _guard) = clean_tmp_dir();
+        let state = state::StateDir::new(&state_dir);
+        let logger = runner::events::EventLogger::new(&state, "sess_san");
+        logger
+            .append(serde_json::json!({
+                "type": "final",
+                "status": "completed",
+                "final_text": "ledger <thinking>secret</thinking> tail"
+            }))
+            .unwrap();
+        let base = task::registry::TaskRecord {
+            evidence: Default::default(),
+            serving_context: None,
+            id: "t_san".into(),
+            status: task::registry::TaskStatus::Completed,
+            reason: None,
+            output: Some(
+                "visible report\n<thinking>secret plans</thinking>\nstill visible".into(),
+            ),
+            prompt: "p".into(),
+            cwd: ".".into(),
+            session_id: "sess_san".into(),
+            parent_task_id: None,
+            lineage: Vec::new(),
+            depth: 0,
+            role: None,
+            pid: None,
+            pid_scope: None,
+            heartbeat: 0,
+            last_prompt_tokens: None,
+            queue_reason: None,
+            created_at: 0,
+            started_at: None,
+            ended_at: None,
+            #[cfg(feature = "mcp")]
+            baseline: None,
+            receipt: None,
+        };
+        for status in [
+            task::registry::TaskStatus::Completed,
+            task::registry::TaskStatus::CompletedWithSalvage,
+            task::registry::TaskStatus::Failed,
+            task::registry::TaskStatus::RejectedDecomposition,
+            task::registry::TaskStatus::Cancelled,
+        ] {
+            let rec = task::registry::TaskRecord {
+                evidence: Default::default(),
+                serving_context: None,
+                status,
+                ..base.clone()
+            };
+            let summary = ledger_summary(&logger, &rec, "sess_san", "t_san", 1, None, None);
+            let output = summary["output"].as_str().expect("output present");
+            assert!(output.contains("visible report"), "{output}");
+            assert!(output.contains("still visible"), "{output}");
+            assert!(!output.contains("secret"), "must sanitize {status}: {output}");
+            assert!(!output.contains("<thinking>"), "{output}");
+        }
+        // A persisted receipt renders through the same shared formatter.
+        let with_receipt = task::registry::TaskRecord {
+            evidence: Default::default(),
+            serving_context: None,
+            receipt: Some(task::registry::TaskReceipt {
+                diff: "## Workspace Diff\ncli diff".into(),
+                commands: String::new(),
+            }),
+            ..base.clone()
+        };
+        let summary = ledger_summary(
+            &logger,
+            &with_receipt,
+            "sess_san",
+            "t_san",
+            1,
+            None,
+            None,
+        );
+        assert!(
+            summary["output"]
+                .as_str()
+                .unwrap()
+                .contains("## Workspace Diff\ncli diff"),
+            "{summary}"
+        );
+        // No record output falls back to the ledger final text and is still
+        // sanitized for non-completed statuses.
+        let cancelled_no_output = task::registry::TaskRecord {
+            evidence: Default::default(),
+            serving_context: None,
+            status: task::registry::TaskStatus::Cancelled,
+            output: None,
+            ..base
+        };
+        let summary = ledger_summary(
+            &logger,
+            &cancelled_no_output,
+            "sess_san",
+            "t_san",
+            1,
+            None,
+            None,
+        );
+        let output = summary["output"].as_str().expect("ledger fallback present");
+        assert!(output.contains("ledger"), "{output}");
+        assert!(output.contains("tail"), "{output}");
+        assert!(!output.contains("secret"), "{output}");
     }
 
     static CLEAN_TMP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -2771,10 +3064,12 @@ mod tests {
             boot_timeout_secs: 180,
             dgi_enabled: true,
             dgi_reject_margin: 1.5,
+            dgi_reject_margin_explicit: true,
             dgi_bypass_warm_session: false,
             dgi_reasoning_effort: "low".to_string(),
             dgi_timeout_secs: 30,
             dgi_fail_open: false,
+            dgi_require_calibration: false,
             reasoning_open_tag: concat!("<th", "ink>").to_string(),
             reasoning_close_tag: concat!("</th", "ink>").to_string(),
             turn_timeout_secs: 600,
@@ -3279,6 +3574,8 @@ mod tests {
         state.ensure().unwrap();
         let now = crate::platform::now_epoch_ms();
         let rec = task::registry::TaskRecord {
+            evidence: Default::default(),
+            serving_context: None,
             id: "task_wait_done".into(),
             status: task::registry::TaskStatus::Completed,
             reason: Some("done cleanly".into()),
@@ -3286,17 +3583,21 @@ mod tests {
             prompt: "p".into(),
             cwd: ".".into(),
             session_id: "sess_wait".into(),
+            parent_task_id: None,
+            lineage: Vec::new(),
+            depth: 0,
+            role: None,
             pid: None,
             pid_scope: None,
             heartbeat: now,
             last_prompt_tokens: None,
             queue_reason: None,
-            read_only: false,
             created_at: now,
             started_at: Some(now),
             ended_at: Some(now),
             #[cfg(feature = "mcp")]
             baseline: None,
+            receipt: None,
         };
         std::fs::create_dir_all(state.tasks()).unwrap();
         std::fs::write(
@@ -3683,6 +3984,8 @@ mod tests {
         state.ensure().unwrap();
         let now = crate::platform::now_epoch_ms();
         let rec = task::registry::TaskRecord {
+            evidence: Default::default(),
+            serving_context: None,
             id: "task_wait_default".into(),
             status: task::registry::TaskStatus::Completed,
             reason: Some("done".into()),
@@ -3690,17 +3993,21 @@ mod tests {
             prompt: "p".into(),
             cwd: ".".into(),
             session_id: "sess_wd".into(),
+            parent_task_id: None,
+            lineage: Vec::new(),
+            depth: 0,
+            role: None,
             pid: None,
             pid_scope: None,
             heartbeat: now,
             last_prompt_tokens: None,
             queue_reason: None,
-            read_only: false,
             created_at: now,
             started_at: Some(now),
             ended_at: Some(now),
             #[cfg(feature = "mcp")]
             baseline: None,
+            receipt: None,
         };
         std::fs::create_dir_all(state.tasks()).unwrap();
         std::fs::write(
@@ -3931,6 +4238,925 @@ mod tests {
         let c = registry.create("third", "cwd", "sess_tasks").await.unwrap();
         assert_eq!(task_cancel_all(&state).await.unwrap(), 1);
         assert_eq!(task_status(&state, &c).await.unwrap().status, task::registry::TaskStatus::Cancelled);
+    }
+
+    fn cli_git(dir: &std::path::Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .expect("git available");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn init_cli_git_repo(dir: &std::path::Path) {
+        cli_git(dir, &["init", "-q"]);
+        cli_git(dir, &["config", "user.email", "t@t"]);
+        cli_git(dir, &["config", "user.name", "t"]);
+        std::fs::write(dir.join("base.txt"), "base\n").unwrap();
+        cli_git(dir, &["add", "base.txt"]);
+        cli_git(dir, &["commit", "-qm", "init"]);
+    }
+
+    fn mock_cli_tool_response(
+        name: &str,
+        arguments: &serde_json::Value,
+        usage: Option<(u64, u64)>,
+        stream: bool,
+    ) -> axum::response::Response {
+        mock_cli_tool_response_with_id("call_finish", name, arguments, usage, stream)
+    }
+
+    fn mock_cli_tool_response_with_id(
+        id: &str,
+        name: &str,
+        arguments: &serde_json::Value,
+        usage: Option<(u64, u64)>,
+        stream: bool,
+    ) -> axum::response::Response {
+        use axum::response::IntoResponse;
+        let arguments = arguments.to_string();
+        if stream {
+            use futures_util::{StreamExt, stream};
+            let mut finish = serde_json::json!({
+                "choices": [{"delta": {}, "finish_reason": "tool_calls"}]
+            });
+            if let Some((prompt, completion)) = usage {
+                finish["usage"] = serde_json::json!({
+                    "prompt_tokens": prompt,
+                    "completion_tokens": completion
+                });
+            }
+            let frames = [
+                serde_json::json!({
+                    "choices": [{
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": id,
+                                "type": "function",
+                                "function": {"name": name, "arguments": arguments}
+                            }]
+                        }
+                    }]
+                })
+                .to_string(),
+                finish.to_string(),
+                "[DONE]".to_string(),
+            ];
+            let chunks: Vec<axum::body::Bytes> = frames
+                .iter()
+                .map(|f| axum::body::Bytes::from(format!("data: {f}\n\n")))
+                .collect();
+            axum::body::Body::from_stream(stream::iter(chunks).map(Ok::<_, std::io::Error>))
+                .into_response()
+        } else {
+            let mut payload = serde_json::json!({
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{
+                            "id": id,
+                            "type": "function",
+                            "function": {"name": name, "arguments": arguments}
+                        }]
+                    },
+                    "finish_reason": "tool_calls"
+                }]
+            });
+            if let Some((prompt, completion)) = usage {
+                payload["usage"] = serde_json::json!({
+                    "prompt_tokens": prompt,
+                    "completion_tokens": completion
+                });
+            }
+            axum::Json(payload).into_response()
+        }
+    }
+
+    fn mock_cli_chat_response(
+        summary: &str,
+        usage: Option<(u64, u64)>,
+        stream: bool,
+    ) -> axum::response::Response {
+        mock_cli_tool_response("finish", &serde_json::json!({"summary": summary}), usage, stream)
+    }
+
+    /// Mock engine driving one delegation: the parent's first turn calls
+    /// `delegate`, its post-tool turn finishes, and the child's turn (whose
+    /// prompt carries the implementer role instruction) finishes after
+    /// `child_delay_ms` so the CLI must actually wait for it.
+    #[cfg(feature = "mcp")]
+    async fn start_delegation_mock_engine(child_delay_ms: u64) -> String {
+        use axum::routing::{get, post};
+        let app = axum::Router::new()
+            .route(
+                "/v1/models",
+                get(|| async {
+                    axum::Json(serde_json::json!({
+                        "object": "list",
+                        "data": [{"id": "test-model"}]
+                    }))
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(move |axum::Json(body): axum::Json<serde_json::Value>| async move {
+                    let raw = body.to_string();
+                    let stream = body
+                        .get("stream")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false);
+                    if raw.contains("Role: implementer") {
+                        tokio::time::sleep(std::time::Duration::from_millis(child_delay_ms))
+                            .await;
+                        mock_cli_chat_response("child done", None, stream)
+                    } else if raw.contains("task=task_") {
+                        mock_cli_chat_response("parent done", None, stream)
+                    } else {
+                        mock_cli_tool_response(
+                            "delegate",
+                            &serde_json::json!({
+                                "prompt": "CHILD_TASK_MARKER do the child work",
+                                "role": "implementer"
+                            }),
+                            None,
+                            stream,
+                        )
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}/v1")
+    }
+
+    async fn start_edit_mock_engine(file: std::path::PathBuf, contents: &str) -> String {
+        use axum::routing::{get, post};
+        let contents = contents.to_string();
+        let app = axum::Router::new()
+            .route(
+                "/v1/models",
+                get(|| async {
+                    axum::Json(serde_json::json!({
+                        "object": "list",
+                        "data": [{"id": "test-model"}]
+                    }))
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                    let file = file.clone();
+                    let contents = contents.clone();
+                    async move {
+                        let _ = std::fs::write(&file, contents);
+                        let stream = body
+                            .get("stream")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(false);
+                        mock_cli_chat_response("done", None, stream)
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}/v1")
+    }
+
+    /// Mock engine for the required-verification CLI flow: edits a source file,
+    /// prematurely calls `finish` (deferred by the latch), runs the exact
+    /// verification command via `bash`, then finishes.
+    async fn start_test_command_mock_engine(
+        test_command: &str,
+    ) -> String {
+        use axum::routing::{get, post};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let command = test_command.to_string();
+        let turn = std::sync::Arc::new(AtomicUsize::new(0));
+        let app = axum::Router::new()
+            .route(
+                "/v1/models",
+                get(|| async {
+                    axum::Json(serde_json::json!({
+                        "object": "list",
+                        "data": [{"id": "test-model"}]
+                    }))
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                    let turn = turn.clone();
+                    let command = command.clone();
+                    async move {
+                        let idx = turn.fetch_add(1, Ordering::SeqCst);
+                        let stream = body
+                            .get("stream")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(false);
+                        match idx {
+                            0 => mock_cli_tool_response_with_id(
+                                "call_tc_edit",
+                                "edit_file",
+                                &serde_json::json!({
+                                    "path": "src/lib.rs",
+                                    "old_string": "pub fn value() -> i32 { 1 }",
+                                    "new_string": "pub fn value() -> i32 { 2 }"
+                                }),
+                                None,
+                                stream,
+                            ),
+                            1 => mock_cli_tool_response_with_id(
+                                "call_tc_premature_finish",
+                                "finish",
+                                &serde_json::json!({"summary": "done before verification"}),
+                                None,
+                                stream,
+                            ),
+                            2 => mock_cli_tool_response_with_id(
+                                "call_tc_bash",
+                                "bash",
+                                &serde_json::json!({"command": command}),
+                                None,
+                                stream,
+                            ),
+                            _ => mock_cli_tool_response_with_id(
+                                "call_tc_finish",
+                                "finish",
+                                &serde_json::json!({"summary": "verified done"}),
+                                None,
+                                stream,
+                            ),
+                        }
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}/v1")
+    }
+
+    async fn start_parallel_cli_mock_engine(tasks: u64) -> String {
+        use axum::routing::{get, post};
+        let app = axum::Router::new()
+            .route(
+                "/v1/models",
+                get(|| async {
+                    axum::Json(serde_json::json!({
+                        "object": "list",
+                        "data": [{"id": "test-model"}]
+                    }))
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(move |axum::Json(body): axum::Json<serde_json::Value>| async move {
+                    let raw = body.to_string();
+                    let idx = (0..tasks)
+                        .find(|i| raw.contains(&format!("CLI_TASK_MARKER_{i}_END")))
+                        .unwrap_or(0);
+                    let stream = body
+                        .get("stream")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false);
+                    mock_cli_chat_response(
+                        &format!("report {idx}"),
+                        Some((100 + idx, 10 + idx)),
+                        stream,
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}/v1")
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "mcp")]
+    async fn capture_run_baseline_handles_git_nongit_and_missing_dirs() {
+        let non_git = tempfile::tempdir().unwrap();
+        assert_eq!(
+            capture_run_baseline(non_git.path()).await,
+            mcp::receipt::Baseline::default()
+        );
+        let missing = non_git.path().join("missing-dir");
+        assert_eq!(
+            capture_run_baseline(&missing).await,
+            mcp::receipt::Baseline::default()
+        );
+
+        let repo = tempfile::tempdir().unwrap();
+        init_cli_git_repo(repo.path());
+        let baseline = capture_run_baseline(repo.path()).await;
+        assert!(baseline.repo, "git repo must be detected");
+        assert_eq!(baseline.untracked, Some(Vec::new()));
+
+        std::fs::write(repo.path().join("new.txt"), "new\n").unwrap();
+        let baseline = capture_run_baseline(repo.path()).await;
+        assert!(baseline.repo);
+        assert_eq!(baseline.untracked, Some(vec!["new.txt".to_string()]));
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "mcp")]
+    async fn cli_run_json_receipt_includes_workspace_diff_after_edit() {
+        use crate::config::ENV_LOCK;
+        let _lock = ENV_LOCK.lock().await;
+        let prev_state = std::env::var_os("CASTOR_STATE_DIR");
+        let (state_dir, _guard) = clean_tmp_dir();
+        state::StateDir::new(&state_dir).ensure().unwrap();
+
+        let workspace = tempfile::tempdir().unwrap();
+        init_cli_git_repo(workspace.path());
+        let target = workspace.path().join("base.txt");
+        let base_url = start_edit_mock_engine(target, "edited by mock engine\n").await;
+        std::fs::write(
+            state_dir.join("config.json"),
+            serde_json::json!({
+                "launch_command": null,
+                "base_url": base_url,
+                "model": "test-model",
+                "dgi_enabled": false,
+                "ports": {"engine": 0, "status": 0}
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // SAFETY: ENV_LOCK serializes every test that mutates CASTOR_STATE_DIR.
+        unsafe { std::env::set_var("CASTOR_STATE_DIR", &state_dir) };
+        let args = RunArgs {
+            prompt: Some("edit the file".into()),
+            prompt_file: None,
+            cwd: Some(workspace.path().to_string_lossy().into_owned()),
+            model: Some("test-model".into()),
+            base_url: None,
+            api_key: None,
+            no_dgi: true,
+            reasoning_effort: None,
+            test_command: None,
+            timeout_secs: Some(60),
+            sandbox: None,
+            ephemeral: false,
+            format: "json".into(),
+        };
+        let outcome = execute_headless_run(&args).await;
+        // SAFETY: still under ENV_LOCK.
+        unsafe {
+            match prev_state {
+                Some(v) => std::env::set_var("CASTOR_STATE_DIR", v),
+                None => std::env::remove_var("CASTOR_STATE_DIR"),
+            }
+        }
+        let outcome = outcome.expect("headless run must complete");
+        assert_eq!(outcome.exit_code, 0, "{:?}", outcome.result);
+        let summary = outcome.summary.expect("json summary");
+        assert_eq!(summary["exit_code"], serde_json::json!(0), "{summary}");
+        let output = summary["output"].as_str().expect("output string");
+        assert!(output.contains("## Workspace Diff"), "{output}");
+        assert!(output.contains("+edited by mock engine"), "{output}");
+
+        let registry = task::registry::TaskRegistry::new(&state::StateDir::new(&state_dir));
+        let rec = registry.get(&outcome.task_id).await.expect("task record");
+        assert!(rec.receipt.is_some(), "receipt must be persisted");
+        assert_eq!(rec.session_id, summary["session_id"].as_str().unwrap());
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "mcp")]
+    async fn cli_run_build_spec_threads_test_command_and_rejects_contradiction() {
+        use crate::config::ENV_LOCK;
+        let _lock = ENV_LOCK.lock().await;
+        let prev_state = std::env::var_os("CASTOR_STATE_DIR");
+        let (state_dir, _guard) = clean_tmp_dir();
+        state::StateDir::new(&state_dir).ensure().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let cwd = workspace.path().to_string_lossy().into_owned();
+
+        // SAFETY: ENV_LOCK serializes every test that mutates CASTOR_STATE_DIR.
+        unsafe { std::env::set_var("CASTOR_STATE_DIR", &state_dir) };
+        let contradictory = build_run_spec(&RunArgs {
+            prompt: Some("Fix the bug. Do not run `echo verify-ok`.".into()),
+            prompt_file: None,
+            cwd: Some(cwd.clone()),
+            model: None,
+            base_url: None,
+            api_key: None,
+            no_dgi: true,
+            reasoning_effort: None,
+            test_command: Some("echo verify-ok".into()),
+            timeout_secs: Some(60),
+            sandbox: None,
+            ephemeral: false,
+            format: "json".into(),
+        })
+        .await;
+        let ok = build_run_spec(&RunArgs {
+            prompt: Some("Fix the bug".into()),
+            prompt_file: None,
+            cwd: Some(cwd),
+            model: None,
+            base_url: None,
+            api_key: None,
+            no_dgi: true,
+            reasoning_effort: None,
+            test_command: Some("echo verify-ok".into()),
+            timeout_secs: Some(60),
+            sandbox: None,
+            ephemeral: false,
+            format: "json".into(),
+        })
+        .await;
+        // SAFETY: still under ENV_LOCK.
+        unsafe {
+            match prev_state {
+                Some(v) => std::env::set_var("CASTOR_STATE_DIR", v),
+                None => std::env::remove_var("CASTOR_STATE_DIR"),
+            }
+        }
+
+        let err = contradictory.expect_err("contradictory prompt must be rejected");
+        assert!(err.contains("prompt preflight"), "{err}");
+        assert!(err.contains("contradicts"), "{err}");
+        let (_, spec) = ok.expect("valid run spec");
+        assert_eq!(spec.test_command.as_deref(), Some("echo verify-ok"));
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "mcp")]
+    async fn cli_run_test_command_flows_through_latch_evidence_and_summary() {
+        use crate::config::ENV_LOCK;
+        let _lock = ENV_LOCK.lock().await;
+        let prev_state = std::env::var_os("CASTOR_STATE_DIR");
+        let (state_dir, _guard) = clean_tmp_dir();
+        state::StateDir::new(&state_dir).ensure().unwrap();
+
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(workspace.path().join("src")).unwrap();
+        std::fs::write(
+            workspace.path().join("src").join("lib.rs"),
+            "pub fn value() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let test_command = "echo verify-ok";
+        let base_url = start_test_command_mock_engine(test_command).await;
+        std::fs::write(
+            state_dir.join("config.json"),
+            serde_json::json!({
+                "launch_command": null,
+                "base_url": base_url,
+                "model": "test-model",
+                "dgi_enabled": false,
+                "ports": {"engine": 0, "status": 0}
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // SAFETY: ENV_LOCK serializes every test that mutates CASTOR_STATE_DIR.
+        unsafe { std::env::set_var("CASTOR_STATE_DIR", &state_dir) };
+        let args = RunArgs {
+            prompt: Some("update the value".into()),
+            prompt_file: None,
+            cwd: Some(workspace.path().to_string_lossy().into_owned()),
+            model: Some("test-model".into()),
+            base_url: None,
+            api_key: None,
+            no_dgi: true,
+            reasoning_effort: None,
+            test_command: Some(test_command.into()),
+            timeout_secs: Some(60),
+            sandbox: None,
+            ephemeral: false,
+            format: "json".into(),
+        };
+        let outcome = execute_headless_run(&args).await;
+        // SAFETY: still under ENV_LOCK.
+        unsafe {
+            match prev_state {
+                Some(v) => std::env::set_var("CASTOR_STATE_DIR", v),
+                None => std::env::remove_var("CASTOR_STATE_DIR"),
+            }
+        }
+        let outcome = outcome.expect("headless run must complete");
+        assert_eq!(outcome.exit_code, 0, "{:?}", outcome.result);
+        let summary = outcome.summary.expect("json summary");
+        assert_eq!(summary["test_command"], serde_json::json!(test_command));
+        assert_eq!(summary["test_summary"], serde_json::json!("passed"), "{summary}");
+        assert_eq!(summary["verification"], serde_json::json!("verified"), "{summary}");
+        assert_eq!(summary["edited_paths"], serde_json::json!(["src/lib.rs"]), "{summary}");
+        let commands = summary["commands_run"]
+            .as_array()
+            .expect("commands_run array");
+        assert!(
+            commands
+                .iter()
+                .any(|c| c["command"] == serde_json::json!(test_command) && c["exit_code"] == 0),
+            "{summary}"
+        );
+
+        let state = state::StateDir::new(&state_dir);
+        let session_id = summary["session_id"].as_str().unwrap();
+        let events = runner::events::EventLogger::new(&state, session_id).read_all();
+        let session_start = events
+            .iter()
+            .find(|e| e["type"] == "session_start")
+            .expect("session_start event");
+        assert_eq!(session_start["test_command"], serde_json::json!(test_command));
+        let deferred: Vec<_> = events
+            .iter()
+            .filter(|e| e["type"] == "finish_deferred")
+            .collect();
+        assert_eq!(deferred.len(), 1, "premature finish must be deferred once: {events:?}");
+        assert_eq!(deferred[0]["reason"], serde_json::json!("unverified_code_edit"));
+        let final_event = events
+            .iter()
+            .find(|e| e["type"] == "final")
+            .expect("final event");
+        assert_eq!(final_event["test_command"], serde_json::json!(test_command));
+        assert_eq!(final_event["test_summary"], serde_json::json!("passed"));
+        assert_eq!(final_event["verification"], serde_json::json!("verified"));
+
+        let latch_path = state
+            .sessions()
+            .join(session_id)
+            .join("verification_state.json");
+        let latch: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&latch_path).unwrap()).unwrap();
+        assert_eq!(latch["unverified_code_edit"], serde_json::json!(false));
+        assert_eq!(latch["last_verification_failed"], serde_json::json!(false));
+        assert_eq!(latch["advisory_sent"], serde_json::json!(true));
+
+        let registry = task::registry::TaskRegistry::new(&state);
+        let rec = registry.get(&outcome.task_id).await.expect("task record");
+        assert_eq!(rec.evidence.test_command.as_deref(), Some(test_command));
+        assert_eq!(rec.evidence.test_summary, "passed");
+        assert_eq!(rec.evidence.outcome, "verified");
+        assert_eq!(rec.evidence.edited_paths, vec!["src/lib.rs".to_string()]);
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "mcp")]
+    async fn concurrent_cli_runs_get_distinct_sessions_and_per_task_telemetry() {
+        use crate::config::ENV_LOCK;
+        const TASKS: usize = 6;
+        let _lock = ENV_LOCK.lock().await;
+        let prev_state = std::env::var_os("CASTOR_STATE_DIR");
+        let (state_dir, _guard) = clean_tmp_dir();
+        let state = state::StateDir::new(&state_dir);
+        state.ensure().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let base_url = start_parallel_cli_mock_engine(TASKS as u64).await;
+        std::fs::write(
+            state_dir.join("config.json"),
+            serde_json::json!({
+                "launch_command": null,
+                "base_url": base_url,
+                "model": "test-model",
+                "dgi_enabled": false,
+                "max_concurrent_tasks": TASKS,
+                "ports": {"engine": 0, "status": 0}
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // SAFETY: ENV_LOCK serializes every test that mutates CASTOR_STATE_DIR.
+        unsafe { std::env::set_var("CASTOR_STATE_DIR", &state_dir) };
+        let handles: Vec<_> = (0..TASKS)
+            .map(|i| {
+                let cwd = workspace.path().to_string_lossy().into_owned();
+                tokio::spawn(async move {
+                    let args = RunArgs {
+                        prompt: Some(format!("CLI_TASK_MARKER_{i}_END")),
+                        prompt_file: None,
+                        cwd: Some(cwd),
+                        model: Some("test-model".into()),
+                        base_url: None,
+                        api_key: None,
+                        no_dgi: true,
+                        reasoning_effort: None,
+                        test_command: None,
+                        timeout_secs: Some(60),
+                        sandbox: None,
+                        ephemeral: false,
+                        format: "json".into(),
+                    };
+                    (
+                        i,
+                        execute_headless_run(&args)
+                            .await
+                            .map_err(|e| e.to_string()),
+                    )
+                })
+            })
+            .collect();
+        let mut outcomes = Vec::new();
+        for handle in handles {
+            outcomes.push(handle.await.expect("join"));
+        }
+        // SAFETY: still under ENV_LOCK.
+        unsafe {
+            match prev_state {
+                Some(v) => std::env::set_var("CASTOR_STATE_DIR", v),
+                None => std::env::remove_var("CASTOR_STATE_DIR"),
+            }
+        }
+
+        let mut session_ids = std::collections::HashSet::new();
+        let mut expected_prompt = 0u64;
+        let mut expected_completion = 0u64;
+        for (i, res) in outcomes {
+            let outcome = res.expect("headless run");
+            assert_eq!(outcome.exit_code, 0, "task {i}: {:?}", outcome.result);
+            let summary = outcome.summary.expect("summary");
+            let session_id = summary["session_id"]
+                .as_str()
+                .expect("session id")
+                .to_string();
+            assert!(
+                session_ids.insert(session_id.clone()),
+                "duplicate session id {session_id}"
+            );
+            assert_eq!(
+                summary["prompt_tokens"],
+                serde_json::json!(100 + i as u64),
+                "task {i}: {summary}"
+            );
+            assert_eq!(
+                summary["completion_tokens"],
+                serde_json::json!(10 + i as u64),
+                "task {i}: {summary}"
+            );
+            let output = summary["output"].as_str().expect("output");
+            assert!(
+                output.contains(&format!("report {i}")),
+                "task {i}: {output}"
+            );
+            for other in 0..TASKS {
+                if other != i {
+                    assert!(
+                        !output.contains(&format!("report {other}")),
+                        "task {i} leaked task {other}: {output}"
+                    );
+                }
+            }
+            expected_prompt += 100 + i as u64;
+            expected_completion += 10 + i as u64;
+        }
+        assert_eq!(session_ids.len(), TASKS);
+        assert_eq!(
+            std::fs::read_dir(state.sessions()).unwrap().count(),
+            TASKS,
+            "each concurrent CLI run needs its own session ledger"
+        );
+        let stats = telemetry::rollup::derive_stats(&state_dir, &Default::default());
+        assert_eq!(stats.live_sessions, TASKS as u64);
+        assert_eq!(stats.total_prompt_tokens, expected_prompt);
+        assert_eq!(stats.total_completion_tokens, expected_completion);
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "mcp")]
+    async fn cli_run_drains_delegated_child_before_exit_under_single_slot() {
+        use crate::config::ENV_LOCK;
+        let _lock = ENV_LOCK.lock().await;
+        let prev_state = std::env::var_os("CASTOR_STATE_DIR");
+        let (state_dir, _guard) = clean_tmp_dir();
+        let state = state::StateDir::new(&state_dir);
+        state.ensure().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let base_url = start_delegation_mock_engine(250).await;
+        std::fs::write(
+            state_dir.join("config.json"),
+            serde_json::json!({
+                "launch_command": null,
+                "base_url": base_url,
+                "model": "test-model",
+                "dgi_enabled": false,
+                "max_concurrent_tasks": 1,
+                "ports": {"engine": 0, "status": 0}
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // SAFETY: ENV_LOCK serializes every test that mutates CASTOR_STATE_DIR.
+        unsafe { std::env::set_var("CASTOR_STATE_DIR", &state_dir) };
+        let args = RunArgs {
+            prompt: Some("PARENT_TASK_MARKER delegate the child work".into()),
+            prompt_file: None,
+            cwd: Some(workspace.path().to_string_lossy().into_owned()),
+            model: Some("test-model".into()),
+            base_url: None,
+            api_key: None,
+            no_dgi: true,
+            reasoning_effort: None,
+            test_command: None,
+            timeout_secs: Some(60),
+            sandbox: None,
+            ephemeral: false,
+            format: "json".into(),
+        };
+        let outcome = execute_headless_run(&args).await;
+        // SAFETY: still under ENV_LOCK.
+        unsafe {
+            match prev_state {
+                Some(v) => std::env::set_var("CASTOR_STATE_DIR", v),
+                None => std::env::remove_var("CASTOR_STATE_DIR"),
+            }
+        }
+        let outcome = outcome.expect("headless run must complete");
+        assert_eq!(outcome.exit_code, 0, "{:?}", outcome.result);
+        assert!(
+            outcome
+                .result
+                .as_ref()
+                .is_ok_and(|text| text.contains("parent done")),
+            "{:?}",
+            outcome.result
+        );
+
+        // Read immediately with no sleep/yield: the child must already be
+        // terminal with its final event before execute_headless_run returned.
+        let registry = task::registry::TaskRegistry::new(&state);
+        let records = registry.list().await;
+        let parent = records
+            .iter()
+            .find(|r| r.id == outcome.task_id)
+            .expect("parent record");
+        assert_eq!(
+            parent.status,
+            task::registry::TaskStatus::Completed,
+            "{parent:?}"
+        );
+        let child = records
+            .iter()
+            .find(|r| r.parent_task_id.as_deref() == Some(outcome.task_id.as_str()))
+            .expect("delegated child record");
+        assert_eq!(child.depth, 1);
+        assert_eq!(
+            child.status,
+            task::registry::TaskStatus::Completed,
+            "child must be terminal before CLI exit: {child:?}"
+        );
+        assert!(
+            child
+                .output
+                .as_deref()
+                .unwrap_or("")
+                .contains("child done"),
+            "child output: {:?}",
+            child.output
+        );
+        let events = runner::events::EventLogger::new(&state, &child.session_id).read_all();
+        let final_ev = events
+            .iter()
+            .rev()
+            .find(|e| e["type"] == "final" && e["taskId"] == child.id)
+            .expect("child final event must exist before CLI exit");
+        assert_eq!(final_ev["status"], "completed");
+        assert_eq!(final_ev["taskId"], child.id);
+        let summary = outcome.summary.expect("json summary");
+        assert_eq!(summary["exit_code"], serde_json::json!(0));
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "mcp")]
+    async fn drain_waits_for_queued_multi_depth_descendants() {
+        let (dir, _guard) = clean_tmp_dir();
+        let state = state::StateDir::new(&dir);
+        state.ensure().unwrap();
+        let registry = task::registry::TaskRegistry::new(&state);
+        let root = registry
+            .create("root", dir.to_str().unwrap(), "sess_root_drain")
+            .await
+            .unwrap();
+        let child = registry
+            .create_child(&root, "child", dir.to_str().unwrap(), None, None)
+            .await
+            .unwrap();
+        let grandchild = registry
+            .create_child(&child, "grandchild", dir.to_str().unwrap(), None, None)
+            .await
+            .unwrap();
+
+        let bg = registry.clone();
+        let child_bg = child.clone();
+        let grandchild_bg = grandchild.clone();
+        let releaser = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            bg.transition(
+                &child_bg,
+                task::registry::TaskStatus::Executing,
+                None,
+            )
+            .await
+            .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            bg.transition(
+                &grandchild_bg,
+                task::registry::TaskStatus::Completed,
+                None,
+            )
+            .await
+            .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            bg.transition(
+                &child_bg,
+                task::registry::TaskStatus::Completed,
+                None,
+            )
+            .await
+            .unwrap();
+        });
+        drain_run_descendants(&state, &root).await;
+        releaser.await.unwrap();
+
+        let descendants = registry.descendants_of(&root).await;
+        assert_eq!(descendants.len(), 2, "{descendants:?}");
+        assert!(
+            descendants.iter().all(|r| r.status.is_terminal()),
+            "{descendants:?}"
+        );
+        assert!(
+            descendants
+                .iter()
+                .all(|r| has_final_event(&state, r)),
+            "drain must ensure every descendant final event"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "mcp")]
+    async fn cancel_lineage_closes_active_and_queued_descendants_with_final_events() {
+        let (dir, _guard) = clean_tmp_dir();
+        let state = state::StateDir::new(&dir);
+        state.ensure().unwrap();
+        let registry = task::registry::TaskRegistry::new(&state);
+        let root = registry
+            .create("root", dir.to_str().unwrap(), "sess_root_cancel")
+            .await
+            .unwrap();
+        registry
+            .transition(&root, task::registry::TaskStatus::Completed, None)
+            .await
+            .unwrap();
+        let child = registry
+            .create_child(&root, "child", dir.to_str().unwrap(), None, None)
+            .await
+            .unwrap();
+        registry
+            .transition(&child, task::registry::TaskStatus::Executing, None)
+            .await
+            .unwrap();
+        let grandchild = registry
+            .create_child(&child, "grandchild", dir.to_str().unwrap(), None, None)
+            .await
+            .unwrap();
+
+        cancel_run_lineage(&state, &root, "Interrupted by test").await;
+
+        assert_eq!(
+            registry.get(&root).await.unwrap().status,
+            task::registry::TaskStatus::Completed,
+            "an already-terminal root keeps its status"
+        );
+        for id in [&child, &grandchild] {
+            let rec = registry.get(id).await.unwrap();
+            assert_eq!(
+                rec.status,
+                task::registry::TaskStatus::Cancelled,
+                "{rec:?}"
+            );
+            assert_eq!(rec.reason.as_deref(), Some("Interrupted by test"));
+            let events = runner::events::EventLogger::new(&state, &rec.session_id).read_all();
+            let final_ev = events
+                .iter()
+                .rev()
+                .find(|e| e["type"] == "final" && e["taskId"] == rec.id)
+                .expect("cancelled descendant must carry a final event");
+            assert_eq!(final_ev["status"], "cancelled");
+        }
     }
 
     #[tokio::test]

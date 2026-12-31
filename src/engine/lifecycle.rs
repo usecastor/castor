@@ -958,17 +958,7 @@ impl EngineLifecycle {
     /// URL parses to a loopback host, else `config.ports.engine`.
     #[cfg(any(windows, test))]
     fn effective_engine_port(&self) -> u16 {
-        if let Some(base) = self.config.base_url.as_deref()
-            && let Ok(url) = reqwest::Url::parse(base)
-            && matches!(
-                url.host_str(),
-                Some("127.0.0.1" | "localhost" | "::1" | "[::1]")
-            )
-            && let Some(port) = url.port_or_known_default()
-        {
-            return port;
-        }
-        self.config.ports.engine
+        effective_engine_port_for_config(&self.config)
     }
 
     #[cfg(windows)]
@@ -1233,6 +1223,43 @@ pub fn foreign_command_hint(_cmd: &str) -> Option<String> {
 }
 
 /// Windows port-ownership lookup via `GetExtendedTcpTable`.
+/// Effective engine port: the loopback port named by `base_url` when the URL
+/// parses to a loopback host, else `config.ports.engine`.
+#[cfg(any(windows, test))]
+pub(crate) fn effective_engine_port_for_config(config: &Config) -> u16 {
+    if let Some(base) = config.base_url.as_deref()
+        && let Ok(url) = reqwest::Url::parse(base)
+        && matches!(
+            url.host_str(),
+            Some("127.0.0.1" | "localhost" | "::1" | "[::1]")
+        )
+        && let Some(port) = url.port_or_known_default()
+    {
+        return port;
+    }
+    config.ports.engine
+}
+
+/// Pids currently listening on the configured engine port (Windows; empty
+/// elsewhere). Used only to derive the serving engine's executable name for
+/// the shell policy's engine-kill protection.
+pub(crate) fn engine_listener_pids(config: &Config) -> Vec<u32> {
+    #[cfg(windows)]
+    {
+        let port = effective_engine_port_for_config(config);
+        if port == 0 {
+            Vec::new()
+        } else {
+            windows::tcp_listener_pids(port)
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = config;
+        Vec::new()
+    }
+}
+
 #[cfg(windows)]
 mod windows {
     use windows_sys::Win32::NetworkManagement::IpHelper::{

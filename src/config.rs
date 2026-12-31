@@ -254,15 +254,43 @@ pub struct Config {
     /// Master switch for the DGI gatekeeper. When `false`, dispatches are
     /// admitted without probing (no `dgi` telemetry event is emitted).
     /// Default `true`. Env: `CASTOR_DGI_ENABLED`.
+    ///
+    /// `true` alone does not force the probe: when the effective model's
+    /// calibration record is missing or below the holdout quality floor
+    /// (recall `<` `MIN_HOLDOUT_RECALL` or false-reject rate `>`
+    /// `MAX_FALSE_REJECT_RATE` in `mcp::dgi`), the probe is bypassed by
+    /// default. An explicit `dgi_reject_margin` is the force-on override.
     pub dgi_enabled: bool,
     /// DGI gatekeeper log-odds reject margin: the binary gate rejects when
     /// `logP(OVERLOADED) - logP(ADMIT)` exceeds this.
-    /// Default `2.5` — calibrated against the live 500K-context probe
-    /// (`evals/dgi/calibration_results.json`): cohesive single-concern
-    /// dispatches clear the threshold as ADMIT while genuinely monolithic
-    /// multi-subsystem dumps land above it.
-    /// Env: `CASTOR_DGI_REJECT_MARGIN`.
+    ///
+    /// When explicitly set (env `CASTOR_DGI_REJECT_MARGIN` or
+    /// `dgi_reject_margin` in config.json/auto_config.json) this is an
+    /// explicit override for every model. When left at the built-in default
+    /// (`2.5`), runtime selects the effective model's record from
+    /// `evals/dgi/calibration_results.json` keyed by model id plus rubric,
+    /// probe-shape (including normalized post-strip `extra_body`), and
+    /// golden-split hashes. If no record matches, the gate never applies a
+    /// foreign or stale model's margin: by default
+    /// (`dgi_require_calibration == false`) it fails open with a loud warning
+    /// and `CALIBRATION_MISSING` ledger event; with
+    /// `dgi_require_calibration == true` it fails closed with
+    /// `DgiCalibrationError`. A record below the holdout quality floor is
+    /// treated like a missing record for this policy.. When an explicit override is set, the
+    /// calibration registry is not consulted or validated and the holdout
+    /// quality floor is not enforced: the explicit margin forces the
+    /// probe on even for a missing or below-floor calibration record.
+    /// When calibration lookup runs, a malformed/invalid registry is always
+    /// a hard `DgiCalibrationError` (never fails open). Env:
+    /// `CASTOR_DGI_REJECT_MARGIN`.
     pub dgi_reject_margin: f64,
+    /// True when `dgi_reject_margin` came from an explicit env or config-file
+    /// layer rather than the built-in default. Runtime treats it as an
+    /// explicit override of the per-model calibration lookup -- the
+    /// force-on override for the holdout quality floor. Not a config
+    /// key; skipped in serialized output.
+    #[serde(skip)]
+    pub dgi_reject_margin_explicit: bool,
     /// DGI warm-session bypass: skip the probe for continuations that already
     /// have a prior assistant turn in `messages.json`. Default `true`.
     /// Env: `CASTOR_DGI_BYPASS_WARM_SESSION`.
@@ -280,6 +308,19 @@ pub struct Config {
     /// `source: "prose_fallback"`) instead of failing the dispatch.
     /// Default `false` (fail closed). Env: `CASTOR_DGI_FAIL_OPEN`.
     pub dgi_fail_open: bool,
+    /// When `true`, a missing DGI calibration record for the effective model
+    /// (including an unresolvable serving model) is a hard
+    /// `DgiCalibrationError`, and an ambiguous one-sided probe outcome
+    /// (`DgiVerdict::Ambiguous`, `margin: None`) is a hard
+    /// `DgiAmbiguousError` (explicit strict/fail-closed mode). Default
+    /// `false`: missing calibration admits the dispatch (with a loud warning
+    /// and a `CALIBRATION_MISSING` ledger event) and ambiguous probe outcomes
+    /// admit with a loud warning plus a distinct `AMBIGUOUS` ledger event
+    /// (never counted as calibrated ADMIT evidence). When calibration lookup
+    /// runs, a malformed/invalid registry always fails closed regardless of
+    /// this flag (an explicit `dgi_reject_margin` override returns before
+    /// registry validation). Env: `CASTOR_DGI_REQUIRE_CALIBRATION`.
+    pub dgi_require_calibration: bool,
     /// Reasoning open tag the runner strips from assistant content and
     /// sanitizes in tool results. Defaulting to `concat!("<th","ink>")` keeps
     /// the literal byte sequence out of the tokenizer's special-token window
@@ -383,6 +424,16 @@ pub struct Config {
 }
 
 impl Config {
+    /// True when an explicit `dgi_reject_margin` (env or config-file layer)
+    /// forces the DGI probe on. This is the only force-on override for the
+    /// holdout quality floor: calibration resolution returns the explicit
+    /// margin before consulting or validating the registry, so a missing
+    /// or below-floor record does not disable the probe. `dgi_enabled`
+    /// alone never overrides the floor.
+    pub fn dgi_force_calibration_override(&self) -> bool {
+        self.dgi_reject_margin_explicit
+    }
+
     /// Copy with the state dir replaced (test seam: pin the config to an
     /// isolated temp dir instead of the live user home).
     #[cfg(test)]
@@ -492,6 +543,7 @@ pub struct Sources {
     pub reasoning_effort: Source,
     pub dgi_timeout_secs: Source,
     pub dgi_fail_open: Source,
+    pub dgi_require_calibration: Source,
     pub reasoning_open_tag: Source,
     pub reasoning_close_tag: Source,
     pub turn_timeout_secs: Source,
@@ -547,6 +599,7 @@ impl Sources {
             "reasoning_effort" => self.reasoning_effort,
             "dgi_timeout_secs" => self.dgi_timeout_secs,
             "dgi_fail_open" => self.dgi_fail_open,
+            "dgi_require_calibration" => self.dgi_require_calibration,
             "dgi_admit_cache_size" => self.dgi_admit_cache_size,
             "reasoning_open_tag" => self.reasoning_open_tag,
             "reasoning_close_tag" => self.reasoning_close_tag,
@@ -636,6 +689,7 @@ struct FileConfig {
     reasoning_effort: Option<String>,
     dgi_timeout_secs: Option<u64>,
     dgi_fail_open: Option<bool>,
+    dgi_require_calibration: Option<bool>,
     reasoning_open_tag: Option<String>,
     reasoning_close_tag: Option<String>,
     extra_body: Option<serde_json::Map<String, serde_json::Value>>,
@@ -1100,6 +1154,12 @@ fn load_with_rest(get_env: &dyn Fn(&str) -> Option<String>) -> Result<LoadedConf
         auto.and_then(|f| f.dgi_fail_open),
         false,
     );
+    let (dgi_require_calibration, src_dgi_require_calibration) = pick4(
+        env_bool("CASTOR_DGI_REQUIRE_CALIBRATION")?,
+        file.and_then(|f| f.dgi_require_calibration),
+        auto.and_then(|f| f.dgi_require_calibration),
+        false,
+    );
 
     // Reasoning tag delimiters: both layers plus env; the defaults are built
     // with `concat!` so the literal ` think` byte sequence never appears
@@ -1310,11 +1370,13 @@ fn load_with_rest(get_env: &dyn Fn(&str) -> Option<String>) -> Result<LoadedConf
             boot_timeout_secs,
             dgi_enabled,
             dgi_reject_margin,
+            dgi_reject_margin_explicit: src_dgi_reject_margin != Source::Default,
             dgi_bypass_warm_session,
             dgi_reasoning_effort,
             reasoning_effort,
             dgi_timeout_secs,
             dgi_fail_open,
+            dgi_require_calibration,
             reasoning_open_tag,
             reasoning_close_tag,
             turn_timeout_secs,
@@ -1366,6 +1428,7 @@ fn load_with_rest(get_env: &dyn Fn(&str) -> Option<String>) -> Result<LoadedConf
             reasoning_effort: src_reasoning_effort,
             dgi_timeout_secs: src_dgi_timeout_secs,
             dgi_fail_open: src_dgi_fail_open,
+            dgi_require_calibration: src_dgi_require_calibration,
             reasoning_open_tag: src_reasoning_open_tag,
             reasoning_close_tag: src_reasoning_close_tag,
             turn_timeout_secs: src_turn_timeout_secs,
@@ -1418,7 +1481,7 @@ pub fn format_loaded(loaded: &LoadedConfig) -> String {
             None => "<unset>".to_string(),
         }
     }
-    let rows: [(&str, std::borrow::Cow<'_, str>, Source); 51] = [
+    let rows: [(&str, std::borrow::Cow<'_, str>, Source); 52] = [
         ("model", opt(c.model.as_deref()).into(), s.model),
         ("base_url", opt(c.base_url.as_deref()).into(), s.base_url),
         ("api_key", secret(c.api_key.as_deref()).into(), s.api_key),
@@ -1533,6 +1596,11 @@ pub fn format_loaded(loaded: &LoadedConfig) -> String {
             "dgi_fail_open",
             c.dgi_fail_open.to_string().into(),
             s.dgi_fail_open,
+        ),
+        (
+            "dgi_require_calibration",
+            c.dgi_require_calibration.to_string().into(),
+            s.dgi_require_calibration,
         ),
         (
             "reasoning_open_tag",
@@ -1804,6 +1872,10 @@ pub fn format_json(loaded: &LoadedConfig) -> serde_json::Value {
     );
     map.insert("dgi_fail_open".into(), kv(c.dgi_fail_open, s.dgi_fail_open));
     map.insert(
+        "dgi_require_calibration".into(),
+        kv(c.dgi_require_calibration, s.dgi_require_calibration),
+    );
+    map.insert(
         "dgi_admit_cache_size".into(),
         kv(c.dgi_admit_cache_size, s.dgi_admit_cache_size),
     );
@@ -1952,6 +2024,7 @@ fn file_field_for(key: &str) -> Option<&'static str> {
         "reasoning_effort",
         "dgi_timeout_secs",
         "dgi_fail_open",
+        "dgi_require_calibration",
         "dgi_admit_cache_size",
         "extra_body",
         "turn_timeout_secs",
@@ -2098,6 +2171,7 @@ pub fn parse_config_value(key: &str, value: &str) -> Result<serde_json::Value, C
         "dgi_enabled"
         | "dgi_bypass_warm_session"
         | "dgi_fail_open"
+        | "dgi_require_calibration"
         | "workspace_skeleton_prefix"
         | "bash_bg_promote_on_timeout"
         | "cpg_cache_enabled" => {
@@ -3301,15 +3375,27 @@ mod tests {
             (l.config.dgi_reject_margin, l.sources.dgi_reject_margin),
             (2.25, Source::Env)
         );
+        assert!(
+            l.config.dgi_reject_margin_explicit,
+            "env dgi_reject_margin is an explicit override"
+        );
         let l = load_case(&[], Some(r#"{"dgi_reject_margin": 1.25}"#));
         assert_eq!(
             (l.config.dgi_reject_margin, l.sources.dgi_reject_margin),
             (1.25, Source::File)
         );
+        assert!(
+            l.config.dgi_reject_margin_explicit,
+            "config-file dgi_reject_margin is an explicit override"
+        );
         let l = load_case(&[], None);
         assert_eq!(
             (l.config.dgi_reject_margin, l.sources.dgi_reject_margin),
             (2.5, Source::Default)
+        );
+        assert!(
+            !l.config.dgi_reject_margin_explicit,
+            "built-in default dgi_reject_margin defers to per-model calibration"
         );
         let (dir, _guard) = tmp_dir();
         let err = load_with_env(&[
@@ -3503,6 +3589,57 @@ mod tests {
     }
 
     #[test]
+    fn dgi_require_calibration_precedence() {
+        let l = load_case(
+            &[("CASTOR_DGI_REQUIRE_CALIBRATION", "true")],
+            Some(r#"{"dgi_require_calibration": false}"#),
+        );
+        assert_eq!(
+            (
+                l.config.dgi_require_calibration,
+                l.sources.dgi_require_calibration
+            ),
+            (true, Source::Env)
+        );
+        let l = load_case(&[], Some(r#"{"dgi_require_calibration": true}"#));
+        assert_eq!(
+            (
+                l.config.dgi_require_calibration,
+                l.sources.dgi_require_calibration
+            ),
+            (true, Source::File)
+        );
+        // Default is fail-open (false) until live calibration records ship.
+        let l = load_case(&[], None);
+        assert_eq!(
+            (
+                l.config.dgi_require_calibration,
+                l.sources.dgi_require_calibration
+            ),
+            (false, Source::Default)
+        );
+        assert_eq!(
+            parse_config_value("dgi_require_calibration", "true").unwrap(),
+            serde_json::json!(true)
+        );
+    }
+
+    #[test]
+    fn dgi_force_calibration_override_tracks_explicit_margin_only() {
+        let l = load_case(&[], None);
+        assert!(!l.config.dgi_force_calibration_override(), "default margin must not force the probe");
+        let l = load_case(
+            &[("CASTOR_DGI_REJECT_MARGIN", "-1.0")],
+            Some(r#"{"dgi_reject_margin": 2.5}"#),
+        );
+        assert!(l.config.dgi_force_calibration_override());
+        assert_eq!(l.config.dgi_reject_margin, -1.0);
+        let l = load_case(&[], Some(r#"{"dgi_reject_margin": 1.25}"#));
+        assert!(l.config.dgi_force_calibration_override());
+        assert_eq!(l.config.dgi_reject_margin, 1.25);
+    }
+
+    #[test]
     fn dgi_kns_rendered_in_format_loaded() {
         let l = load_case(&[], None);
         let out = crate::config::format_loaded(&l);
@@ -3513,6 +3650,7 @@ mod tests {
             "dgi_reasoning_effort",
             "dgi_timeout_secs",
             "dgi_fail_open",
+            "dgi_require_calibration",
         ] {
             assert!(
                 out.contains(key),
@@ -3945,6 +4083,38 @@ mod tests {
         match prev {
             Some(v) => unsafe { std::env::set_var("CASTOR_STATE_DIR", v) },
             None => unsafe { std::env::remove_var("CASTOR_STATE_DIR") },
+        }
+    }
+
+    /// `config_get("dgi_require_calibration")` resolves both the value and
+    /// the provenance from the effective config instead of falling through
+    /// to `Source::Default` in `Sources::of`.
+    #[test]
+    fn config_get_dgi_require_calibration_reports_value_and_source() {
+        let (dir, _guard_dir) = tmp_dir();
+        std::fs::write(
+            dir.join("config.json"),
+            "{\"dgi_require_calibration\": true}",
+        )
+        .unwrap();
+        let _lock = ENV_LOCK.blocking_lock();
+        // SAFETY: ENV_LOCK serializes all env mutations in the test suites.
+        let prev_state = std::env::var("CASTOR_STATE_DIR").ok();
+        let prev_require = std::env::var("CASTOR_DGI_REQUIRE_CALIBRATION").ok();
+        unsafe {
+            std::env::set_var("CASTOR_STATE_DIR", &dir);
+            std::env::remove_var("CASTOR_DGI_REQUIRE_CALIBRATION");
+        }
+        let (value, source) = config_get("dgi_require_calibration").unwrap();
+        assert_eq!(value, serde_json::json!(true));
+        assert_eq!(source, Source::File);
+        match prev_state {
+            Some(v) => unsafe { std::env::set_var("CASTOR_STATE_DIR", v) },
+            None => unsafe { std::env::remove_var("CASTOR_STATE_DIR") },
+        }
+        match prev_require {
+            Some(v) => unsafe { std::env::set_var("CASTOR_DGI_REQUIRE_CALIBRATION", v) },
+            None => unsafe { std::env::remove_var("CASTOR_DGI_REQUIRE_CALIBRATION") },
         }
     }
 

@@ -12,7 +12,7 @@ in order. Do not open other cards. Facts live in the cards, not here.
 | Profile fields, discovery, `max_slots` / health, `switch_profile` | [../objects/engine-profile.md](../objects/engine-profile.md), then [../processes/profile-switch.md](../processes/profile-switch.md) |
 | Background jobs, timeout promotion, `<background-job-completed>` | [../objects/job-registry.md](../objects/job-registry.md), then [../objects/tool-sandbox.md](../objects/tool-sandbox.md) |
 | Prompt bytes, tool descriptions, dispatch protocol, `castor contracts` | [../objects/contracts.md](../objects/contracts.md), then the owning object card |
-| `read_only`, sandbox refusals, AST gate, Code Mode proxies | [../objects/tool-sandbox.md](../objects/tool-sandbox.md), then [../objects/contracts.md](../objects/contracts.md) |
+| `AccessClass::ReadOnly` paths, read-only bash scheduling, sandbox refusals, AST gate, Code Mode proxies | [../objects/tool-sandbox.md](../objects/tool-sandbox.md), then [../objects/contracts.md](../objects/contracts.md) |
 | Wait endpoint, status port, MCP reload after a binary swap | [../processes/live-swap.md](../processes/live-swap.md), then [../processes/dispatch-http-wait.md](../processes/dispatch-http-wait.md) |
 
 ## External referrers

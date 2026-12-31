@@ -194,6 +194,16 @@ impl BackgroundJob {
         self.state.truncated.load(Ordering::SeqCst)
     }
 
+    /// Masked-failure marker for this job, if its exit code was 0 despite a
+    /// masking construct (`|`, `||`, `; echo`, ...) and a strong failure
+    /// marker in its captured output. Same rule as foreground `bash`.
+    pub fn masked_failure_marker(&self) -> Option<&'static str> {
+        let code = self.exit_code()?;
+        let (stdout, _) = self.read_stream(Stream::Stdout, 0);
+        let (stderr, _) = self.read_stream(Stream::Stderr, 0);
+        super::super::detect_masked_failure(&self.command, code, &stdout, &stderr)
+    }
+
     /// Wait until the child exits (or the wait deadline elapses), then return
     /// the exit code. A deadline elapse while still running yields `None`. The
     /// deadline is computed once, so a chatty job cannot stretch the wait past
@@ -503,11 +513,33 @@ impl BackgroundJobRegistry {
                 let guard = state.stderr.lock().unwrap_or_else(|e| e.into_inner());
                 String::from_utf8_lossy(&guard).replace("\r\n", "\n")
             };
+            let mut tail = completed_tail_preview(&stdout, &stderr);
+            // Surface masked failures in proactive completion notices too:
+            // exit 0 with a masking construct but a strong failure marker
+            // is a failure, even though the child reported success.
+            let command = self
+                .inner
+                .commands
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(id)
+                .cloned()
+                .unwrap_or_default();
+            if let Some(marker) =
+                super::super::detect_masked_failure(&command, exit_code, &stdout, &stderr)
+            {
+                if !tail.is_empty() {
+                    tail.push('\n');
+                }
+                tail.push_str(&format!(
+                    "[masked failure: exit code 0 from a command with a pipe/masking operator, but output contains '{marker}'; treating this command as failed]"
+                ));
+            }
             notices.push(CompletedJobNotice {
                 job_id: id.clone(),
                 exit_code,
                 elapsed_ms: state.started.elapsed().as_millis() as u64,
-                tail: completed_tail_preview(&stdout, &stderr),
+                tail,
             });
         }
         notices
@@ -731,16 +763,46 @@ pub async fn spawn_background(
     cwd: &std::path::Path,
     sandbox_cfg: &crate::config::SandboxConfig,
 ) -> io::Result<BackgroundJob> {
+    spawn_background_with_engine_target(registry, cmd, cwd, sandbox_cfg, None).await
+}
+
+/// Like [`spawn_background`] with an explicit managed-engine process target
+/// for the shell policy's engine-kill protection.
+pub async fn spawn_background_with_engine_target(
+    registry: &BackgroundJobRegistry,
+    cmd: &str,
+    cwd: &std::path::Path,
+    sandbox_cfg: &crate::config::SandboxConfig,
+    engine_target: Option<&super::scanner::EngineProcessTarget>,
+) -> io::Result<BackgroundJob> {
     let resolved = crate::tools::sandbox::resolve_workspace_root(cwd)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
     let home_str =
         super::scanner::resolve_home().unwrap_or_else(|| super::scanner::DEFAULT_HOME.to_string());
     let home = std::path::Path::new(&home_str);
-    super::scanner::validate_with_context(cmd, &resolved, home, sandbox_cfg.level)
-        .map_err(|e| io::Error::other(e.to_string()))?;
+    let env_target;
+    let target = match engine_target {
+        Some(t) => Some(t),
+        None => {
+            env_target = super::scanner::EngineProcessTarget::from_env();
+            (!env_target.is_empty()).then_some(&env_target)
+        }
+    };
+    super::scanner::validate_with_context_for_engine(
+        cmd,
+        &resolved,
+        home,
+        sandbox_cfg.level,
+        target,
+    )
+    .map_err(|e| io::Error::other(e.to_string()))?;
 
-    let scratch_tmp = resolved.join(".scratch").join("tmp");
-    let _ = std::fs::create_dir_all(&scratch_tmp);
+    let scratch_tmp = crate::scratch::safe_scratch_tmp_dir(&resolved, true).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            crate::scratch::unsafe_scratch_message(&resolved.join(".scratch").join("tmp")),
+        )
+    })?;
     let mut child_env = crate::tools::sandbox::env::scrubbed_child_env(
         sandbox_cfg,
         &scratch_tmp,
@@ -759,6 +821,8 @@ pub async fn spawn_background(
 
     let mut command = tokio::process::Command::new(crate::platform::bash_path());
     command
+        .arg("-o")
+        .arg("pipefail")
         .arg("-c")
         .arg(cmd)
         .current_dir(&resolved)
@@ -824,6 +888,47 @@ mod tests {
     fn temp_dir(name: &str) -> (std::path::PathBuf, crate::platform::TempDirGuard) {
         let guard = crate::platform::TempDirGuard::new(name);
         (guard.path().to_path_buf(), guard)
+    }
+
+    #[tokio::test]
+    async fn background_job_refuses_linked_scratch_components() {
+        for link_tmp in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let ws = tmp.path().join("ws");
+            let target = tmp.path().join("target");
+            std::fs::create_dir_all(&ws).unwrap();
+            if link_tmp {
+                std::fs::create_dir_all(ws.join(".scratch")).unwrap();
+            }
+            std::fs::create_dir_all(&target).unwrap();
+            let link = if link_tmp {
+                ws.join(".scratch").join("tmp")
+            } else {
+                ws.join(".scratch")
+            };
+            crate::scratch::require_dir_link(&link, &target);
+
+            let registry = BackgroundJobRegistry::new();
+            let err = match spawn_background(
+                &registry,
+                "echo must-not-run",
+                &ws,
+                &crate::config::SandboxConfig::default(),
+            )
+            .await
+            {
+                Ok(_) => panic!("a linked scratch component must be refused"),
+                Err(e) => e,
+            };
+            assert!(
+                err.to_string().contains("refusing"),
+                "refusal must be explicit: {err}"
+            );
+            assert!(
+                std::fs::read_dir(&target).unwrap().next().is_none(),
+                "background jobs must not create/write through a linked scratch component"
+            );
+        }
     }
 
     #[tokio::test]
@@ -981,6 +1086,30 @@ mod tests {
         assert!(
             registry.take_newly_completed().is_empty(),
             "each exit must be reported exactly once"
+        );
+    }
+
+    #[tokio::test]
+    async fn take_newly_completed_surfaces_masked_failure() {
+        let (dir, _guard) = temp_dir("castor_jobs_masked");
+        let registry = BackgroundJobRegistry::new();
+        let job = spawn_background(
+            &registry,
+            "echo '1 failed, 2 passed'; echo done",
+            &dir,
+            &crate::config::SandboxConfig::default(),
+        )
+        .await
+        .unwrap();
+        job.wait_exit(Duration::from_secs(10)).await;
+        assert_eq!(job.exit_code(), Some(0));
+        assert!(job.masked_failure_marker().is_some());
+        let notices = registry.take_newly_completed();
+        assert_eq!(notices.len(), 1, "one exited job reported: {notices:?}");
+        assert!(
+            notices[0].tail.contains("masked failure"),
+            "completion notice must surface the masked failure: {}",
+            notices[0].tail
         );
     }
 

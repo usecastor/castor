@@ -17,7 +17,7 @@ ghost rule) lives in [CONTEXT.md](CONTEXT.md).
 | [engine-profile.md](objects/engine-profile.md) | `EngineProfileConfig` data plus generic `/health`/`/props` slot/health discovery |
 | [job-registry.md](objects/job-registry.md) | Per-session background jobs and proactive `<background-job-completed>` delivery |
 | [contracts.md](objects/contracts.md) | Canonical Cloud/Local LLM contract registry and `castor contracts --check` drift gate |
-| [tool-sandbox.md](objects/tool-sandbox.md) | `read_only` native gate plus Code Mode enforcement over the shared sandbox policy |
+| [tool-sandbox.md](objects/tool-sandbox.md) | Shared sandbox policy, `AccessClass` path classification, and the scheduler's read-only bash classifier |
 
 ### Processes (`map/processes/`)
 

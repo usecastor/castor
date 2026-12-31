@@ -7,8 +7,8 @@ per-session leases, and the long-poll status server.
 
 ## Files owned
 
-`mod.rs`, `registry.rs`, `semaphore.rs`, `session_lease.rs`,
-`wait.rs`, `trace.rs`, `trace.html`.
+`mod.rs`, `preflight.rs`, `registry.rs`, `semaphore.rs`, `session_lease.rs`,
+`verification.rs`, `wait.rs`, `trace.rs`, `trace.html`.
 
 ## Inputs and dependencies
 

@@ -37,15 +37,20 @@ engine `max_slots` and regulated by AIMD). Every ack carries live \
 `slots: active/cwnd (free: K, cap: M)` — read capacity there, never poll \
 for it. Give concurrent tasks distinct `session_id`s and disjoint \
 files/modules; reuse a warm `session_id` only for sequential follow-ups. \
-Use `read_only: true` for read-only audits/research (bypasses DGI, safe \
-concurrently in the same `cwd`). \
 Every dispatch spawns-and-detaches immediately and returns exactly one \
 HTTP wait command (`/task/{id}/wait` for one task, or \
-`/tasks/wait?ids=...&mode=all|any` for batches) — run it and wait; do not \
-poll status in a loop. \
+`/tasks/wait?ids=...&mode=any` for batches) — run it and wait; if a batch \
+returns `next_wait_url` for pending tasks, chain that URL until all are \
+terminal; do not poll status in a loop. \
 State goal, scope, and verification command in each prompt; do not restate \
 repo standing rules (`AGENTS.md`/`CONTEXT.md`) or micromanage. Match \
 `reasoning_effort` (`low`|`medium`|`high`|`xhigh`) to task complexity. \
+For verification-heavy changes, spawn an implementer agent and an \
+independent tester agent in distinct sessions on the same `cwd`: pass the \
+implementer task id, changed files, and exact verification command to the \
+tester, whose prompt asks it to design and run adversarial tests that could \
+fail the change; on failure dispatch a fix and re-test. The tester is \
+full-tool; keep both prompts generic. \
 Manage the engine generically with castor_server (status, start, stop, \
 restart, profiles, switch_profile, set_concurrency). Require verification \
 before closing, and write plain present-state docs — no changelogs, \
@@ -104,34 +109,42 @@ Operating contract for the cloud client and the local peer engineer
    task or phase; a shared id serializes on the session lease. For
    parallel writes in the same repo, assign disjoint files/modules so
    workers never edit the same file concurrently.
-5. **Read-only work:** pass `read_only: true` for audits, surveys, and
-   research — it restricts the worker to read-only tools (native and
-   Code Mode), bypasses DGI, and is safe to run concurrently in the same
-   `cwd`.
-6. **Prompt hygiene:** state goal + scope + verification command, cleanly
+5. **Prompt hygiene:** state goal + scope + verification command, cleanly
    and without micromanaging line-by-line. Never paste repo standing
    rules (`NEVER commit/push`, build workarounds, or other invariants
    that live in `AGENTS.md`/`CONTEXT.md`) into prompts, and do not ban
    `.scratch`/`tmp` — the peer handles scratch hygiene itself.
-7. **Effort and context:** match `reasoning_effort`
+6. **Effort and context:** match `reasoning_effort`
    (`low`|`medium`|`high`|`xhigh`, case-sensitive) to task complexity;
    omit it to inherit the configured tier. Reuse a warm session within
    one cohesive task or phase and rotate to a fresh `session_id` when
    switching repositories or phases, or as `last_prompt_tokens` on
    `castor_task` shows the session approaching compaction — judge the
    window from live signals, not fixed token counts.
+7. **Verification pairing:** for verification-heavy changes, spawn an
+   implementer agent and an independent tester agent in distinct sessions
+   on the same `cwd` — give them distinct `session_id`s and do not reuse
+   the implementer's session for the tester. After the implementer
+   completes, pass its task id, the changed files, and the exact verification command
+   to the tester. The tester's prompt asks it to
+   design and run adversarial tests that could fail the change, rather
+   than merely re-running the implementer's checks; the tester is
+   full-tool. On failure, dispatch a fix and re-test until the change
+   survives independent adversarial verification. Keep both prompts
+   generic (goal + scope + verification command), without baking
+   workflow- or domain-specific rules into the local worker.
 
 ## 3. Waiting (HTTP-Only)
 
 Every `castor_coworker` dispatch spawns-and-detaches immediately (zero
 inline sync window) and returns exactly ONE HTTP wait command: the
 single-task form `/task/{id}/wait?timeout_s=3600`, or the batch form
-`/tasks/wait?ids=id1,id2,...&mode=all&timeout_s=3600` (the endpoint also
-accepts `mode=any`, which wakes on the first terminal id and returns a
-`next_wait_url` for the pending ids). Run the wait command and wait for
-its completion; do not poll `castor_task` status in a loop. Completed
-tasks deliver the full report end-to-end, including any workspace diff
-and executed-command ledger.
+`/tasks/wait?ids=id1,id2,...&mode=any&timeout_s=3600`. A batch `mode=any`
+wait wakes on the first terminal id and returns a `next_wait_url` for the
+pending ids: run that URL next and chain until no pending ids remain;
+do not poll `castor_task` status in a loop. Completed tasks deliver the full
+report end-to-end, including any workspace diff and executed-command
+ledger, on the sync completion, wait, and status surfaces.
 
 ## 4. Engine & Profiles
 
@@ -190,9 +203,7 @@ Parameters (CoworkerParams):
   spawn.
 - tasks (optional): batch dispatch of 1..=8 items in one call; each
   item carries its own prompt and optional cwd/session/reasoning/
-  extensions/skills/test_command/timeout_ms/read_only.
-- read_only (optional): restrict the dispatch to read-only tools
-  (native and Code Mode); DGI is bypassed.
+  extensions/skills/test_command/timeout_ms.
 - session_id (optional): named persistent session; omitting it
   auto-generates a collision-resistant `castor_session_{epoch_ms}_{seq}`
   id.
@@ -208,9 +219,10 @@ Parameters (CoworkerParams):
   discovered skill is indexed, and with it only the named skills are
   injected.
 - test_command (optional): required verification command; the worker
-  injects it on the user turn and the post-mutation verification latch
-  counts only a bash invocation containing this exact command as
-  verification.
+  injects it on the user turn, the durable post-mutation verification latch
+  counts only a successful bash invocation containing this exact command as
+  verification (unrelated bash never disarms it), and a finish while edits
+  are unverified or the last verification failed is refused until it passes.
 - timeout_ms (optional): wall-clock session ceiling, clamped into
   [mcp::TIMEOUT_MS_MIN, mcp::TIMEOUT_MS_MAX] (10,000 ms ..= 3,600,000
   ms).
@@ -219,10 +231,12 @@ Return contract: every dispatch spawns-and-detaches immediately and
 returns ONE ultra-compact ack carrying task ID(s), session(s), status,
 live `slots: active/cwnd (free: K, cap: M)`, and exactly one HTTP
 long-poll curl command (`/task/{id}/wait?timeout_s=3600` for one task,
-`/tasks/wait?ids=id1,id2,...&mode=all&timeout_s=3600` for a batch). On
-completion the peer automatically attaches a workspace git diff (when
-files changed) and an executed-command ledger, so no follow-up call is
-ever needed just to request diffs.";
+`/tasks/wait?ids=id1,id2,...&mode=any&timeout_s=3600` for a batch). A batch
+`mode=any` response carries `next_wait_url` for any pending ids; chain it
+until all tasks are terminal instead of polling. On completion the peer
+automatically attaches a workspace git diff (when files changed) and an
+executed-command ledger, so no follow-up call is ever needed just to
+request diffs.";
 
 /// Contract for the `castor_task` MCP tool: lifecycle and telemetry
 /// actions, including the live telemetry every read surface carries.
@@ -232,14 +246,14 @@ Schema enum TaskActionKind):
 - status (task_id required): live status line for queued/executing tasks
   (surfaces turn number, token metrics, and the last tool from the
   session ledger), plus terminal results, reasons, and wait commands.
-  The header carries `read_only`, `last_prompt_tokens`, and
-  `queue_reason` (one of `session_lease`, `aimd_kv_pressure`,
-  `slot_cap`, or `-` when not queued), followed by the live
-  `slots: active/cwnd (free: K, cap: M)` line.
+  The header carries `last_prompt_tokens` and `queue_reason` (one of
+  `session_lease`, `aimd_kv_pressure`, `slot_cap`, or `-` when not
+  queued), followed by the live `slots: active/cwnd (free: K, cap: M)`
+  line.
 - list: all active (queued/executing) tasks plus the 10 newest terminal
-  tasks (one compact line each with the same `read_only`,
-  `last_prompt_tokens`, and `queue_reason` columns, and the live
-  `slots` line); optional `limit` (1..=100) widens the terminal window,
+  tasks (one compact line each with the same `last_prompt_tokens` and
+  `queue_reason` columns, and the live `slots` line); optional `limit`
+  (1..=100) widens the terminal window,
   and a footer names how many older terminal tasks remain hidden.
 - stats: operational telemetry rollup (token totals, task status counts,
   tool-call totals, decode/prefill TPS from the current engine cohort,
@@ -277,8 +291,7 @@ repository work; the cloud peer dispatches here instead of touching files, \
 git, cargo, tests, or the web itself. Single or 1..=8 batch slices in a \
 sandbox: file I/O with image & PDF inspection (read_file, write_file, \
 edit_file, list_dir, search_code), Git & Python via isolated bash, \
-background job control (job), and web research (web). Set read_only for \
-audits and research.";
+background job control (job), and web research (web).";
 
 pub const COWORKER_TOOL_DESCRIPTION_AST: &str = "\
 Autonomous Senior Peer Engineer (Castor harness) — the sole executor of all \
@@ -286,15 +299,14 @@ repository work; the cloud peer dispatches here instead of touching files, \
 git, cargo, tests, or the web itself. Single or 1..=8 batch slices in a \
 sandbox: file I/O with image & PDF inspection (read_file, write_file, \
 edit_file, list_dir, search_code), Git & Python via isolated bash, \
-background job control (job), and web research (web). Set read_only for \
-audits and research. The `ast` feature gates the write-path syntax \
-validation, not a separate advertised tool surface.";
+background job control (job), and web research (web). The `ast` feature \
+gates the write-path syntax validation, not a separate advertised tool \
+surface.";
 
 pub const TASK_TOOL_DESCRIPTION: &str = "\
 Manage coworker tasks and telemetry: live metrics and output (status), \
 list tasks (list), telemetry (stats), or cancel (cancel, cancel_all, kill). \
-Status and list report read_only, last_prompt_tokens, queue_reason, and \
-live slots. The cloud peer dispatches work to the local peer and observes \
+Status and list report last_prompt_tokens, queue_reason, and live slots. The cloud peer dispatches work to the local peer and observes \
 it here. Wait for a background task with the HTTP long-poll wait command \
 its dispatch returns.";
 
@@ -316,11 +328,19 @@ flips to RejectedDecomposition, and the client receives:
 model decomposition gatekeeper ... Decompose into a single-concern slice
 (one subsystem, one verification gate) and re-dispatch.` A probe
 failure fails the task as Failed with the unadulterated DgiProbeError
-(fail-closed unless config `dgi_fail_open`). Warm sessions with a
+(fail-closed unless config `dgi_fail_open`). An ambiguous one-sided probe
+(only one choice present in top_logprobs, so no sound log-odds margin
+exists) is never a calibrated reject/admit: it emits an AMBIGUOUS ledger
+event (`source: ambiguous_one_sided`, `margin: null`) and follows
+`dgi_require_calibration` (default fail-open ADMIT with a loud warning;
+explicit strict fails closed with DgiAmbiguousError). Missing per-model calibration
+follows `dgi_require_calibration` (default fail-open with a loud
+CALIBRATION_MISSING ledger event; explicit strict fails closed with
+DgiCalibrationError; a malformed registry always fails closed). Warm sessions with a
 verified prior admit bypass the probe entirely (warm_session_bypass).
-`read_only` dispatches bypass DGI entirely, and rubric clause (3)
-already admits read-only surveys and audits of any breadth — a
-read-only dispatch is never OVERLOADED for file count alone.";
+DGI applies to every dispatch; rubric clause (3) admits surveys and
+audits that only inspect files, so such a dispatch is never OVERLOADED
+for file count alone.";
 
 /// Status/wait-surface contract: how the Cloud client observes a
 /// backgrounded dispatch.
@@ -328,17 +348,18 @@ const STATUS_WAIT_CONTRACT: &str = "\
 HTTP-only waiting. Every dispatch spawns-and-detaches immediately with
 zero inline sync window and returns exactly one HTTP long-poll wait
 command: `/task/{id}/wait?timeout_s=3600` for a single task, or
-`/tasks/wait?ids=id1,id2,...&mode=all&timeout_s=3600` for a batch (the
-endpoint also accepts `mode=any`, waking on the first terminal id and
-returning a `next_wait_url` for the pending ids). Running the curl wait
-command is one of the only two cloud-direct shell actions allowed (the
-other: host actions strictly outside the coworker sandbox). Run the
-wait command and wait for its completion; do not poll castor_task
-status in a loop. The `castor_task` MCP tool has no blocking wait
-action. The status surface reports the honest lifecycle: queued ->
-executing -> completed | completed_with_salvage | failed |
-rejected_decomposition | cancelled, with live `slots`, `read_only`,
-`last_prompt_tokens`, and `queue_reason` on every read.";
+`/tasks/wait?ids=id1,id2,...&mode=any&timeout_s=3600` for a batch. A
+batch `mode=any` wait wakes on the first terminal id and returns a
+`next_wait_url` for the pending ids; chain that URL until all tasks are
+terminal. Running the curl wait command is one of the only two
+cloud-direct shell actions allowed (the other: host actions strictly
+outside the coworker sandbox). Run the wait command and wait for its
+completion; do not poll castor_task status in a loop. The `castor_task`
+MCP tool has no blocking wait action. The status surface reports the
+honest lifecycle: queued -> executing -> completed |
+completed_with_salvage | failed | rejected_decomposition | cancelled,
+with live `slots`, `last_prompt_tokens`, and `queue_reason` on every
+read, and the same completed-task receipt data as wait.";
 
 /// Build all Cloud-facing contract entries.
 pub fn entries() -> Vec<ContractEntry> {
@@ -440,19 +461,17 @@ mod tests {
                 "AIMD",
                 "slots: active/cwnd (free: K, cap: M)",
                 "1..=8",
-                "read_only",
                 "distinct",
                 "/task/{id}/wait",
                 "/tasks/wait",
-                "mode=all",
+                "mode=any",
+                "next_wait_url",
             ] {
                 assert!(body.contains(needle), "{name} missing '{needle}'");
             }
-            // The batch wait endpoint accepts mode=any (first-terminal
-            // wake); the handshake summary may spell it as `mode=all|any`.
             assert!(
-                body.contains("mode=any") || body.contains("mode=all|any"),
-                "{name} must document the mode=any batch wait form"
+                !body.contains("read_only") && !body.contains("read-only"),
+                "{name} must not mention read_only"
             );
             // Zero inline sync window: no short-task direct-return claim.
             for banned in [
@@ -489,7 +508,8 @@ mod tests {
             "slots: active/cwnd (free: K, cap: M)",
             "/task/{id}/wait",
             "/tasks/wait",
-            "mode=all",
+            "mode=any",
+            "next_wait_url",
         ] {
             assert!(
                 COWORKER_TOOL_CONTRACT.contains(needle),
@@ -536,7 +556,6 @@ mod tests {
     #[test]
     fn task_and_server_surfaces_pin_live_telemetry_and_generic_profiles() {
         for needle in [
-            "read_only",
             "last_prompt_tokens",
             "queue_reason",
             "session_lease",
@@ -635,6 +654,40 @@ mod tests {
         assert!(COWORKER_TOOL_CONTRACT.contains("10,000"));
         assert!(COWORKER_TOOL_CONTRACT.contains("3,600,000"));
         assert!(COWORKER_TOOL_CONTRACT.contains("1..=8"));
+    }
+
+    /// Verification pairing: both dispatch-facing surfaces tell the cloud
+    /// orchestrator how to pair an implementer with an independent,
+    /// full-tool tester in a distinct session on the same cwd.
+    #[test]
+    fn dispatch_surfaces_pin_verification_pairing() {
+        for (name, body) in [
+            ("SERVER_INSTRUCTIONS", SERVER_INSTRUCTIONS),
+            ("LEAD_ARCHITECT_PROTOCOL", LEAD_ARCHITECT_PROTOCOL),
+        ] {
+            for needle in [
+                "implementer",
+                "independent tester",
+                "distinct sessions",
+                "same `cwd`",
+                "task id",
+                "changed files",
+                "exact verification command",
+                "adversarial tests",
+                "full-tool",
+                "fix",
+                "re-test",
+            ] {
+                assert!(
+                    body.contains(needle),
+                    "{name} missing verification-pairing guidance '{needle}'"
+                );
+            }
+            assert!(
+                !body.contains("read_only") && !body.contains("read-only"),
+                "{name} must not mention read_only"
+            );
+        }
     }
 
     #[test]

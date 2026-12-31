@@ -261,6 +261,7 @@ mod tests {
         assert_eq!(crate::tools::fs::MAX_READ_OUTPUT_BYTES, 10_240);
         assert_eq!(crate::tools::fs::MAX_TOTAL_READ_BYTES, 12_288);
         assert_eq!(crate::runner::skeleton::SPILL_THRESHOLD_BYTES, 16_384);
+        #[cfg(feature = "ast")]
         assert_eq!(crate::tools::ast::MAX_MATCHES, 25);
     }
 

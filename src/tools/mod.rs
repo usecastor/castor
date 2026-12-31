@@ -4,9 +4,11 @@
 //! [`crate::runner::ToolExecutor`] that routes tool calls to filesystem,
 //! sandboxed shell, web search/fetch, or stdio extensions.
 //!
-//! Capability gates: the default build exposes the ten-tool workspace
+//! Capability gates: the default build exposes the eleven-tool workspace
 //! surface (file I/O, search, shell, merged `job` + `web` tools, the
-//! `execute` Code-Mode REPL, and the `finish` control-flow tool). The `ast`
+//! `execute` Code-Mode REPL, the `finish` control-flow tool, and the
+//! conditionally advertised `delegate` tool when a delegator is installed and
+//! the delegation kill-switch/depth allow it). The `ast`
 //! feature gates the write-path AST syntax validation; the structural
 //! `ast_search` / `ast_replace` tools are not advertised and remain reachable
 //! only through their hidden `#[cfg(feature = "ast")]` dispatch arms.
@@ -18,13 +20,16 @@
 #[cfg(feature = "ast")]
 pub mod ast;
 pub mod codemode;
+pub mod delegate;
 pub mod extensions;
 pub mod fs;
 #[cfg(feature = "ast")]
 pub mod graph;
 pub mod sandbox;
 pub mod shell;
+mod validate;
 pub mod web;
+pub mod write_lock;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -58,27 +63,338 @@ pub fn clamp_bash_timeout_ms(ms: u64) -> u64 {
     ms.clamp(BASH_TIMEOUT_MS_MIN, BASH_TIMEOUT_MS_MAX)
 }
 
-/// Canonicalize a dot-prefixed builtin tool name: when the name contains `.`
-/// and its last segment is a known builtin, return the bare builtin name
-/// (e.g. `bash.bash` / `ns.bash` -> `bash`, `read_file.read_file` ->
-/// `read_file`). Unknown or MCP-extension names (last segment not a builtin)
+/// Strong failure markers in shell output. Used only by the masked-failure
+/// safety net (see [`detect_masked_failure`]) so ordinary output that merely
+/// mentions a word like "error" is never misclassified. Covers the real
+/// test/build runners: cargo, pytest/unittest, Go, and Python tracebacks.
+/// `N failed` counts are handled separately (they need a digit before the
+/// word, see [`output_failure_marker`]).
+const MASKED_FAILURE_MARKERS: &[&str] = &[
+    "test result: FAILED",
+    "error[E",
+    "error: could not compile",
+    "could not compile",
+    "error: aborting due to",
+    "Traceback (most recent call last)",
+    "FAILED (",
+    "FAILED ",
+    "--- FAIL:",
+    "FAIL\t",
+    "AssertionError",
+];
+
+/// Remove quoted spans and escapes from a shell command line so operator
+/// detection only sees actually-shell-parsed syntax. A `|` inside
+/// `grep "a|b"` is data, not a pipe.
+fn shell_unquoted_text(cmd: &str) -> String {
+    let mut out = String::with_capacity(cmd.len());
+    let mut chars = cmd.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                for q in chars.by_ref() {
+                    if q == '\'' {
+                        break;
+                    }
+                }
+                out.push(' ');
+            }
+            '"' => {
+                while let Some(q) = chars.next() {
+                    if q == '\\' {
+                        let _ = chars.next();
+                    } else if q == '"' {
+                        break;
+                    }
+                }
+                out.push(' ');
+            }
+            '\\' => {
+                let _ = chars.next();
+                out.push(' ');
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// First word of each `;`/`|`/`&&`/`||`-separated segment of `unquoted`
+/// (env assignments skipped, basename only). `unquoted` must already have
+/// quoted spans removed by [`shell_unquoted_text`].
+fn segment_heads(unquoted: &str) -> Vec<String> {
+    let mut heads = Vec::new();
+    let mut words: Vec<String> = Vec::new();
+    let flush = |words: &mut Vec<String>, heads: &mut Vec<String>| {
+        for w in words.drain(..) {
+            if w.contains('=') && w.split('=').next().is_some_and(|k| {
+                !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            }) {
+                continue;
+            }
+            heads.push(
+                w.rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or(&w)
+                    .trim_end_matches(".exe")
+                    .to_ascii_lowercase(),
+            );
+            break;
+        }
+    };
+    let mut cur = String::new();
+    let mut chars = unquoted.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '|' | ';' | '\n' => {
+                if !cur.is_empty() {
+                    words.push(std::mem::take(&mut cur));
+                }
+                flush(&mut words, &mut heads);
+                if c == '|' && chars.peek() == Some(&'|') {
+                    chars.next();
+                }
+            }
+            '&' if chars.peek() == Some(&'&') => {
+                if !cur.is_empty() {
+                    words.push(std::mem::take(&mut cur));
+                }
+                flush(&mut words, &mut heads);
+                chars.next();
+            }
+            c if c.is_whitespace() => {
+                if !cur.is_empty() {
+                    words.push(std::mem::take(&mut cur));
+                }
+            }
+            _ => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    flush(&mut words, &mut heads);
+    heads
+}
+
+/// Whether `unquoted` (already quote-stripped) contains a single `&`
+/// backgrounding operator. `&&` is a list operator, not backgrounding;
+/// `>&` / `2>&1` / `>&2` are fd redirects and `&>` is a redirection, so
+/// an `&` immediately preceded by `>` or immediately followed by `>` is
+/// not backgrounding either.
+fn has_background_ampersand(unquoted: &str) -> bool {
+    let chars: Vec<char> = unquoted.chars().collect();
+    let mut idx = 0;
+    while idx < chars.len() {
+        if chars[idx] == '&' {
+            if chars.get(idx + 1) == Some(&'&') {
+                idx += 2;
+                continue;
+            }
+            if chars.get(idx + 1) == Some(&'>') {
+                idx += 1;
+                continue;
+            }
+            if idx > 0 && chars[idx - 1] == '>' {
+                idx += 1;
+                continue;
+            }
+            return true;
+        }
+        idx += 1;
+    }
+    false
+}
+
+/// True when `cmd` uses a shell construct that can make the shell exit 0 even
+/// though an earlier stage failed: any pipe (`|` / `||`), any `;` followed by
+/// another non-empty command (`pytest -q; ls`, `pytest -q; echo ok`), any
+/// newline-separated subsequent non-empty command (`pytest\necho ok`), or
+/// any background `&` (`printf '1 failed' & echo done` — the shell reports
+/// the foreground command's exit, not the backgrounded one's).
+fn command_can_mask_failure(cmd: &str) -> bool {
+    let unquoted = shell_unquoted_text(cmd);
+    if unquoted.contains('|') || has_background_ampersand(&unquoted) {
+        return true;
+    }
+    let mut segments = unquoted.split([';', '\n']);
+    let _ = segments.next();
+    segments.any(|seg| !seg.trim().is_empty())
+}
+
+/// Whether `cmd` is a pure, single-pipeline search or plain file-reading
+/// command: only `|` joins stages, every stage's head is a read-only
+/// search/reading utility (`grep`/`rg`/`egrep`/`fgrep`/`cat`/`head`/
+/// `tail`/`wc`), and no wrapper, so legitimate read-only
+/// searches printing failure strings as source lines are not
+/// reclassified. Multi-statement commands (`;`, newline, `&`, `||`, or
+/// `&&`) are never exempt — a later statement can hide a failing
+/// producer — and neither is any command with a wrapper head
+/// (`bash`/`sh`/`env`/`timeout`/...) in any stage, whose payload the
+/// head list alone cannot vouch for.
+fn is_search_pipeline(cmd: &str) -> bool {
+    let unquoted = shell_unquoted_text(cmd);
+    if unquoted.contains([';', '\n', '\r'])
+        || unquoted.contains("||")
+        || unquoted.contains("&&")
+        || has_background_ampersand(&unquoted)
+        // Process/command substitution spawns a producer the head list
+        // cannot vouch for (`cat <(printf ...)`, `grep "$(...)"`).
+        || unquoted.contains("<(")
+        || unquoted.contains(">(")
+        || unquoted.contains("$(")
+        || unquoted.contains('`')
+    {
+        return false;
+    }
+    let heads = segment_heads(&unquoted);
+    if heads.is_empty() {
+        return false;
+    }
+    const WRAPPERS: &[&str] = &[
+        "bash", "sh", "dash", "zsh", "env", "timeout", "sudo", "doas", "nice", "xargs", "stdbuf",
+        "cmd", "powershell", "pwsh", "time", "exec", "nohup", "setsid",
+    ];
+    // `sed`/`awk` are excluded: their programs can execute commands
+    // (`awk 'BEGIN{system(...)}'`) or synthesise output (`sed s///`).
+    const SEARCH_HEADS: &[&str] = &["grep", "rg", "egrep", "fgrep", "cat", "head", "tail", "wc"];
+    !heads.iter().any(|h| WRAPPERS.contains(&h.as_str()))
+        && heads.iter().all(|h| SEARCH_HEADS.contains(&h.as_str()))
+}
+
+/// Strong failure marker in captured output, if any: a literal marker from
+/// [`MASKED_FAILURE_MARKERS`], a counted `N failed` (pytest summary), or a
+/// bare Go `FAIL` line.
+fn output_failure_marker(combined: &str) -> Option<&'static str> {
+    if let Some(marker) = MASKED_FAILURE_MARKERS
+        .iter()
+        .copied()
+        .find(|marker| combined.contains(marker))
+    {
+        return Some(marker);
+    }
+    for line in combined.lines() {
+        let trimmed = line.trim();
+        if trimmed == "FAIL" {
+            return Some("FAIL");
+        }
+        let mut words = trimmed.split_whitespace().peekable();
+        while let Some(word) = words.next() {
+            if word.chars().all(|c| c.is_ascii_digit())
+                && words.peek().is_some_and(|next| {
+                    next.trim_end_matches([',', '.', ';', ':', ')'])
+                        == "failed"
+                })
+            {
+                return Some("N failed");
+            }
+        }
+    }
+    None
+}
+
+/// Masked-failure rule: only when the shell reported exit code 0, the command
+/// line contains a masking construct (a pipe/masking suffix outside quotes),
+/// AND the captured output contains a strong failure marker. This keeps
+/// ordinary `grep "test result: FAILED" file` output (no pipe) from being
+/// misclassified while catching `cargo test 2>&1 | tail` and similar.
+/// Pure single-pipeline stages (`grep`/`rg`/... only, joined by `|`) are
+/// exempt: they print failure strings as source lines by design.
+/// Whether `cmd` mentions a process-termination/discovery verb
+/// (`taskkill`, `Stop-Process`, `kill`, `pkill`, `killall`, `pgrep`) as a
+/// command head or after a control operator. Used only to decide when to
+/// re-probe the engine target; the scanner makes the binding decision.
+fn looks_like_kill_command(cmd: &str) -> bool {
+    // Whole-word scan of the raw text (including quoted wrapper payloads
+    // such as `bash -c 'kill 4242'`, which shell_unquoted_text would hide):
+    // over-matching only costs a re-probe, never a wrong decision.
+    cmd.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-')))
+        .filter(|w| !w.is_empty())
+        .any(|word| {
+            matches!(
+                word.to_ascii_lowercase().as_str(),
+                "taskkill" | "stop-process" | "spps" | "kill" | "pkill" | "killall" | "pgrep" | "wmic"
+            )
+        })
+}
+
+pub(crate) fn detect_masked_failure(
+    cmd: &str,
+    exit_code: i32,
+    stdout: &str,
+    stderr: &str,
+) -> Option<&'static str> {
+    if exit_code != 0 || !command_can_mask_failure(cmd) || is_search_pipeline(cmd) {
+        return None;
+    }
+    output_failure_marker(&format!("{stdout}\n{stderr}"))
+}
+
+/// Canonicalize a dot-prefixed builtin tool name. A name is recognized as a
+/// builtin when its last segment is a builtin (`ns.bash`, `read_file.read_file`),
+/// or when a leading segment is a builtin followed only by duplicate/variant
+/// segments rooted at it (`bash.bash`, `bash.bash_command`, `tools.bash.run`).
+/// Unknown / MCP-extension names (`ns.custom_tool`, `mcp.other.bash_alias`)
 /// and bare names pass through untouched.
 pub fn canonicalize_tool_name(name: &str) -> String {
-    if !name.contains('.') {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
         return name.to_string();
     }
-    let Some(last) = name.rsplit('.').next() else {
-        return name.to_string();
+    fn builtin(segment: &str) -> Option<&'static str> {
+        match segment.to_ascii_lowercase().as_str() {
+            "read_file" => Some("read_file"),
+            "write_file" => Some("write_file"),
+            "edit_file" => Some("edit_file"),
+            "list_dir" => Some("list_dir"),
+            "search_code" => Some("search_code"),
+            "bash" => Some("bash"),
+            "job" => Some("job"),
+            "job_output" => Some("job_output"),
+            "job_list" => Some("job_list"),
+            "job_kill" => Some("job_kill"),
+            "web" => Some("web"),
+            "web_search" => Some("web_search"),
+            "web_fetch" => Some("web_fetch"),
+            "execute" => Some("execute"),
+            "finish" => Some("finish"),
+            "delegate" => Some("delegate"),
+            "ast_search" => Some("ast_search"),
+            "ast_replace" => Some("ast_replace"),
+            _ => None,
+        }
+    }
+    if !trimmed.contains('.') {
+        return builtin(trimmed)
+            .map(str::to_string)
+            .unwrap_or_else(|| trimmed.to_string());
+    }
+    let parts: Vec<&str> = trimmed.split('.').filter(|p| !p.is_empty()).collect();
+    let Some(last) = parts.last() else {
+        return trimmed.to_string();
     };
-    if matches!(
-        last,
-        "read_file" | "write_file" | "edit_file" | "list_dir" | "search_code" | "bash"
-            | "job" | "web" | "execute" | "finish"
-    ) {
-        last.to_string()
-    } else {
-        name.to_string()
+    if let Some(canonical) = builtin(last) {
+        return canonical.to_string();
     }
+    // A builtin prefix with duplicate/variant trailing segments:
+    // `bash.bash_command`, `tools.bash.run`, `bash.bash.bash_command`.
+    for (i, part) in parts.iter().enumerate() {
+        if let Some(canonical) = builtin(part) {
+            let suffix = &parts[i + 1..];
+            if suffix.iter().all(|seg| {
+                let lower = seg.to_ascii_lowercase();
+                lower == canonical
+                    || lower.starts_with(&format!("{canonical}_"))
+                    || lower.starts_with(&format!("{canonical}-"))
+            }) {
+                return canonical.to_string();
+            }
+            if i == 0 {
+                return canonical.to_string();
+            }
+        }
+    }
+    trimmed.to_string()
 }
 
 /// The explicit termination tool name.
@@ -92,36 +408,6 @@ pub fn canonicalize_tool_name(name: &str) -> String {
 /// [`crate::runner::session`]; this constant is the single source of truth for
 /// its name so the schema, the session loop, and the salvage pass all agree.
 pub const FINISH_TOOL_NAME: &str = "finish";
-
-/// Whether a tool name is permitted under a `read_only` dispatch. The
-/// allowed set is exactly `read_file`, `list_dir`, `search_code`, `web`
-/// (plus its `web_search`/`web_fetch` aliases), `finish`, `execute`, and
-/// `bash` (whose command must additionally classify as read-only).
-pub fn is_read_only_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "read_file" | "list_dir" | "search_code" | "web" | "web_search" | "web_fetch" | FINISH_TOOL_NAME | codemode::TOOL_NAME | "bash"
-    )
-}
-
-/// Typed rejection for a non-read-only tool under a `read_only` dispatch.
-pub fn read_only_tool_error(name: &str) -> ToolError {
-    ToolError::Execute {
-        name: name.to_string(),
-        message: format!(
-            "read_only: tool '{name}' is not permitted in a read-only dispatch; allowed tools are read_file, list_dir, search_code, web, finish, execute, and read-only bash"
-        ),
-    }
-}
-
-/// Typed rejection for a mutating / background `bash` command under a
-/// `read_only` dispatch.
-pub fn read_only_bash_error(command: &str, reason: &str) -> ToolError {
-    ToolError::Execute {
-        name: "bash".to_string(),
-        message: format!("read_only: bash command '{command}' rejected ({reason}); only read-only bash commands are permitted"),
-    }
-}
 
 /// The aggregate tool executor providing all built-in capabilities and extensions.
 pub struct CompositeExecutor {
@@ -152,9 +438,21 @@ pub struct CompositeExecutor {
     /// The sandbox knobs every child spawn (shell, codemode) scrubs its
     /// environment with (config `sandbox_*` keys).
     sandbox_cfg: SandboxConfig,
-    /// Read-only dispatch: restrict to `read_file`, `list_dir`,
-    /// `search_code`, `web`, `finish`, and read-only `bash` commands.
-    read_only: bool,
+    /// Identity (pid(s) / executable basename(s) / engine port) of the
+    /// Castor-managed serving engine, passed to the shell policy so
+    /// model-initiated termination of the engine is refused. Derived from
+    /// config + state; never hardcoded. Refreshed on demand (see
+    /// [`Self::current_engine_target`]) before kill-like bash commands so
+    /// an engine restart is not protected only by a stale snapshot.
+    engine_target: shell::EngineProcessTarget,
+    /// Loaded config retained solely to re-probe the engine target on
+    /// demand; `None` when config loading failed (env-only target).
+    engine_config: Option<crate::config::Config>,
+    engine_state: Option<crate::state::StateDir>,
+    /// Optional bounded recursive-delegation boundary. When installed, the
+    /// `delegate` tool schema is advertised and dispatched; when absent the
+    /// tool is neither advertised nor callable.
+    delegator: Option<Arc<dyn delegate::Delegator>>,
 }
 
 impl CompositeExecutor {
@@ -184,6 +482,21 @@ impl CompositeExecutor {
             .as_ref()
             .map(|l| SandboxConfig::from_config(&l.config))
             .unwrap_or_default();
+        let engine_target = loaded
+            .as_ref()
+            .map(|l| {
+                shell::EngineProcessTarget::from_config_and_state(
+                    &l.config,
+                    &crate::state::StateDir::from_config(&l.config),
+                )
+            })
+            // Config load failure must not fail open to an empty target:
+            // fall back to the explicit env override (pid / exe names).
+            .unwrap_or_else(shell::EngineProcessTarget::from_env);
+        let engine_config = loaded.as_ref().map(|l| l.config.clone());
+        let engine_state = engine_config
+            .as_ref()
+            .map(crate::state::StateDir::from_config);
         let policy = sandbox::SandboxPolicy::for_workspace_with_config(
             &root,
             state_dir.as_deref(),
@@ -191,12 +504,18 @@ impl CompositeExecutor {
         );
         // The span-scoped syntax gate only exists with the `ast` feature; the
         // builder method is cfg-gated in lockstep so slim builds compile.
+        let lock_config = state_dir
+            .as_ref()
+            .map(|d| write_lock::PathLockConfig::new(d.join("locks")))
+            .unwrap_or_default();
         #[cfg(feature = "ast")]
         let ast_gate_mode = loaded.as_ref().map_or_default(|l| l.config.ast_gate_mode);
         #[cfg(feature = "ast")]
-        let fs = FsExecutor::with_policy(policy).with_ast_gate_mode(ast_gate_mode);
+        let fs = FsExecutor::with_policy(policy)
+            .with_ast_gate_mode(ast_gate_mode)
+            .with_write_lock_config(lock_config);
         #[cfg(not(feature = "ast"))]
-        let fs = FsExecutor::with_policy(policy);
+        let fs = FsExecutor::with_policy(policy).with_write_lock_config(lock_config);
         let searx_base =
             searxng_url.or_else(|| crate::tools::web::DEFAULT_SEARXNG.map(str::to_string));
         let mut web = WebClient::with_base_urls(searx_base, None);
@@ -220,8 +539,50 @@ impl CompositeExecutor {
             bash_timeout_ms,
             bash_bg_promote_on_timeout,
             sandbox_cfg,
-            read_only: false,
+            engine_target,
+            engine_config,
+            engine_state,
+            delegator: None,
         })
+    }
+
+    /// Install a delegation boundary on this executor. The `delegate` tool is
+    /// advertised in [`Self::tool_schemas`] and dispatched in
+    /// [`ToolExecutor::execute`] only when this is configured.
+    pub fn with_delegator(mut self, delegator: Arc<dyn delegate::Delegator>) -> Self {
+        self.delegator = Some(delegator);
+        self
+    }
+
+    /// Override the managed-engine process target used by the shell policy's
+    /// engine-kill protection.
+    pub fn with_engine_process_target(
+        mut self,
+        target: shell::EngineProcessTarget,
+    ) -> Self {
+        self.engine_target = target;
+        self
+    }
+
+    /// Engine target for a bash command: re-probe config/state (fresh
+    /// `engine.pid` + listener pids, merged into the stored target) when
+    /// the command looks kill-like, so an engine restart is protected by
+    /// its current pid/executable/port instead of only a stale snapshot.
+    /// Non-kill commands use the stored target unchanged (no probe cost).
+    fn current_engine_target(&self, cmd: &str) -> shell::EngineProcessTarget {
+        if !looks_like_kill_command(cmd) {
+            return self.engine_target.clone();
+        }
+        match (&self.engine_config, &self.engine_state) {
+            (Some(config), Some(state)) => {
+                shell::EngineProcessTarget::refresh_engine_target(
+                    &self.engine_target,
+                    config,
+                    state,
+                )
+            }
+            _ => self.engine_target.clone(),
+        }
     }
 
     /// Set the active task's working directory (canonicalized through the OS
@@ -253,21 +614,6 @@ impl CompositeExecutor {
         self.cwd
             .clone()
             .unwrap_or_else(|| self.workspace_root.clone())
-    }
-
-    /// Enable read-only mode: native dispatch and Code Mode `execute`
-    /// proxies are restricted to read-only tools (see
-    /// [`is_read_only_tool`]); `bash` is limited to commands classified
-    /// read-only by [`shell::readonly::is_read_only_bash_command`].
-    pub fn with_read_only(mut self, read_only: bool) -> Self {
-        self.read_only = read_only;
-        self.codemode = self.codemode.with_read_only(read_only);
-        self
-    }
-
-    /// Whether this executor is in read-only mode.
-    pub fn is_read_only(&self) -> bool {
-        self.read_only
     }
 
     /// Set an explicit WebClient (useful for testing with mock base URLs).
@@ -303,13 +649,17 @@ impl CompositeExecutor {
         {
             schemas[i] = web_tool_schema(false);
         }
-        if self.read_only {
-            schemas.retain(|s| matches!(s.name.as_str(), "read_file" | "list_dir" | "search_code" | "web" | "bash" | codemode::TOOL_NAME | FINISH_TOOL_NAME));
-        }
         if let Some(ref ext) = self.extensions {
             let mut ext_schemas = ext.tool_schemas();
             ext_schemas.sort_by(|a, b| a.name.cmp(&b.name));
             schemas.extend(ext_schemas);
+        }
+        if self
+            .delegator
+            .as_ref()
+            .is_some_and(|d| d.available() && delegate::delegation_enabled())
+        {
+            schemas.push(delegate::tool_schema());
         }
         schemas
     }
@@ -372,9 +722,13 @@ impl CompositeExecutor {
             .map(|n| n as usize)
             .unwrap_or(80);
 
+        let exit_code = job.exit_code();
         let mut text = String::new();
-        match job.exit_code() {
-            Some(code) => text.push_str(&format!("job {job_id}: exited with code {code}\n")),
+        match exit_code {
+            Some(0) => text.push_str(&format!("job {job_id}: exited with code 0\n")),
+            Some(code) => text.push_str(&format!(
+                "job {job_id}: exited with code {code} (non-zero exit: command failed)\n"
+            )),
             None => text.push_str(&format!("job {job_id}: running\n")),
         }
         for (label, stream) in [
@@ -403,7 +757,26 @@ impl CompositeExecutor {
         if job.truncated() {
             text.push_str("[output truncated: a stream exceeded its capture cap]\n");
         }
-        Ok(ToolOutcome::ok(text))
+        // Masked failure (exit 0 via a pipe/masking suffix, strong failure
+        // marker in the full captured output): an error, mirroring
+        // foreground `bash`. Detection runs on the full streams, not the
+        // tail-truncated display bodies.
+        let masked = job.masked_failure_marker();
+        if let Some(marker) = masked {
+            use std::fmt::Write;
+            let _ = writeln!(
+                text,
+                "[masked failure: exit code 0 from a command with a pipe/masking operator, but output contains '{marker}'; treating this command as failed]"
+            );
+        }
+        // Reading a finished job with a non-zero exit (or a masked
+        // failure) is a failed tool outcome; a running job or a clean
+        // exit stays a successful read.
+        if exit_code.is_some_and(|code| code != 0) || masked.is_some() {
+            Ok(ToolOutcome::error(text))
+        } else {
+            Ok(ToolOutcome::ok(text))
+        }
     }
 
     /// `job_kill`: terminate a background job's whole process tree.
@@ -616,9 +989,12 @@ fn web_tool_schema(search: bool) -> ToolSchema {
 /// The default surface is the ten-tool workspace set: `read_file`,
 /// `write_file`, `edit_file`, `list_dir`, `search_code`, `bash`, the merged
 /// `job` tool, the merged `web` tool, the `execute` Code-Mode REPL, and the
-/// `finish` control-flow termination tool. The structural AST tools are
-/// deliberately not advertised (hidden dispatch arms remain); `web`
-/// degrades to a fetch-only schema when no search backend is available.
+/// `finish` control-flow termination tool. `delegate` is appended separately
+/// by [`CompositeExecutor::tool_schemas`] only when a delegator is installed,
+/// delegation is enabled, and the depth bound allows another child. The
+/// structural AST tools are deliberately not advertised (hidden dispatch arms
+/// remain); `web` degrades to a fetch-only schema when no search backend is
+/// available.
 pub fn builtin_tool_schemas() -> Vec<ToolSchema> {
     // The `edit_file` and `write_file` descriptions depend on the `ast` feature gate:
     // with `ast`, writes pass an in-memory AST syntax gate before commit; without it,
@@ -747,7 +1123,7 @@ pub fn builtin_tool_schemas() -> Vec<ToolSchema> {
         Codemode::tool_schema(),
         ToolSchema {
             name: FINISH_TOOL_NAME.to_string(),
-            description: "Complete the task and return your final grounded summary to your cloud peer. Always call this tool once all required work and verification are done; do not end with plain text alone.".to_string(),
+            description: "Complete the task and return your final grounded summary to your caller. Always call this tool once all required work and verification are done; do not end with plain text alone.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -789,22 +1165,15 @@ impl ToolExecutor for CompositeExecutor {
             message: format!("invalid JSON args: {e}"),
         })?;
 
-        if self.read_only {
-            match name {
-                "bash" => {
-                    let Some(cmd) = args.get("command").and_then(Value::as_str) else {
-                        return Err(read_only_tool_error(name));
-                    };
-                    if args.get("run_in_background").and_then(Value::as_bool).unwrap_or(false) {
-                        return Err(read_only_bash_error(cmd, "run_in_background is not read-only"));
-                    }
-                    if !shell::readonly::is_read_only_bash_command(cmd) {
-                        return Err(read_only_bash_error(cmd, "command is not classified read-only"));
-                    }
-                }
-                _ if !is_read_only_tool(name) => return Err(read_only_tool_error(name)),
-                _ => {}
-            }
+        // Validate built-in arguments against the tool's advertised JSON
+        // schema BEFORE dispatch, so malformed or wrong-typed arguments can
+        // never reach a handler and cause side effects. Extension tools and
+        // unknown names have no built-in schema and are left untouched.
+        if let Some(schema) = validate::builtin_validation_schema(name) {
+            validate::validate_tool_args(&schema, &args).map_err(|message| ToolError::Execute {
+                name: name.to_string(),
+                message,
+            })?;
         }
 
         match name {
@@ -849,6 +1218,9 @@ impl ToolExecutor for CompositeExecutor {
                 // child's working directory when set; an unset cwd falls back
                 // to the workspace root, so an omitted cwd is a no-op.
                 let cwd = self.cwd.as_deref().unwrap_or(&self.workspace_root);
+                // Re-probe the engine target for kill-like commands so a
+                // restarted engine is protected by its current identity.
+                let engine_target = self.current_engine_target(cmd);
 
                 // Explicit background spawn: register the child directly and
                 // return its job id without waiting for output.
@@ -857,13 +1229,18 @@ impl ToolExecutor for CompositeExecutor {
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false)
                 {
-                    let job =
-                        shell::jobs::spawn_background(&self.jobs, cmd, cwd, &self.sandbox_cfg)
-                            .await
-                            .map_err(|e| ToolError::Execute {
-                                name: name.to_string(),
-                                message: e.to_string(),
-                            })?;
+                    let job = shell::jobs::spawn_background_with_engine_target(
+                        &self.jobs,
+                        cmd,
+                        cwd,
+                        &self.sandbox_cfg,
+                        Some(&engine_target),
+                    )
+                    .await
+                    .map_err(|e| ToolError::Execute {
+                        name: name.to_string(),
+                        message: e.to_string(),
+                    })?;
                     return Ok(ToolOutcome::ok(format!(
                         "Started background job {} (pid {}). Use job(job_id={}) to inspect its output, or job(job_id={}, kill=true) to stop it.",
                         job.id(),
@@ -873,13 +1250,14 @@ impl ToolExecutor for CompositeExecutor {
                     )));
                 }
 
-                match shell::run_async(
+                match shell::run_async_with_engine_target(
                     cmd,
                     cwd,
                     timeout,
                     self.bash_bg_promote_on_timeout,
                     &self.jobs,
                     &self.sandbox_cfg,
+                    Some(&engine_target),
                 )
                 .await
                 {
@@ -905,7 +1283,23 @@ impl ToolExecutor for CompositeExecutor {
                         if out.truncated {
                             text.push_str("\n[output truncated]");
                         }
-                        Ok(ToolOutcome::ok(text))
+                        // A non-zero shell exit is an execution error while
+                        // preserving the full captured output above.
+                        let mut is_error = out.exit_code != 0;
+                        // Safety net for exit 0 despite a piped/masked failure
+                        // whose output still carries a strong failure marker.
+                        if let Some(marker) =
+                            detect_masked_failure(cmd, out.exit_code, &out.stdout, &out.stderr)
+                        {
+                            use std::fmt::Write;
+                            let _ = write!(
+                                text,
+                                "\n[masked failure: exit code 0 from a command with a pipe/masking operator, but output contains '{}'; treating this command as failed]",
+                                marker
+                            );
+                            is_error = true;
+                        }
+                        Ok(ToolOutcome { text, is_error })
                     }
                     Err(e) => Err(ToolError::Execute {
                         name: name.to_string(),
@@ -1010,8 +1404,16 @@ impl ToolExecutor for CompositeExecutor {
                     .and_then(|v| v.as_str())
                     .map(str::to_string);
                 let root = self.resolution_root();
+                let lock_config = self.fs.path_lock_config();
                 let replace = tokio::task::spawn_blocking(move || {
-                    ast::ast_replace(&root, &pattern, &replacement, &lang, path.as_deref())
+                    ast::ast_replace_with_config(
+                        &root,
+                        &pattern,
+                        &replacement,
+                        &lang,
+                        path.as_deref(),
+                        &lock_config,
+                    )
                 })
                 .await;
                 match replace {
@@ -1053,6 +1455,46 @@ impl ToolExecutor for CompositeExecutor {
             // `job_output` / `job_list` / `job_kill` remain as hidden dispatch
             // aliases for the same warm-session/prior-compatibility reason.
             "job" | "job_output" | "job_list" | "job_kill" => self.job_tool(name, &args).await,
+
+            // Bounded recursive delegation (only when a delegator is installed).
+            delegate::TOOL_NAME => {
+                if !delegate::delegation_enabled() {
+                    return Err(ToolError::Execute {
+                        name: name.to_string(),
+                        message: format!(
+                            "delegate tool is disabled ({})",
+                            delegate::DELEGATION_ENABLED_ENV
+                        ),
+                    });
+                }
+                let Some(delegator) = self.delegator.as_ref() else {
+                    return Err(ToolError::Execute {
+                        name: name.to_string(),
+                        message: "delegate tool is not configured for this executor".to_string(),
+                    });
+                };
+                if !delegator.available() {
+                    return Err(ToolError::Execute {
+                        name: name.to_string(),
+                        message: "delegate tool is unavailable at the maximum delegation depth"
+                            .to_string(),
+                    });
+                }
+                let request = delegate::parse_delegate_request(&args).map_err(|message| {
+                    ToolError::Execute {
+                        name: name.to_string(),
+                        message,
+                    }
+                })?;
+                let response = delegator
+                    .delegate(request)
+                    .await
+                    .map_err(|e| ToolError::Execute {
+                        name: name.to_string(),
+                        message: e.to_string(),
+                    })?;
+                Ok(ToolOutcome::ok(delegate::render_delegate_response(&response)))
+            }
 
             // Code-Mode REPL: the per-session persistent Python worker.
             // Nested `tools.<name>` calls route back through `self.execute`,
@@ -1108,11 +1550,18 @@ mod tests {
     #[test]
     fn canonicalize_tool_name_maps_dotted_builtins_only() {
         assert_eq!(canonicalize_tool_name("bash.bash"), "bash");
+        assert_eq!(canonicalize_tool_name("bash.bash_command"), "bash");
+        assert_eq!(canonicalize_tool_name("tools.bash.bash_command"), "bash");
+        assert_eq!(canonicalize_tool_name("bash.run"), "bash");
+        assert_eq!(canonicalize_tool_name("BASH.Bash_Command"), "bash");
         assert_eq!(canonicalize_tool_name("read_file.read_file"), "read_file");
         assert_eq!(canonicalize_tool_name("ns.bash"), "bash");
         assert_eq!(canonicalize_tool_name("tools.bash"), "bash");
         assert_eq!(canonicalize_tool_name("a.b.c.finish"), "finish");
+        assert_eq!(canonicalize_tool_name("delegate.delegate"), "delegate");
+        assert_eq!(canonicalize_tool_name("tools.delegate"), "delegate");
         assert_eq!(canonicalize_tool_name("bash"), "bash");
+        assert_eq!(canonicalize_tool_name("  bash  "), "bash");
         // Unknown / MCP-extension names pass through untouched.
         assert_eq!(canonicalize_tool_name("ns.custom_tool"), "ns.custom_tool");
         assert_eq!(canonicalize_tool_name("mcp.other.bash_alias"), "mcp.other.bash_alias");
@@ -1136,6 +1585,35 @@ mod tests {
             .await
             .unwrap();
         assert!(out.text.contains("dotted-bash"), "{}", out.text);
+        let out = exec
+            .execute(
+                "bash.bash_command",
+                &json!({"command": "echo dotted-bash-command"}).to_string(),
+            )
+            .await
+            .unwrap();
+        assert!(out.text.contains("dotted-bash-command"), "{}", out.text);
+    }
+
+    #[tokio::test]
+    async fn executor_passes_engine_target_to_shell_policy() {
+        let (ws, _guard) = temp_workspace();
+        let exec = CompositeExecutor::new(&ws, None)
+            .unwrap()
+            .with_engine_process_target(shell::EngineProcessTarget::new(
+                Some(4242),
+                ["fake-engine"],
+            ));
+        for command in ["taskkill /F /PID 4242", "kill -9 4242", "pkill fake-engine"] {
+            let err = exec
+                .execute("bash", &json!({"command": command}).to_string())
+                .await
+                .expect_err("engine kill must be refused before spawn");
+            assert!(
+                err.to_string().contains("Castor-managed serving engine"),
+                "{command}: {err}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1168,41 +1646,6 @@ mod tests {
         job.kill();
     }
 
-    #[test]
-    fn read_only_tool_allowlist_is_exact() {
-        for ok in ["read_file", "list_dir", "search_code", "web", "web_search", "web_fetch", "finish", "execute", "bash"] {
-            assert!(is_read_only_tool(ok), "{ok} must be read-only allowed");
-        }
-        for bad in ["write_file", "edit_file", "job", "job_kill", "ast_search", "ast_replace", "unknown_tool"] {
-            assert!(!is_read_only_tool(bad), "{bad} must be rejected in read_only mode");
-        }
-    }
-
-    #[tokio::test]
-    async fn read_only_executor_rejects_writes_and_mutating_bash() {
-        let (ws, _guard) = temp_workspace();
-        std::fs::write(ws.join("a.txt"), "hello").unwrap();
-        let exec = CompositeExecutor::new(&ws, None).unwrap().with_read_only(true);
-        assert!(exec.is_read_only());
-        let names: Vec<_> = exec.tool_schemas().iter().map(|s| s.name.clone()).collect();
-        assert!(names.contains(&"read_file".to_string()));
-        assert!(!names.contains(&"write_file".to_string()));
-        assert!(!names.contains(&"job".to_string()));
-        let ok = exec.execute("read_file", &json!({"path": ws.join("a.txt").to_string_lossy()}).to_string()).await.unwrap();
-        assert!(ok.text.contains("hello"), "{:?}", ok.text);
-        let err = exec.execute("write_file", &json!({"path": "new.txt", "content": "x"}).to_string()).await.unwrap_err();
-        assert!(err.to_string().contains("read_only"), "{err}");
-        let err = exec.execute("bash", &json!({"command": "echo hi > out.txt"}).to_string()).await.unwrap_err();
-        assert!(err.to_string().contains("read_only"), "{err}");
-        let err = exec.execute("bash", &json!({"command": "ls", "run_in_background": true}).to_string()).await.unwrap_err();
-        assert!(err.to_string().contains("read_only"), "{err}");
-        let err = exec.execute("job", &json!({}).to_string()).await.unwrap_err();
-        assert!(err.to_string().contains("read_only"), "{err}");
-        // Read-only bash passes the classifier.
-        let out = exec.execute("bash", &json!({"command": "ls"}).to_string()).await.unwrap();
-        assert!(out.text.contains("a.txt"), "{:?}", out.text);
-    }
-
     /// The `bash` tool schema must carry the boundary clause: the shell is for
     /// its sanctioned uses (builds, git, Python, CLIs), never a workaround for
     /// a denied file/path operation. This is the routing-side reinforcement of
@@ -1218,7 +1661,7 @@ mod tests {
             "Do NOT use bash for reading files",
             "Do NOT use it to re-run a file or path operation that a dedicated tool refused",
             "binding sandbox decisions",
-            "your cloud peer or the operator",
+            "your caller or the operator",
         ] {
             assert!(
                 bash.description.contains(needle),
@@ -1365,8 +1808,9 @@ mod tests {
 
         // Check schemas list: the merged 10-tool default surface (6 workspace
         // tools + `job` + `web` + `execute` code-mode REPL + `finish`
-        // control-flow tool). The structural AST tools and the pre-merge
-        // job/web splits are no longer advertised.
+        // control-flow tool); `delegate` is appended only when a delegator is
+        // installed. The structural AST tools and the pre-merge job/web splits
+        // are no longer advertised.
         let schemas = executor.tool_schemas();
         assert_eq!(schemas.len(), 10);
         let names: Vec<&str> = schemas.iter().map(|s| s.name.as_str()).collect();
@@ -2056,5 +2500,652 @@ mod tests {
             .unwrap();
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[derive(Default)]
+    struct RecordingDelegator {
+        requests: std::sync::Mutex<Vec<delegate::DelegateRequest>>,
+        fail: Option<String>,
+    }
+
+    #[async_trait::async_trait]
+    impl delegate::Delegator for RecordingDelegator {
+        async fn delegate(
+            &self,
+            request: delegate::DelegateRequest,
+        ) -> Result<delegate::DelegateResponse, delegate::DelegateError> {
+            if let Some(msg) = &self.fail {
+                return Err(delegate::DelegateError::new(msg.clone()));
+            }
+            let mut requests = self.requests.lock().unwrap();
+            requests.push(request.clone());
+            let n = requests.len();
+            drop(requests);
+            let task_id = format!("task_fake_{n}");
+            let session_id = request
+                .session_id
+                .clone()
+                .unwrap_or_else(|| format!("castor_session_fake_{n}"));
+            let status_port = 18021u16;
+            Ok(delegate::DelegateResponse {
+                task_id: task_id.clone(),
+                session_id,
+                role: request.role,
+                status: "queued".to_string(),
+                depth: 1,
+                parent_task_id: "task_parent".to_string(),
+                status_port,
+                wait_url: delegate::wait_url(status_port, &task_id),
+                wait_command: delegate::wait_command(status_port, &task_id),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn delegation_env_disable_hides_schema_and_refuses_execute() {
+        let _lock = crate::config::ENV_LOCK.lock().await;
+        let prev = std::env::var(delegate::DELEGATION_ENABLED_ENV).ok();
+        unsafe { std::env::set_var(delegate::DELEGATION_ENABLED_ENV, "0") };
+        let (ws, _guard) = temp_workspace();
+        let rec = Arc::new(RecordingDelegator::default());
+        let executor = CompositeExecutor::new(&ws, None)
+            .unwrap()
+            .with_delegator(rec);
+        let names: Vec<String> = executor
+            .tool_schemas()
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert!(
+            !names.iter().any(|n| n == delegate::TOOL_NAME),
+            "delegate schema must be hidden when CASTOR_DELEGATION_ENABLED=0: {names:?}"
+        );
+        let err = executor
+            .execute("delegate", r#"{"prompt":"p"}"#)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("disabled"), "{err}");
+        match prev {
+            Some(v) => unsafe { std::env::set_var(delegate::DELEGATION_ENABLED_ENV, v) },
+            None => unsafe { std::env::remove_var(delegate::DELEGATION_ENABLED_ENV) },
+        }
+    }
+
+    #[cfg(feature = "mcp")]
+    #[tokio::test]
+    async fn delegate_schema_hidden_at_max_depth() {
+        let _lock = crate::config::ENV_LOCK.lock().await;
+        let prev = std::env::var(delegate::DELEGATION_ENABLED_ENV).ok();
+        let prev_depth = std::env::var(delegate::MAX_DELEGATION_DEPTH_ENV).ok();
+        unsafe { std::env::set_var(delegate::DELEGATION_ENABLED_ENV, "1") };
+        unsafe { std::env::set_var(delegate::MAX_DELEGATION_DEPTH_ENV, "2") };
+
+        let (ws, _guard) = temp_workspace();
+        let state_guard = crate::platform::TempDirGuard::new("castor_delegate_depth_state");
+        let state = crate::state::StateDir::new(state_guard.path().to_path_buf());
+        state.ensure().unwrap();
+        let registry = crate::task::registry::TaskRegistry::new(&state);
+        let root = registry
+            .create("root", ws.to_string_lossy().into_owned(), "root_sess")
+            .await
+            .unwrap();
+        let local = Arc::new(delegate::LocalDelegator::new(
+            state.clone(),
+            root,
+            ws.clone(),
+            ws.clone(),
+            Vec::new(),
+            delegate::max_delegation_depth(),
+            "root_sess",
+            18021,
+        ));
+        let executor = CompositeExecutor::new(&ws, None)
+            .unwrap()
+            .with_delegator(local);
+        let names: Vec<String> = executor
+            .tool_schemas()
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert!(
+            !names.iter().any(|n| n == delegate::TOOL_NAME),
+            "delegate schema must be hidden at max depth: {names:?}"
+        );
+        let err = executor
+            .execute("delegate", r#"{"prompt":"p"}"#)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("maximum delegation depth"), "{err}");
+
+        match prev {
+            Some(v) => unsafe { std::env::set_var(delegate::DELEGATION_ENABLED_ENV, v) },
+            None => unsafe { std::env::remove_var(delegate::DELEGATION_ENABLED_ENV) },
+        }
+        match prev_depth {
+            Some(v) => unsafe { std::env::set_var(delegate::MAX_DELEGATION_DEPTH_ENV, v) },
+            None => unsafe { std::env::remove_var(delegate::MAX_DELEGATION_DEPTH_ENV) },
+        }
+    }
+
+    #[tokio::test]
+    async fn delegate_schema_advertised_only_when_configured() {
+        let _lock = crate::config::ENV_LOCK.lock().await;
+        let (ws, _guard) = temp_workspace();
+        let plain = CompositeExecutor::new(&ws, None).unwrap();
+        let plain_names: Vec<String> = plain
+            .tool_schemas()
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert!(!plain_names.iter().any(|n| n == delegate::TOOL_NAME));
+        assert!(!codemode::PROXY_TOOLS.contains(&delegate::TOOL_NAME));
+
+        let rec = Arc::new(RecordingDelegator::default());
+        let configured = plain.with_delegator(rec);
+        let schemas = configured.tool_schemas();
+        let schema = schemas
+            .iter()
+            .find(|s| s.name == delegate::TOOL_NAME)
+            .expect("delegate schema must be advertised when a delegator is installed");
+        assert_eq!(schema.parameters["required"], json!(["prompt"]));
+        assert_eq!(schema.parameters["additionalProperties"], json!(false));
+        assert_eq!(
+            schema.parameters["properties"]["role"]["enum"],
+            json!(["implementer", "tester"])
+        );
+        assert!(schema.parameters["properties"].get("timeout_ms").is_none());
+        assert_eq!(schemas.len(), 11);
+        assert!(!codemode::PROXY_TOOLS.contains(&delegate::TOOL_NAME));
+    }
+
+    #[tokio::test]
+    async fn delegate_dispatches_implementer_then_tester_with_distinct_sessions() {
+        let _lock = crate::config::ENV_LOCK.lock().await;
+        let (ws, _guard) = temp_workspace();
+        let rec = Arc::new(RecordingDelegator::default());
+        let executor = CompositeExecutor::new(&ws, None)
+            .unwrap()
+            .with_delegator(rec.clone());
+
+        let implementer = executor
+            .execute(
+                "delegate",
+                r#"{"prompt":"implement the change","role":"implementer"}"#,
+            )
+            .await
+            .expect("implementer delegate succeeds");
+        assert!(implementer.text.contains("task=task_fake_1"), "{}", implementer.text);
+        assert!(implementer.text.contains("role=implementer"), "{}", implementer.text);
+        assert!(implementer.text.contains("status=queued"), "{}", implementer.text);
+        assert!(
+            implementer.text.contains("session=castor_session_fake_1"),
+            "{}",
+            implementer.text
+        );
+        assert!(
+            implementer
+                .text
+                .contains("http://127.0.0.1:18021/task/task_fake_1/wait?timeout_s=3600"),
+            "{}",
+            implementer.text
+        );
+        assert!(implementer.text.contains("wait: "), "{}", implementer.text);
+
+        // Default role is implementer.
+        let defaulted = executor
+            .execute("delegate", r#"{"prompt":"default role"}"#)
+            .await
+            .expect("default-role delegate succeeds");
+        assert!(defaulted.text.contains("role=implementer"), "{}", defaulted.text);
+        {
+            let requests = rec.requests.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(
+                requests[0].role,
+                crate::task::registry::DelegateRole::Implementer
+            );
+            assert_eq!(
+                requests[1].role,
+                crate::task::registry::DelegateRole::Implementer
+            );
+        }
+
+        let tester = executor
+            .execute(
+                "delegate",
+                r#"{"prompt":"verify the change","role":"tester"}"#,
+            )
+            .await
+            .expect("tester delegate succeeds");
+        assert!(tester.text.contains("task=task_fake_3"), "{}", tester.text);
+        assert!(tester.text.contains("role=tester"), "{}", tester.text);
+        assert!(
+            tester.text.contains("session=castor_session_fake_3"),
+            "{}",
+            tester.text
+        );
+        assert_ne!(
+            implementer.text.lines().next(),
+            tester.text.lines().next(),
+            "implementer and tester children must be distinct tasks/sessions"
+        );
+    }
+
+    #[tokio::test]
+    async fn delegate_rejects_malformed_oversized_and_missing_delegator() {
+        let _lock = crate::config::ENV_LOCK.lock().await;
+        let (ws, _guard) = temp_workspace();
+        let plain = CompositeExecutor::new(&ws, None).unwrap();
+        let err = plain
+            .execute("delegate", r#"{"prompt":"x"}"#)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("not configured"), "{err}");
+
+        let rec = Arc::new(RecordingDelegator::default());
+        let executor = CompositeExecutor::new(&ws, None)
+            .unwrap()
+            .with_delegator(rec.clone());
+        for (args, needle) in [
+            (r#"{"role":"tester"}"#, "'prompt' is required"),
+            (r#"{"prompt":""}"#, "must not be empty"),
+            (r#"{"prompt":"p","role":"reviewer"}"#, "unsupported role"),
+            (r#"{"prompt":"p","bogus":1}"#, "unknown parameter"),
+            (r#"{"prompt":123}"#, "'prompt' must be a string"),
+            (r#"{"prompt":"p","cwd":""}"#, "'cwd' must not be empty"),
+            (r#"{"prompt":"p","session_id":""}"#, "'session_id' must not be empty"),
+        ] {
+            let err = executor.execute("delegate", args).await.unwrap_err();
+            assert!(
+                err.to_string().contains(needle),
+                "args {args} should fail with '{needle}', got: {err}"
+            );
+        }
+        let huge = json!({"prompt": "x".repeat(delegate::MAX_PROMPT_BYTES + 1)}).to_string();
+        let err = executor.execute("delegate", &huge).await.unwrap_err();
+        assert!(err.to_string().contains("too large"), "{err}");
+        assert!(
+            rec.requests.lock().unwrap().is_empty(),
+            "rejected calls must never reach the delegator"
+        );
+
+        let failing = Arc::new(RecordingDelegator {
+            requests: std::sync::Mutex::new(Vec::new()),
+            fail: Some("backend exploded".to_string()),
+        });
+        let failing_exec = CompositeExecutor::new(&ws, None)
+            .unwrap()
+            .with_delegator(failing);
+        let err = failing_exec
+            .execute("delegate", r#"{"prompt":"p"}"#)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("backend exploded"), "{err}");
+    }
+
+    // -- Audit P0 tool-truth regressions -----------------------------------
+
+    #[tokio::test]
+    async fn bash_nonzero_exit_is_error_and_preserves_output() {
+        let (ws, _guard) = temp_workspace();
+        let executor = CompositeExecutor::new(&ws, None).expect("failed to create executor");
+
+        let failed = executor
+            .execute(
+                "bash",
+                r#"{"command":"echo BEFORE_FAIL; echo ERR_LINE >&2; exit 7"}"#,
+            )
+            .await
+            .expect("non-zero bash exits are still Ok(ToolOutcome)");
+        assert!(
+            failed.is_error,
+            "non-zero bash must set is_error: {failed:?}"
+        );
+        assert!(failed.text.contains("(exit code 7)"), "{}", failed.text);
+        assert!(failed.text.contains("BEFORE_FAIL"), "{}", failed.text);
+        assert!(failed.text.contains("ERR_LINE"), "{}", failed.text);
+
+        let clean = executor
+            .execute("bash", r#"{"command":"echo SIMPLE_OK"}"#)
+            .await
+            .unwrap();
+        assert!(!clean.is_error, "exit 0 must stay success: {clean:?}");
+        assert!(clean.text.contains("SIMPLE_OK"), "{}", clean.text);
+    }
+
+    #[tokio::test]
+    async fn bash_pipefail_turns_failing_pipeline_into_error() {
+        let (ws, _guard) = temp_workspace();
+        let executor = CompositeExecutor::new(&ws, None).expect("failed to create executor");
+
+        let out = executor
+            .execute("bash", r#"{"command":"false | cat"}"#)
+            .await
+            .unwrap();
+        assert!(
+            out.is_error,
+            "pipefail must surface false|cat as error: {out:?}"
+        );
+        assert!(out.text.contains("(exit code 1)"), "{}", out.text);
+    }
+
+    #[tokio::test]
+    async fn bash_piped_failure_marker_is_detected_as_masked_failure() {
+        let (ws, _guard) = temp_workspace();
+        let executor = CompositeExecutor::new(&ws, None).expect("failed to create executor");
+
+        for (command, marker) in [
+            (
+                "echo 'test result: FAILED. 0 passed; 1 failed' | tail -1",
+                "test result: FAILED",
+            ),
+            (
+                "printf 'error[E0425]: cannot find value\\n' | cat",
+                "error[E",
+            ),
+            (
+                "echo 'Traceback (most recent call last):' | cat",
+                "Traceback (most recent call last)",
+            ),
+        ] {
+            let out = executor
+                .execute("bash", &json!({ "command": command }).to_string())
+                .await
+                .unwrap();
+            assert!(
+                out.is_error,
+                "piped failure marker '{marker}' must set is_error: {out:?}"
+            );
+            assert!(
+                out.text.contains(marker),
+                "output must be preserved: {}",
+                out.text
+            );
+            assert!(
+                out.text.contains("masked failure"),
+                "clear masked-failure note required: {}",
+                out.text
+            );
+        }
+
+        // Non-piped output that merely contains a marker is not reclassified:
+        // the masked-failure rule is gated on a pipe/masking operator.
+        let quiet = executor
+            .execute("bash", r#"{"command":"echo 'test result: FAILED'"}"#)
+            .await
+            .unwrap();
+        assert!(!quiet.is_error, "non-piped grep-like output: {quiet:?}");
+        assert!(quiet.text.contains("test result: FAILED"), "{}", quiet.text);
+    }
+
+    #[test]
+    fn detect_masked_failure_covers_new_suffixes_and_runner_markers() {
+        // Masking suffixes beyond `| ...` / `; true` / `; exit 0`.
+        assert!(detect_masked_failure("pytest -q; echo done", 0, "1 failed, 2 passed", "").is_some());
+        assert!(detect_masked_failure("pytest -q;echo done", 0, "FAILED test_x", "").is_some());
+        assert!(detect_masked_failure("go test ./... || true", 0, "--- FAIL: TestX\nFAIL", "").is_some());
+        assert!(detect_masked_failure("go test ./... || :", 0, "FAIL\tpkg", "").is_some());
+        assert!(detect_masked_failure("cargo test || echo ok", 0, "error: aborting due to previous error", "").is_some());
+        assert!(detect_masked_failure("cargo test; exit 0", 0, "error: could not compile `x` due to 1 previous error", "").is_some());
+        assert!(detect_masked_failure("python check.py | tail -1", 0, "AssertionError: boom", "").is_some());
+        assert!(detect_masked_failure("cargo test | tail", 0, "2 failed", "").is_some());
+        // Non-zero exits are never "masked" (already errors), and plain
+        // output without a masking construct stays untouched.
+        assert!(detect_masked_failure("pytest -q", 1, "1 failed", "").is_none());
+        assert!(detect_masked_failure("pytest -q", 0, "1 failed", "").is_none());
+        // Legitimate single-pipeline grep/rg searches printing failure
+        // strings as source lines stay untouched; a multi-statement
+        // `;` suffix is never exempt, so it is reclassified.
+        assert!(detect_masked_failure("grep -rn \"FAILED \" src | head", 0, "src/x.rs:FAILED test", "").is_none());
+        assert!(detect_masked_failure("rg -n \"test result: FAILED\" src; echo done", 0, "src/y.rs:test result: FAILED", "").is_some());
+        assert!(detect_masked_failure("grep -rn \"AssertionError\" src", 0, "src/z.py:AssertionError", "").is_none());
+        // A runner segment after a grep head is not a pure search pipeline.
+        assert!(detect_masked_failure("grep -n failed src; pytest -q; echo done", 0, "1 failed", "").is_some());
+    }
+
+    #[tokio::test]
+    async fn background_job_masked_failure_is_reported_as_error() {
+        let (ws, _guard) = temp_workspace();
+        let executor = CompositeExecutor::new(&ws, None).expect("failed to create executor");
+        let started = executor
+            .execute(
+                "bash",
+                &json!({"command": "echo '1 failed, 2 passed'; echo done", "run_in_background": true}).to_string(),
+            )
+            .await
+            .unwrap();
+        let job_id = started
+            .text
+            .split("job ")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .unwrap_or_default()
+            .to_string();
+        assert!(!job_id.is_empty(), "{}", started.text);
+        let observed = executor
+            .execute("job", &json!({"job_id": job_id, "wait_ms": 5000}).to_string())
+            .await
+            .unwrap();
+        assert!(
+            observed.is_error,
+            "background masked failure must be an error: {observed:?}"
+        );
+        assert!(
+            observed.text.contains("masked failure"),
+            "masked-failure note required: {}",
+            observed.text
+        );
+        assert!(observed.text.contains("exited with code 0"), "{}", observed.text);
+        }
+
+        #[tokio::test]
+        async fn invalid_tool_args_are_rejected_before_side_effects() {
+        let (ws, _guard) = temp_workspace();
+        let existing = ws.join("existing.txt");
+        std::fs::write(&existing, "original content\n").unwrap();
+        let executor = CompositeExecutor::new(&ws, None).expect("failed to create executor");
+
+        let cases: Vec<(&str, &str, &[&str])> = vec![
+            ("search_code", "{}", &["query", "required"]),
+            (
+                "read_file",
+                r#"{"path":"existing.txt","start_line":"1"}"#,
+                &["start_line", "integer"],
+            ),
+            ("read_file", r#"{"path":123}"#, &["path", "string"]),
+            ("bash", "{}", &["command", "required"]),
+            ("bash", r#"{"command":["ls"]}"#, &["command", "string"]),
+            (
+                "list_dir",
+                r#"{"max_depth":"2"}"#,
+                &["max_depth", "integer"],
+            ),
+            (
+                "write_file",
+                r#"{"path":"side_effect.txt","content":42}"#,
+                &["content", "string"],
+            ),
+            (
+                "write_file",
+                r#"{"path":"side_effect.txt","content":"ok","overwrite":"yes"}"#,
+                &["overwrite", "boolean"],
+            ),
+            (
+                "edit_file",
+                r#"{"path":"existing.txt","old_string":1,"new_string":"new"}"#,
+                &["old_string", "string"],
+            ),
+            ("web", r#"{"query":123}"#, &["query", "string"]),
+            ("job", r#"{"kill":"yes"}"#, &["kill", "boolean"]),
+            ("execute", r#"{"code":["1+1"]}"#, &["code", "string"]),
+            ("finish", "{}", &["summary", "required"]),
+            (
+                "finish",
+                r#"{"summary":"done","extra":1}"#,
+                &["unknown parameter", "extra"],
+            ),
+            ("delegate", r#"{"prompt":123}"#, &["prompt", "string"]),
+        ];
+
+        for (tool, args, needles) in cases {
+            let err = executor
+                .execute(tool, args)
+                .await
+                .expect_err(&format!("{tool} {args} must be rejected before dispatch"));
+            let ToolError::Execute { ref message, .. } = err;
+            assert!(message.contains(tool), "error names tool: {message}");
+            for needle in needles {
+                assert!(
+                    message.contains(needle),
+                    "{tool} {args}: error missing '{needle}': {message}"
+                );
+            }
+        }
+
+        assert!(
+            !ws.join("side_effect.txt").exists(),
+            "invalid write_file must not create a file"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&existing).unwrap(),
+            "original content\n",
+            "invalid edit_file must not modify the file"
+        );
+
+        // Valid args still pass validation and reach the handlers.
+        let read = executor
+            .execute(
+                "read_file",
+                r#"{"path":"existing.txt","start_line":1,"end_line":1}"#,
+            )
+            .await
+            .expect("valid read_file args");
+        assert!(read.text.contains("original content"), "{}", read.text);
+        let write = executor
+            .execute("write_file", r#"{"path":"valid.txt","content":"valid"}"#)
+            .await
+            .expect("valid write_file args");
+        assert!(write.text.contains("valid.txt"), "{}", write.text);
+        assert_eq!(
+            std::fs::read_to_string(ws.join("valid.txt")).unwrap(),
+            "valid"
+        );
+    }
+
+    #[cfg(feature = "ast")]
+    #[tokio::test]
+    async fn ast_tool_args_are_validated_before_dispatch() {
+        let (ws, _guard) = temp_workspace();
+        std::fs::write(ws.join("a.rs"), "fn f() {}\n").unwrap();
+        let executor = CompositeExecutor::new(&ws, None).expect("failed to create executor");
+
+        let err = executor
+            .execute("ast_search", r#"{"pattern":"fn f() { $$$BODY }"}"#)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("lang"), "{err}");
+
+        let err = executor
+            .execute("ast_replace", r#"{"pattern":"fn f() { $$$BODY }","lang":"rs"}"#)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("replacement"), "{err}");
+
+        let out = executor
+            .execute(
+                "ast_search",
+                r#"{"pattern":"fn f() { $$$BODY }","lang":"rs"}"#,
+            )
+            .await
+            .expect("valid ast_search args");
+        assert!(out.text.contains("fn f()"), "{}", out.text);
+    }
+
+    #[tokio::test]
+    async fn background_job_nonzero_exit_is_reported_as_error() {
+        let (ws, _guard) = temp_workspace();
+        let executor = CompositeExecutor::new(&ws, None).expect("failed to create executor");
+
+        let started = executor
+            .execute(
+                "bash",
+                r#"{"command":"echo JOB_FAIL_OUT; exit 9","run_in_background":true}"#,
+            )
+            .await
+            .unwrap();
+        assert!(
+            !started.is_error,
+            "spawning a background job succeeds: {started:?}"
+        );
+        let job_id = started
+            .text
+            .split("job ")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .unwrap_or_default()
+            .to_string();
+        assert!(!job_id.is_empty(), "{}", started.text);
+
+        let observed = executor
+            .execute(
+                "job",
+                &json!({"job_id": job_id, "wait_ms": 5000}).to_string(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            observed.is_error,
+            "reading a finished non-zero job is an error: {observed:?}"
+        );
+        assert!(
+            observed.text.contains("exited with code 9"),
+            "{}",
+            observed.text
+        );
+        assert!(
+            observed.text.contains("non-zero exit: command failed"),
+            "{}",
+            observed.text
+        );
+        assert!(observed.text.contains("JOB_FAIL_OUT"), "{}", observed.text);
+    }
+
+    #[tokio::test]
+    async fn background_job_pipefail_reports_nonzero_exit() {
+        let (ws, _guard) = temp_workspace();
+        let executor = CompositeExecutor::new(&ws, None).expect("failed to create executor");
+
+        let started = executor
+            .execute(
+                "bash",
+                r#"{"command":"false | cat","run_in_background":true}"#,
+            )
+            .await
+            .unwrap();
+        let job_id = started
+            .text
+            .split("job ")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .unwrap_or_default()
+            .to_string();
+        assert!(!job_id.is_empty(), "{}", started.text);
+
+        let observed = executor
+            .execute(
+                "job",
+                &json!({"job_id": job_id, "wait_ms": 5000}).to_string(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            observed.is_error,
+            "background pipeline must report pipefail failure: {observed:?}"
+        );
+        assert!(
+            observed.text.contains("exited with code 1"),
+            "{}",
+            observed.text
+        );
     }
 }

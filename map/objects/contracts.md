@@ -32,7 +32,7 @@ docs and code.
   `local::entries()`, plus the DGI rubric entry under the `mcp`
   feature (`src/contracts/mod.rs:49`).
 - Cloud contracts own the handshake instructions and dispatch
-  protocol (`src/contracts/cloud.rs:20`, `src/contracts/cloud.rs:57`);
+  protocol (`src/contracts/cloud.rs:20`, `src/contracts/cloud.rs:56`);
   Local contracts own the worker system prompt builder
   (`src/contracts/local.rs:37`).
 - `render::filter` partitions by `all` / `cloud` / `local`;
@@ -53,8 +53,9 @@ docs and code.
 
 - [engine-profile.md](engine-profile.md) — contracts must discover
   profiles generically, never name one.
-- [tool-sandbox.md](tool-sandbox.md) — Local contracts pin the
-  read-only and sandbox behavior the tools enforce.
+- [tool-sandbox.md](tool-sandbox.md) - Local contracts pin the
+  `AccessClass::ReadOnly`, scheduler read-lane, and sandbox behavior the
+  tools enforce.
 - [job-registry.md](job-registry.md) — Local contracts pin the
   `<background-job-completed>` delivery shape.
 

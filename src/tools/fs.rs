@@ -26,6 +26,8 @@ pub enum FsError {
     InvalidArgs(String),
     #[error("{0}")]
     EditError(String),
+    #[error("{0}")]
+    WriteLock(#[from] super::write_lock::WriteLockError),
 }
 
 /// Standard RFC 4648 base64 encoder for image data URLs.
@@ -233,6 +235,10 @@ pub struct FsExecutor {
     /// span; `Off` commits every edit that matched.
     #[cfg(feature = "ast")]
     ast_gate_mode: crate::config::AstGateMode,
+    /// Advisory per-path write lock configuration (lock dir, bounded wait,
+    /// TTL). Production points this at `<state>/locks`; standalone builders
+    /// fall back to the shared temp lock namespace.
+    lock_config: super::write_lock::PathLockConfig,
 }
 
 impl FsExecutor {
@@ -246,6 +252,7 @@ impl FsExecutor {
             base: None,
             #[cfg(feature = "ast")]
             ast_gate_mode: crate::config::AstGateMode::default(),
+            lock_config: super::write_lock::PathLockConfig::default(),
         })
     }
 
@@ -258,7 +265,29 @@ impl FsExecutor {
             base: None,
             #[cfg(feature = "ast")]
             ast_gate_mode: crate::config::AstGateMode::default(),
+            lock_config: super::write_lock::PathLockConfig::default(),
         }
+    }
+
+    /// Override the advisory write-lock configuration used by `write_file`,
+    /// `edit_file`, and `ast_replace`.
+    pub fn with_write_lock_config(mut self, config: super::write_lock::PathLockConfig) -> Self {
+        self.lock_config = config;
+        self
+    }
+
+    /// The configured advisory write-lock settings.
+    #[cfg(feature = "ast")]
+    pub(crate) fn path_lock_config(&self) -> super::write_lock::PathLockConfig {
+        self.lock_config.clone()
+    }
+
+    /// Acquire the canonical-path advisory write lock for one mutation.
+    fn lock_write_path(
+        &self,
+        resolved: &Path,
+    ) -> Result<super::write_lock::PathWriteLock, FsError> {
+        super::write_lock::acquire_path_write_lock(&self.lock_config, resolved).map_err(Into::into)
     }
 
     /// Set the base directory against which *relative* paths are resolved (the
@@ -535,6 +564,10 @@ impl FsExecutor {
                 "Target path '{path}' resolves to the workspace root directory, not a file"
             )));
         }
+        // Advisory per-path write lock: serializes concurrent writers to the
+        // same canonical path across tasks and processes for the whole
+        // check/write critical section.
+        let _write_lock = self.lock_write_path(&resolved)?;
         if resolved.exists() {
             let meta = fs::metadata(&resolved)?;
             if meta.is_dir() {
@@ -728,6 +761,7 @@ impl FsExecutor {
             ));
         }
         let resolved = self.resolve_write(path)?;
+        let _write_lock = self.lock_write_path(&resolved)?;
         if !resolved.exists() {
             return Err(FsError::InvalidArgs(format!(
                 "File not found for edit: {path}"
@@ -906,6 +940,7 @@ impl FsExecutor {
             return Err(FsError::EditError("old_string cannot be empty".into()));
         }
         let resolved = self.resolve_write(path)?;
+        let _write_lock = self.lock_write_path(&resolved)?;
         if !resolved.exists() {
             return Err(FsError::InvalidArgs(format!(
                 "File not found for edit: {path}"
@@ -2355,7 +2390,7 @@ mod tests {
 
     /// The tool-level refusal (runner → model) is `Error: {SandboxError}`: the
     /// path-escape denial must reach the model carrying the binding directive
-    /// (no-bypass + escalate to the cloud peer / operator), not a bare refusal.
+    /// (no-bypass + escalate to the caller or operator), not a bare refusal.
     #[test]
     fn out_of_tree_denial_reaches_model_with_directive() {
         let (root, _guard) = test_root("directive_tool");
@@ -2368,7 +2403,7 @@ mod tests {
             "binding sandbox policy decision",
             "Do NOT attempt to bypass",
             "report the constraint",
-            "cloud peer / operator",
+            "caller or operator",
         ] {
             assert!(
                 msg.contains(needle),
@@ -2404,7 +2439,7 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("is read-only"), "{msg}");
         assert!(msg.contains("Do NOT attempt to bypass"), "{msg}");
-        assert!(msg.contains("cloud peer / operator"), "{msg}");
+        assert!(msg.contains("caller or operator"), "{msg}");
     }
 
     #[test]
@@ -4838,6 +4873,117 @@ fn main() {
         assert!(
             outside_err.to_string().contains("PathEscapeError"),
             "{outside_err}"
+        );
+    }
+
+    #[test]
+    fn concurrent_edit_file_calls_serialize_without_lost_updates() {
+        use super::super::write_lock::PathLockConfig;
+
+        let (root, _guard) = test_root("concurrent_edit_lock");
+        let lock_dir = root.join(".lockdir");
+        let file = root.join("shared.txt");
+        let tokens: Vec<String> = (0..8).map(|i| format!("TOKEN{i}")).collect();
+        fs::write(&file, format!("{}\n", tokens.join(" "))).unwrap();
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(tokens.len()));
+        let mut handles = Vec::new();
+        for i in 0..tokens.len() {
+            let root = root.clone();
+            let lock_dir = lock_dir.clone();
+            let barrier = barrier.clone();
+            let from = format!("TOKEN{i}");
+            let to = format!("DONE{i}");
+            handles.push(std::thread::spawn(move || {
+                let ex = FsExecutor::new(&root).unwrap().with_write_lock_config(
+                    PathLockConfig::new(lock_dir).with_wait_ms(10_000),
+                );
+                barrier.wait();
+                ex.edit_file("shared.txt", &from, &to, false)
+                    .expect("edit under write lock must succeed");
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let got = fs::read_to_string(&file).unwrap();
+        let expected: Vec<String> = (0..8).map(|i| format!("DONE{i}")).collect();
+        assert_eq!(
+            got,
+            format!("{}\n", expected.join(" ")),
+            "every concurrent edit must survive; no lost update or torn file"
+        );
+    }
+
+    #[test]
+    fn concurrent_write_file_calls_leave_one_complete_payload() {
+        use super::super::write_lock::PathLockConfig;
+
+        let (root, _guard) = test_root("concurrent_write_lock");
+        let lock_dir = root.join(".lockdir");
+        let payloads: Vec<String> = (0..8)
+            .map(|i| format!("payload-{i}\n").repeat(200))
+            .collect();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(payloads.len()));
+        let mut handles = Vec::new();
+        for payload in payloads.clone() {
+            let root = root.clone();
+            let lock_dir = lock_dir.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                let ex = FsExecutor::new(&root).unwrap().with_write_lock_config(
+                    PathLockConfig::new(lock_dir).with_wait_ms(10_000),
+                );
+                barrier.wait();
+                for _ in 0..5 {
+                    ex.write_file("out.txt", &payload, true).unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let got = fs::read_to_string(root.join("out.txt")).unwrap();
+        assert!(
+            payloads.iter().any(|p| p == &got),
+            "final file must be exactly one writer's complete payload (no tear/clobber)"
+        );
+    }
+
+    #[test]
+    fn contended_path_surfaces_clear_conflict_and_releases_cleanly() {
+        use super::super::write_lock::{PathLockConfig, acquire_path_write_lock};
+        use std::time::Duration;
+
+        let (root, _guard) = test_root("contended_lock");
+        let lock_dir = root.join(".lockdir");
+        let ex = FsExecutor::new(&root)
+            .unwrap()
+            .with_write_lock_config(PathLockConfig::new(&lock_dir).with_wait_ms(80));
+        let target = root.join("target.txt");
+        fs::write(&target, "original\n").unwrap();
+
+        let cfg = PathLockConfig::new(&lock_dir).with_wait_ms(80);
+        let held = acquire_path_write_lock(&cfg, &target).unwrap();
+        let started = std::time::Instant::now();
+        let err = ex.edit_file("target.txt", "original", "changed", false).unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "bounded wait must not hang: {:?}",
+            started.elapsed()
+        );
+        assert!(matches!(err, FsError::WriteLock(_)), "{err}");
+        assert!(err.to_string().contains("PathLockedError"), "{err}");
+        assert!(err.to_string().contains("locked by another writer"), "{err}");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "original\n");
+        drop(held);
+
+        ex.edit_file("target.txt", "original", "changed", false)
+            .expect("lock released on drop");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "changed\n");
+        assert!(
+            !lock_dir.join(format!("{}.lock", super::super::write_lock::lock_name_for_path(&target))).exists(),
+            "lockfile must be removed after the write"
         );
     }
 }

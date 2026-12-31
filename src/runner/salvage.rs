@@ -50,28 +50,34 @@ pub(crate) fn is_reasoning_ceiling(completion: &Completion) -> bool {
             .is_some_and(|f| f == REASONING_CEILING_FINISH)
 }
 
-pub(crate) fn salvage_report_path(
-    scratch_root: Option<&Path>,
-    session_id: &str,
-) -> Option<PathBuf> {
-    let base = scratch_root?;
-    Some(
-        base.join(".scratch")
-            .join(format!("salvage_{session_id}.md")),
-    )
-}
-
 pub(crate) fn write_salvage_report(
-    path: &Path,
+    workspace: &Path,
     session_id: &str,
     turns: u32,
     body: &str,
-) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+) -> std::io::Result<PathBuf> {
+    // One safe scratch resolver: never create or write through a symlink or
+    // reparse point at `.scratch`.
+    let scratch = crate::scratch::safe_scratch_dir(workspace, true).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            crate::scratch::unsafe_scratch_message(&workspace.join(".scratch")),
+        )
+    })?;
+    let path = scratch.join(format!("salvage_{session_id}.md"));
+    // Leaf safety: never write through an existing symlink / reparse point
+    // at the target leaf (the `.scratch` root itself was already validated
+    // by `safe_scratch_dir`).
+    if let Ok(meta) = fs::symlink_metadata(&path)
+        && crate::scratch::is_link_or_reparse(&meta)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            crate::scratch::unsafe_scratch_message(&path),
+        ));
     }
     let report = format!(
-        "# Salvage report — session `{session_id}`\n\n\
+        "# Salvage report - session `{session_id}`\n\n\
          - **status:** `reasoning_budget_exhausted`\n\
          - **turns consumed:** {turns}\n\n\
          The model reached its reasoning ceiling before completing the task. The \
@@ -80,7 +86,35 @@ pub(crate) fn write_salvage_report(
          session effort preserved for KV-cache prefix invariance, bounded completion \
          cap).\n\n---\n\n{body}\n"
     );
-    fs::write(path, report)
+    static SALVAGE_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tmp_path = scratch.join(format!(
+        ".salvage.{session_id}.{}.{}.tmp",
+        std::process::id(),
+        SALVAGE_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let write_res = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp_path)?;
+        f.write_all(report.as_bytes())?;
+        drop(f);
+        if let Ok(meta) = fs::symlink_metadata(&path)
+            && crate::scratch::is_link_or_reparse(&meta)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                crate::scratch::unsafe_scratch_message(&path),
+            ));
+        }
+        fs::rename(&tmp_path, &path)
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    Ok(path)
 }
 
 /// Outcome of a salvage pass: the resulting final text and session status.
@@ -133,7 +167,7 @@ async fn bounded_salvage_call(
 ///
 /// Preserves accumulated conversation history intact, empowers the peer
 /// engineer with full tools to inspect scratchpads or verify test outputs,
-/// logs all salvage events, optionally persists a `.scratch/salvage_<session_id>.md`
+/// logs all salvage events, optionally persists `<workspace>/.scratch/salvage_<session_id>.md`
 /// report, and returns the honest `reasoning_budget_exhausted` outcome.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_reasoning_ceiling_salvage(
@@ -269,13 +303,13 @@ pub(crate) async fn run_reasoning_ceiling_salvage(
                         Ok(o) => o,
                         Err(e) => ToolOutcome::error(format!("Error: {e}")),
                     };
-                    let scratch_root = options.and_then(|o| o.scratch_root());
+                    let workspace_root = options.and_then(|o| o.workspace_root());
                     let spill_threshold = options.and_then(|o| o.tool_spill_bytes);
                     let (tool_content, spilled) = spill_tool_output(
                         &outcome.text,
                         session_id,
                         &tc.id,
-                        scratch_root.as_deref(),
+                        workspace_root.as_deref(),
                         spill_threshold,
                     );
                     if let Some((bytes, path)) = spilled {
@@ -387,12 +421,9 @@ pub(crate) async fn run_reasoning_ceiling_salvage(
                     .to_string();
             } else {
                 // 4. Persist the salvage report to .scratch/.
-                let written_path = match salvage_report_path(
-                    options.and_then(|o| o.scratch_root()).as_deref(),
-                    session_id,
-                ) {
-                    Some(p) => match write_salvage_report(&p, session_id, turns, trimmed) {
-                        Ok(()) => Some(p),
+                let written_path = match options.and_then(|o| o.workspace_root()) {
+                    Some(ws) => match write_salvage_report(&ws, session_id, turns, trimmed) {
+                        Ok(p) => Some(p),
                         Err(e) => {
                             warn!(
                                 session = %session_id,
@@ -404,7 +435,7 @@ pub(crate) async fn run_reasoning_ceiling_salvage(
                     None => {
                         warn!(
                             session = %session_id,
-                            "no state/workspace available for the salvage report"
+                            "no workspace available for the salvage report"
                         );
                         None
                     }
@@ -833,5 +864,64 @@ mod tests {
         assert_eq!(extract_finish_summary(r#"{"summary":"   "}"#), None);
         assert_eq!(extract_finish_summary(r#"{"summary":42}"#), None);
         assert_eq!(extract_finish_summary(r#"{"other":"x"}"#), None);
+    }
+
+    #[test]
+    fn write_salvage_report_refuses_symlinked_leaf() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("ws");
+        let outside = tmp.path().join("outside.md");
+        std::fs::create_dir_all(workspace.join(".scratch")).unwrap();
+        std::fs::write(&outside, "keep").unwrap();
+        let leaf = workspace.join(".scratch").join("salvage_sess_leaf.md");
+        let link_ok = {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&outside, &leaf).is_ok()
+            }
+            #[cfg(windows)]
+            {
+                std::os::windows::fs::symlink_file(&outside, &leaf).is_ok()
+            }
+            #[cfg(not(any(unix, windows)))]
+            {
+                false
+            }
+        };
+        if !link_ok {
+            return; // Platform cannot create file symlinks; leaf check is untestable here.
+        }
+        let err = write_salvage_report(&workspace, "sess_leaf", 1, "summary")
+            .expect_err("a symlinked leaf must be refused");
+        assert!(
+            err.to_string().contains("refusing"),
+            "error must explain refusal: {err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&outside).unwrap(),
+            "keep",
+            "must not write through a symlinked leaf"
+        );
+    }
+
+    #[test]
+    fn write_salvage_report_refuses_linked_scratch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("ws");
+        let target = tmp.path().join("target");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        crate::scratch::require_dir_link(&workspace.join(".scratch"), &target);
+
+        let err = write_salvage_report(&workspace, "salv_link", 2, "summary")
+            .expect_err("a linked .scratch must be refused");
+        assert!(
+            err.to_string().contains("refusing"),
+            "error must explain refusal: {err}"
+        );
+        assert!(
+            std::fs::read_dir(&target).unwrap().next().is_none(),
+            "write_salvage_report must not write through a linked .scratch"
+        );
     }
 }

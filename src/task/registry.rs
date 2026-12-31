@@ -11,7 +11,7 @@
 //! - **Orphan reaping**: an `executing` task whose worker pid is dead is
 //!   transitioned to `failed` with reason `"orphaned worker died"`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -65,6 +65,53 @@ impl std::fmt::Display for TaskStatus {
     }
 }
 
+/// Bounded Ground-Truth Receipt sections rendered when a task completes.
+///
+/// Persisting the diff and command sections (rather than a duplicate copy of
+/// the full final report) keeps records compact while making every terminal
+/// reader byte-identical and immune to later workspace/ledger changes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskReceipt {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub diff: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub commands: String,
+}
+
+/// Role of a delegated child task: an implementer produces the change, a
+/// tester verifies it. Serialized lowercase (`implementer` / `tester`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum DelegateRole {
+    #[default]
+    Implementer,
+    Tester,
+}
+
+impl DelegateRole {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            DelegateRole::Implementer => "implementer",
+            DelegateRole::Tester => "tester",
+        }
+    }
+
+    /// Parse a role string (case-sensitive lowercase wire values).
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "implementer" => Some(DelegateRole::Implementer),
+            "tester" => Some(DelegateRole::Tester),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for DelegateRole {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// A single task record (in-memory and on-disk shape).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskRecord {
@@ -87,6 +134,21 @@ pub struct TaskRecord {
     pub prompt: String,
     pub cwd: String,
     pub session_id: String,
+    /// Parent task id when this task was created by a `delegate` call.
+    /// `None` for top-level tasks and legacy records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_task_id: Option<String>,
+    /// Ancestor task ids from root to parent (exclusive of this task).
+    /// Empty for top-level tasks and legacy records.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lineage: Vec<String>,
+    /// Delegation depth: 0 for top-level tasks, parent.depth + 1 for children.
+    #[serde(default)]
+    pub depth: u32,
+    /// Role of a delegated child (`implementer` / `tester`).
+    /// `None` for top-level tasks and legacy records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<DelegateRole>,
     /// Worker pid while executing; `None` until the worker is spawned.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
@@ -108,11 +170,6 @@ pub struct TaskRecord {
     /// `"session_lease"` | `"aimd_kv_pressure"` | `"slot_cap"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue_reason: Option<String>,
-    /// Dispatch was `read_only`: native tools and Code Mode are restricted to
-    /// read-only operations. `#[serde(default)]` so records written before
-    /// the field existed deserialize as writable (the historical default).
-    #[serde(default)]
-    pub read_only: bool,
     /// Epoch ms of the last heartbeat.
     #[serde(default)]
     pub heartbeat: u64,
@@ -123,14 +180,42 @@ pub struct TaskRecord {
     #[serde(alias = "completed_at", skip_serializing_if = "Option::is_none")]
     pub ended_at: Option<u64>,
     /// Pre-dispatch git baseline snapshot (`repo` flag + baseline untracked
-    /// set) captured when the task was dispatched. Persisted on the record so
-    /// ANY terminal reader — sync completion, `wait`, or `status` — renders
-    /// the Ground-Truth Receipt against the same baseline the worker used,
-    /// instead of the default (empty) baseline a reader without dispatch
-    /// context would otherwise fall back to.
+    /// set) captured when the task was dispatched. New records render from
+    /// the persisted `receipt`; this field is retained for legacy records
+    /// (written before `receipt` existed) so the shared terminal renderer can
+    /// recompute their Ground-Truth Receipt from the same baseline the worker
+    /// used instead of an empty default.
     #[cfg(feature = "mcp")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baseline: Option<crate::mcp::receipt::Baseline>,
+    /// Rendered completion receipt sections persisted at terminal transition.
+    /// `None` on active records and on legacy records written before the
+    /// field existed; legacy readers fall back to the documented baseline +
+    /// session-ledger recomputation (see `mcp::receipt::render_task_output`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<TaskReceipt>,
+    /// Once-per-session engine-serving context captured from the first
+    /// `session_start` (profile, launch command, base URL, model, build
+    /// identity, calibration, Castor build). Visible through status/wait.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serving_context: Option<serde_json::Value>,
+    /// Structured verification evidence derived from the session ledger at
+    /// terminal transition (and flattened onto the record JSON as
+    /// `edited_paths` / `commands_run` / `test_command` / `test_summary` /
+    /// `verification`). Empty on active records and legacy records.
+    #[serde(flatten)]
+    pub evidence: crate::task::verification::VerificationEvidence,
+}
+
+/// Whether `rec` is a descendant of `root_task_id` at any depth.
+///
+/// A delegated child always records the full ancestor chain (root..parent) in
+/// `lineage`, so membership is a lineage check. `parent_task_id` is kept as a
+/// fallback for records written before `lineage` existed.
+pub fn is_descendant_of(rec: &TaskRecord, root_task_id: &str) -> bool {
+    rec.id != root_task_id
+        && (rec.lineage.iter().any(|id| id == root_task_id)
+            || rec.parent_task_id.as_deref() == Some(root_task_id))
 }
 
 /// Errors from registry operations.
@@ -142,6 +227,18 @@ pub enum RegistryError {
         "task '{id}' is already terminal ({status}); exactly one terminal transition is allowed"
     )]
     AlreadyTerminal { id: String, status: TaskStatus },
+    #[error("delegation depth {depth} exceeds maximum allowed depth {max_depth}")]
+    DepthExceeded { depth: u32, max_depth: u32 },
+    #[error(
+        "requested session_id '{session_id}' matches an ancestor task's session; a delegated child must use a fresh session id"
+    )]
+    AncestorSessionCycle { session_id: String },
+    #[error("invalid session_id '{session_id}': {reason}")]
+    InvalidSessionId { session_id: String, reason: String },
+    #[error(
+        "ancestor task '{id}' not found while validating delegation lineage; refusing to skip a missing ancestor"
+    )]
+    MissingAncestor { id: String },
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -154,6 +251,31 @@ impl PartialEq for RegistryError {
             (AlreadyTerminal { id: a, status: sa }, AlreadyTerminal { id: b, status: sb }) => {
                 a == b && sa == sb
             }
+            (
+                DepthExceeded {
+                    depth: da,
+                    max_depth: ma,
+                },
+                DepthExceeded {
+                    depth: db,
+                    max_depth: mb,
+                },
+            ) => da == db && ma == mb,
+            (
+                AncestorSessionCycle { session_id: a },
+                AncestorSessionCycle { session_id: b },
+            ) => a == b,
+            (
+                InvalidSessionId {
+                    session_id: a,
+                    reason: ra,
+                },
+                InvalidSessionId {
+                    session_id: b,
+                    reason: rb,
+                },
+            ) => a == b && ra == rb,
+            (MissingAncestor { id: a }, MissingAncestor { id: b }) => a == b,
             (Io(_), Io(_)) => true,
             _ => false,
         }
@@ -181,6 +303,57 @@ pub struct TaskRegistry {
 }
 
 static TASK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Single process-wide session counter shared by top-level dispatch and
+/// delegated child generation so the two paths can never mint the same id
+/// within one millisecond.
+static SESSION_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Per-process entropy seed for session ids, initialised once from the
+/// high-resolution clock mixed with the process id. Two processes starting
+/// at the same millisecond therefore start from different seeds even before
+/// the pid segment is considered.
+static SESSION_NONCE_SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+
+/// SplitMix64 finaliser: a bijective integer mixer used to turn a
+/// process-unique seed plus a monotonic sequence into a nonce that differs
+/// for every distinct sequence value.
+fn splitmix64(mut state: u64) -> u64 {
+    state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+fn session_nonce_seed() -> u64 {
+    *SESSION_NONCE_SEED.get_or_init(|| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        splitmix64(
+            nanos ^ (std::process::id() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ^ 0x243F_6A88_85A3_08D3,
+        )
+    })
+}
+
+/// Generate a collision-resistant session id:
+/// `castor_session_{epoch_ms}_{pid}_{seq}_{nonce}` where `seq` is a
+/// process-wide monotonic counter shared by every generator, `pid` scopes
+/// the id to this process, and `nonce` is a SplitMix64 mix of a per-process
+/// entropy seed with `seq` (bijective in `seq`, so ids are distinct even
+/// when two concurrent processes mint in the same millisecond with the
+/// same starting sequence). The pid + nonce segments make a cross-process
+/// collision impossible without also colliding on process, seed, and
+/// sequence; `allocate_session_id` still claims the id atomically on disk
+/// as a final guard.
+pub fn generate_session_id() -> String {
+    let seq = SESSION_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let pid = std::process::id();
+    let nonce = splitmix64(session_nonce_seed() ^ seq.wrapping_add(0x9E37_79B9_7F4A_7C15));
+    format!("castor_session_{}_{pid}_{seq}_{nonce:016x}", now_ms())
+}
 
 /// Sanitize session_id or prompt into a clean, concise slug.
 fn sanitize_slug(session_id: &str, prompt: &str) -> String {
@@ -298,6 +471,15 @@ impl Inner {
     }
 }
 
+/// Whether two session ids refer to the same session ledger. Session ids are
+/// ASCII tokens that name a directory under `state/sessions`; on Windows and
+/// other case-insensitive filesystems `Root_Sess` and `root_sess` share one
+/// ledger, so comparisons are case-insensitive to keep cycle checks and fresh
+/// generation safe on every platform.
+fn session_ids_match(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+}
+
 impl TaskRegistry {
     pub fn new(state: &StateDir) -> Self {
         Self {
@@ -357,6 +539,19 @@ impl TaskRegistry {
         let cwd_str = cwd.into();
         let session_id_str = session_id.into();
 
+        // Defensive validation at the registry boundary: a caller-supplied
+        // `session_id` names a directory under `state/sessions`, so reject
+        // traversal / separator / drive / reserved / control characters with
+        // the same strict validator `create_child` uses, before any id is
+        // minted or record persisted. This must not rely on the MCP layer
+        // having validated first.
+        crate::tools::delegate::validate_session_id(&session_id_str).map_err(|reason| {
+            RegistryError::InvalidSessionId {
+                session_id: session_id_str.clone(),
+                reason,
+            }
+        })?;
+
         // Guaranteed collision-proof: generate task ID and ensure disk uniqueness.
         let mut id = generate_task_id(&session_id_str, &prompt_str);
         while self.task_path(&id).exists() {
@@ -364,6 +559,8 @@ impl TaskRegistry {
         }
 
         let rec = TaskRecord {
+            evidence: Default::default(),
+            serving_context: None,
             id: id.clone(),
             status: TaskStatus::Queued,
             reason: None,
@@ -371,17 +568,196 @@ impl TaskRegistry {
             prompt: prompt_str,
             cwd: cwd_str,
             session_id: session_id_str,
+            parent_task_id: None,
+            lineage: Vec::new(),
+            depth: 0,
+            role: None,
             pid: None,
             pid_scope: None,
             last_prompt_tokens: None,
             queue_reason: None,
-            read_only: false,
             heartbeat: now,
             created_at: now,
             started_at: None,
             ended_at: None,
             #[cfg(feature = "mcp")]
             baseline: None,
+            receipt: None,
+        };
+        self.save_to_disk(&rec)?;
+        self.inner
+            .tasks
+            .lock()
+            .await
+            .insert(id.clone(), (rec, None));
+        self.inner.evict_expired_terminal(now);
+        Ok(id)
+    }
+
+    /// Allocate and reserve a fresh top-level session id.
+    ///
+    /// Uses the shared process-wide monotonic generator and skips ids
+    /// referenced by any existing task, session ledger directory, or live
+    /// session lease lock. The candidate's session directory is created
+    /// atomically to claim the id across concurrent CLI processes.
+    pub async fn allocate_session_id(&self) -> String {
+        let _ = fs::create_dir_all(self.state.sessions());
+        let used_sessions: HashSet<String> = self
+            .list()
+            .await
+            .into_iter()
+            .map(|r| r.session_id)
+            .collect();
+        loop {
+            let candidate = self.pick_fresh_session_id(&used_sessions, generate_session_id);
+            match fs::create_dir(self.state.sessions().join(&candidate)) {
+                Ok(()) => return candidate,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => return candidate,
+            }
+        }
+    }
+
+    /// Pick a fresh child session id from `next`, skipping any id in
+    /// `used_sessions`, any existing session ledger directory, and any live
+    /// session lease lock file.
+    fn pick_fresh_session_id(
+        &self,
+        used_sessions: &HashSet<String>,
+        mut next: impl FnMut() -> String,
+    ) -> String {
+        loop {
+            let candidate = next();
+            if used_sessions
+                .iter()
+                .any(|session| session_ids_match(session, &candidate))
+            {
+                continue;
+            }
+            if self.state.sessions().join(&candidate).exists() {
+                continue;
+            }
+            let lock_name = crate::task::session_lease::lock_name(&candidate);
+            if self
+                .state
+                .locks()
+                .join(format!("{lock_name}.lock"))
+                .exists()
+            {
+                continue;
+            }
+            return candidate;
+        }
+    }
+
+    /// Create a delegated child task under `parent_task_id`.
+    ///
+    /// The child always gets a fresh task id and a fresh session id unless the
+    /// caller requests one through `session_id`; a requested session equal to
+    /// the parent's or any ancestor's session is rejected (a child sharing an
+    /// ancestor session would deadlock behind the parent's session lease).
+    /// `lineage` records root..parent task ids and `depth` is parent.depth + 1,
+    /// bounded by [`crate::tools::delegate::max_delegation_depth`]. The role
+    /// defaults to `implementer` when `role` is `None`.
+    pub async fn create_child(
+        &self,
+        parent_task_id: &str,
+        prompt: impl Into<String>,
+        cwd: impl Into<String>,
+        session_id: Option<&str>,
+        role: Option<DelegateRole>,
+    ) -> Result<String, RegistryError> {
+        let parent = self
+            .get(parent_task_id)
+            .await
+            .ok_or_else(|| RegistryError::NotFound {
+                id: parent_task_id.to_string(),
+            })?;
+        let depth = parent.depth.saturating_add(1);
+        let max_depth = crate::tools::delegate::max_delegation_depth();
+        if depth > max_depth {
+            return Err(RegistryError::DepthExceeded { depth, max_depth });
+        }
+        // Ancestor sessions: the parent and every task id in its lineage.
+        // Fail closed when a lineage record is missing: silently skipping it
+        // would hide a session cycle behind a missing/evicted ancestor file.
+        let mut ancestor_sessions: Vec<String> = vec![parent.session_id.clone()];
+        for ancestor_id in &parent.lineage {
+            let Some(anc) = self.get(ancestor_id).await else {
+                return Err(RegistryError::MissingAncestor {
+                    id: ancestor_id.clone(),
+                });
+            };
+            ancestor_sessions.push(anc.session_id);
+        }
+        let requested = session_id;
+        if let Some(sid) = requested {
+            crate::tools::delegate::validate_session_id(sid).map_err(|reason| {
+                RegistryError::InvalidSessionId {
+                    session_id: sid.to_string(),
+                    reason,
+                }
+            })?;
+            if ancestor_sessions
+                .iter()
+                .any(|a| session_ids_match(a, sid))
+            {
+                return Err(RegistryError::AncestorSessionCycle {
+                    session_id: sid.to_string(),
+                });
+            }
+        }
+        let session_id_str = match requested {
+            Some(sid) => sid.to_string(),
+            None => {
+                // Fresh session generation must avoid every existing task's
+                // session (top-level, sibling, active) as well as existing
+                // session ledgers and session lease locks. Retrying through
+                // the shared monotonic generator guarantees progress.
+                let all_tasks = self.list().await;
+                let used_sessions: HashSet<String> = all_tasks
+                    .into_iter()
+                    .map(|r| r.session_id)
+                    .chain(ancestor_sessions.iter().cloned())
+                    .collect();
+                self.pick_fresh_session_id(&used_sessions, generate_session_id)
+            }
+        };
+        let mut lineage = parent.lineage.clone();
+        lineage.push(parent.id.clone());
+        let prompt_str = prompt.into();
+        let cwd_str = cwd.into();
+        let role = Some(role.unwrap_or(DelegateRole::Implementer));
+        let now = now_ms();
+        let mut id = generate_task_id(&session_id_str, &prompt_str);
+        while self.task_path(&id).exists() {
+            id = generate_task_id(&session_id_str, &prompt_str);
+        }
+        let rec = TaskRecord {
+            evidence: Default::default(),
+            serving_context: None,
+            id: id.clone(),
+            status: TaskStatus::Queued,
+            reason: None,
+            output: None,
+            prompt: prompt_str,
+            cwd: cwd_str,
+            session_id: session_id_str,
+            parent_task_id: Some(parent_task_id.to_string()),
+            lineage,
+            depth,
+            role,
+            pid: None,
+            pid_scope: None,
+            last_prompt_tokens: None,
+            queue_reason: None,
+            heartbeat: now,
+            created_at: now,
+            started_at: None,
+            ended_at: None,
+            #[cfg(feature = "mcp")]
+            baseline: None,
+            receipt: None,
         };
         self.save_to_disk(&rec)?;
         self.inner
@@ -460,6 +836,16 @@ impl TaskRegistry {
         .ok();
         let map = self.inner.tasks.lock().await;
         map.values().map(|(rec, _)| rec.clone()).collect()
+    }
+
+    /// All known descendants of `root_task_id` (any depth, including queued
+    /// and executing), refreshed from the disk mirror.
+    pub async fn descendants_of(&self, root_task_id: &str) -> Vec<TaskRecord> {
+        self.list()
+            .await
+            .into_iter()
+            .filter(|rec| is_descendant_of(rec, root_task_id))
+            .collect()
     }
 
     /// Record the latest prompt token count on a task (turn telemetry).
@@ -557,9 +943,19 @@ impl TaskRegistry {
         };
         // A non-terminal transition never clears a previously recorded
         // `output` (e.g. a salvaged report folded in before a follow-up
-        // status stamp); only the terminal transition finalizes the record.
-        if new.is_terminal() {
+        // status stamp); a failed terminal transition keeps any output that
+        // was recorded (failed tasks keep their report when available).
+        if new.is_terminal() && new != TaskStatus::Failed {
             rec.output = None;
+        }
+        if new.is_terminal() {
+            rec.receipt = None;
+            rec.evidence = crate::task::verification::derive_verification_evidence(
+                &self.state,
+                &rec.session_id,
+                None,
+            )
+            .unwrap_or_default();
         }
         rec.heartbeat = now;
         if new == TaskStatus::Executing && rec.started_at.is_none() {
@@ -601,6 +997,22 @@ impl TaskRegistry {
         reason: Option<String>,
         output: Option<String>,
     ) -> Result<TaskRecord, RegistryError> {
+        self.transition_with_output_and_receipt(id, new, reason, output, None)
+            .await
+    }
+
+    /// Terminal transition that persists both the worker's full final report
+    /// and its rendered completion receipt sections. Readers render the stored
+    /// receipt verbatim so historical results never mutate when the workspace
+    /// or session ledger changes later.
+    pub async fn transition_with_output_and_receipt(
+        &self,
+        id: &str,
+        new: TaskStatus,
+        reason: Option<String>,
+        output: Option<String>,
+        receipt: Option<TaskReceipt>,
+    ) -> Result<TaskRecord, RegistryError> {
         let now = now_ms();
         let mut map = self.inner.tasks.lock().await;
         if let Ok(raw) = fs::read_to_string(self.task_path(id))
@@ -629,7 +1041,18 @@ impl TaskRegistry {
             (TaskStatus::CompletedWithSalvage, _) => None,
             (_, r) => r,
         };
-        rec.output = output;
+        if output.is_some() || new != TaskStatus::Failed {
+            rec.output = output;
+        }
+        if new.is_terminal() {
+            rec.receipt = receipt;
+            rec.evidence = crate::task::verification::derive_verification_evidence(
+                &self.state,
+                &rec.session_id,
+                None,
+            )
+            .unwrap_or_default();
+        }
         rec.heartbeat = now;
         if new == TaskStatus::Executing && rec.started_at.is_none() {
             rec.started_at = Some(now);
@@ -689,7 +1112,16 @@ impl TaskRegistry {
                 .transition(&id, TaskStatus::Failed, Some("orphaned worker died".into()))
                 .await
             {
-                Ok(_) => reaped += 1,
+                Ok(rec) => {
+                    crate::runner::events::append_final_event(
+                        &self.state,
+                        &rec.session_id,
+                        &rec.id,
+                        &rec.status.to_string(),
+                        rec.reason.as_deref().unwrap_or("orphaned worker died"),
+                    );
+                    reaped += 1;
+                }
                 Err(RegistryError::AlreadyTerminal { .. }) => {}
                 Err(e) => {
                     eprintln!("castor: orphan reap failed for {id}: {e}");
@@ -809,8 +1241,23 @@ impl TaskRegistry {
             if !changed {
                 continue;
             }
+            rec.evidence = crate::task::verification::derive_verification_evidence(
+                &self.state,
+                &rec.session_id,
+                None,
+            )
+            .unwrap_or_default();
             match self.save_to_disk(&rec) {
-                Ok(()) => reaped += 1,
+                Ok(()) => {
+                    crate::runner::events::append_final_event(
+                        &self.state,
+                        &rec.session_id,
+                        &rec.id,
+                        &rec.status.to_string(),
+                        rec.reason.as_deref().unwrap_or(""),
+                    );
+                    reaped += 1;
+                }
                 Err(_) => eprintln!("castor: failed to persist reaped task {}", rec.id),
             }
         }
@@ -878,6 +1325,12 @@ impl TaskRegistry {
         rec.reason = reason;
         rec.heartbeat = now;
         rec.ended_at = Some(now);
+        rec.evidence = crate::task::verification::derive_verification_evidence(
+            &self.state,
+            &rec.session_id,
+            None,
+        )
+        .unwrap_or_default();
         let snapshot = rec.clone();
         // Persist before releasing the state mutex: a concurrent transition
         // must never race this mirror rename and clobber the terminal state.
@@ -964,6 +1417,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn create_rejects_unsafe_session_ids() {
+        let (state, _guard) = tmp_state();
+        let reg = TaskRegistry::new(&state);
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../escape",
+            "a/b",
+            "a\\b",
+            "/absolute",
+            "C:\\abs",
+            "C:drive",
+            "\\\\server\\share",
+            "bad id",
+            "bad\nid",
+            "bad\u{0}id",
+            "CON",
+            "con.txt",
+            "COM1",
+            "lpt9.log",
+            &"x".repeat(crate::tools::delegate::MAX_SESSION_ID_BYTES + 1),
+        ] {
+            let err = reg.create("p", "/tmp", bad).await.unwrap_err();
+            match err {
+                RegistryError::InvalidSessionId { reason, .. } => {
+                    assert!(!reason.is_empty());
+                }
+                other => panic!("'{bad}' must be InvalidSessionId, got {other:?}"),
+            }
+        }
+        assert!(reg.list().await.is_empty(), "no rejected task may be persisted");
+    }
+
+    #[test]
+    fn generate_session_id_includes_pid_and_nonce_and_is_unique() {
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..1000 {
+            let id = generate_session_id();
+            assert!(
+                crate::tools::delegate::validate_session_id(&id).is_ok(),
+                "generated id must pass the strict validator: {id}"
+            );
+            let parts: Vec<&str> = id.split('_').collect();
+            assert_eq!(
+                parts.len(),
+                6,
+                "castor_session_{{ms}}_{{pid}}_{{seq}}_{{nonce}}: {id}"
+            );
+            assert!(parts[2].parse::<u64>().is_ok(), "ms slot: {id}");
+            assert_eq!(
+                parts[3],
+                std::process::id().to_string(),
+                "pid segment must scope the id to this process: {id}"
+            );
+            assert!(parts[4].parse::<u64>().is_ok(), "seq slot: {id}");
+            let nonce = parts[5];
+            assert_eq!(nonce.len(), 16, "nonce must be 16 hex chars: {id}");
+            assert!(
+                nonce.chars().all(|c| c.is_ascii_hexdigit()),
+                "nonce must be hex: {id}"
+            );
+            assert!(seen.insert(id), "duplicate generated session id");
+        }
+        assert_eq!(seen.len(), 1000);
+    }
+
+    #[tokio::test]
     async fn transition_stamps_times_and_mirrors() {
         let (state, _guard) = tmp_state();
         let reg = TaskRegistry::new(&state);
@@ -1028,6 +1549,34 @@ mod tests {
         let reg2 = TaskRegistry::new(&state);
         let from_disk = reg2.get(&id).await.unwrap();
         assert_eq!(from_disk.output.as_deref(), Some(report));
+    }
+
+    #[tokio::test]
+    async fn transition_with_output_and_receipt_persists_receipt_roundtrip() {
+        let (state, _guard) = tmp_state();
+        let reg = TaskRegistry::new(&state);
+        let id = reg.create("p", "/tmp", "s").await.unwrap();
+        let receipt = TaskReceipt {
+            diff: "## Workspace Diff\nD".into(),
+            commands: "## Commands Executed\nC".into(),
+        };
+        let rec = reg
+            .transition_with_output_and_receipt(
+                &id,
+                TaskStatus::Completed,
+                None,
+                Some("report".into()),
+                Some(receipt.clone()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rec.receipt, Some(receipt.clone()));
+
+        // Fresh registry reads the disk mirror: receipt survives verbatim.
+        let reg2 = TaskRegistry::new(&state);
+        let from_disk = reg2.get(&id).await.unwrap();
+        assert_eq!(from_disk.receipt, Some(receipt));
+        assert_eq!(from_disk.output.as_deref(), Some("report"));
     }
 
     /// A non-terminal transition must never wipe an already-recorded
@@ -1204,6 +1753,14 @@ mod tests {
         let rec = reg.get(&id).await.unwrap();
         assert_eq!(rec.status, TaskStatus::Failed);
         assert_eq!(rec.reason.as_deref(), Some("orphaned worker died"));
+        let events = crate::runner::events::EventLogger::new(&state, "s").read_all();
+        let fin = events
+            .iter()
+            .find(|e| e["type"] == "final")
+            .unwrap_or_else(|| panic!("reaper must append a final event: {events:?}"));
+        assert_eq!(fin["taskId"], id);
+        assert_eq!(fin["status"], "failed");
+        assert_eq!(fin["reason"], "orphaned worker died");
 
         // Idempotent: a second pass reaps nothing.
         assert_eq!(reg.reap_orphans().await, 0);
@@ -1243,6 +1800,8 @@ mod tests {
             &state,
             &id,
             &TaskRecord {
+                evidence: Default::default(),
+                serving_context: None,
                 id: id.clone(),
                 status: TaskStatus::Queued,
                 reason: None,
@@ -1250,6 +1809,10 @@ mod tests {
                 prompt: "p".into(),
                 cwd: "/tmp".into(),
                 session_id: "sess_foreign_q".into(),
+                parent_task_id: None,
+                lineage: Vec::new(),
+                depth: 0,
+                role: None,
                 // Pid 1 would read as ALIVE if probed locally; with the
                 // foreign scope it must not be probed at all, so the stale
                 // rule cancels the record.
@@ -1258,11 +1821,12 @@ mod tests {
                 heartbeat: old,
                 last_prompt_tokens: None,
                 queue_reason: None,
-                read_only: false,
                 created_at: old,
                 started_at: None,
                 ended_at: None,
+                #[cfg(feature = "mcp")]
                 baseline: None,
+                receipt: None,
             },
         );
         assert_eq!(reg.reap_orphans_disk().await, 1);
@@ -1289,6 +1853,8 @@ mod tests {
             &state,
             &id,
             &TaskRecord {
+                evidence: Default::default(),
+                serving_context: None,
                 id: id.clone(),
                 status: TaskStatus::Queued,
                 reason: None,
@@ -1296,17 +1862,22 @@ mod tests {
                 prompt: "p".into(),
                 cwd: "/tmp".into(),
                 session_id: "sess_dead_queued".into(),
+                parent_task_id: None,
+                lineage: Vec::new(),
+                depth: 0,
+                role: None,
                 pid: Some(dead_pid()),
                 pid_scope: Some(crate::platform::host_scope().to_string()),
                 heartbeat: now,
                 last_prompt_tokens: None,
                 queue_reason: None,
-                read_only: false,
                 // Freshly created: well inside the 5-minute stale-queue grace.
                 created_at: now,
                 started_at: None,
                 ended_at: None,
+                #[cfg(feature = "mcp")]
                 baseline: None,
+                receipt: None,
             },
         );
 
@@ -1340,6 +1911,8 @@ mod tests {
             &state,
             &id,
             &TaskRecord {
+                evidence: Default::default(),
+                serving_context: None,
                 id: id.clone(),
                 status: TaskStatus::Queued,
                 reason: None,
@@ -1347,16 +1920,21 @@ mod tests {
                 prompt: "p".into(),
                 cwd: "/tmp".into(),
                 session_id: "sess_live_queued".into(),
+                parent_task_id: None,
+                lineage: Vec::new(),
+                depth: 0,
+                role: None,
                 pid: Some(std::process::id()),
                 pid_scope: Some(crate::platform::host_scope().to_string()),
                 heartbeat: now - 10 * 60_000,
                 last_prompt_tokens: None,
                 queue_reason: None,
-                read_only: false,
                 created_at: now - 10 * 60_000,
                 started_at: None,
                 ended_at: None,
+                #[cfg(feature = "mcp")]
                 baseline: None,
+                receipt: None,
             },
         );
         let n = reg.reap_orphans_disk().await;
@@ -1396,6 +1974,8 @@ mod tests {
             &state,
             &a,
             &TaskRecord {
+                evidence: Default::default(),
+                serving_context: None,
                 id: a.clone(),
                 status: TaskStatus::Executing,
                 reason: None,
@@ -1403,22 +1983,29 @@ mod tests {
                 prompt: "p".into(),
                 cwd: "/tmp".into(),
                 session_id: "a".into(),
+                parent_task_id: None,
+                lineage: Vec::new(),
+                depth: 0,
+                role: None,
                 pid: Some(dead),
                 heartbeat: old,
                 last_prompt_tokens: None,
                 queue_reason: None,
-                read_only: false,
                 pid_scope: None,
                 created_at: old,
                 started_at: Some(old),
                 ended_at: None,
+                #[cfg(feature = "mcp")]
                 baseline: None,
+                receipt: None,
             },
         );
         write_raw_task(
             &state,
             &b,
             &TaskRecord {
+                evidence: Default::default(),
+                serving_context: None,
                 id: b.clone(),
                 status: TaskStatus::Queued,
                 reason: None,
@@ -1426,22 +2013,29 @@ mod tests {
                 prompt: "p".into(),
                 cwd: "/tmp".into(),
                 session_id: "b".into(),
+                parent_task_id: None,
+                lineage: Vec::new(),
+                depth: 0,
+                role: None,
                 pid: None,
                 heartbeat: old,
                 last_prompt_tokens: None,
                 queue_reason: None,
-                read_only: false,
                 pid_scope: None,
                 created_at: old,
                 started_at: None,
                 ended_at: None,
+                #[cfg(feature = "mcp")]
                 baseline: None,
+                receipt: None,
             },
         );
         write_raw_task(
             &state,
             &c,
             &TaskRecord {
+                evidence: Default::default(),
+                serving_context: None,
                 id: c.clone(),
                 status: TaskStatus::Queued,
                 reason: None,
@@ -1449,22 +2043,29 @@ mod tests {
                 prompt: "p".into(),
                 cwd: "/tmp".into(),
                 session_id: "c".into(),
+                parent_task_id: None,
+                lineage: Vec::new(),
+                depth: 0,
+                role: None,
                 pid: None,
                 heartbeat: now,
                 last_prompt_tokens: None,
                 queue_reason: None,
-                read_only: false,
                 pid_scope: None,
                 created_at: now,
                 started_at: None,
                 ended_at: None,
+                #[cfg(feature = "mcp")]
                 baseline: None,
+                receipt: None,
             },
         );
         write_raw_task(
             &state,
             &d,
             &TaskRecord {
+                evidence: Default::default(),
+                serving_context: None,
                 id: d.clone(),
                 status: TaskStatus::Executing,
                 reason: None,
@@ -1472,22 +2073,29 @@ mod tests {
                 prompt: "p".into(),
                 cwd: "/tmp".into(),
                 session_id: "d".into(),
+                parent_task_id: None,
+                lineage: Vec::new(),
+                depth: 0,
+                role: None,
                 pid: Some(std::process::id() as u32),
                 heartbeat: now,
                 last_prompt_tokens: None,
                 queue_reason: None,
-                read_only: false,
                 pid_scope: None,
                 created_at: now,
                 started_at: Some(now),
                 ended_at: None,
+                #[cfg(feature = "mcp")]
                 baseline: None,
+                receipt: None,
             },
         );
         write_raw_task(
             &state,
             &e,
             &TaskRecord {
+                evidence: Default::default(),
+                serving_context: None,
                 id: e.clone(),
                 status: TaskStatus::Completed,
                 reason: None,
@@ -1495,16 +2103,21 @@ mod tests {
                 prompt: "p".into(),
                 cwd: "/tmp".into(),
                 session_id: "e".into(),
+                parent_task_id: None,
+                lineage: Vec::new(),
+                depth: 0,
+                role: None,
                 pid: Some(dead),
                 heartbeat: old,
                 last_prompt_tokens: None,
                 queue_reason: None,
-                read_only: false,
                 pid_scope: None,
                 created_at: old,
                 started_at: Some(old),
                 ended_at: Some(old),
+                #[cfg(feature = "mcp")]
                 baseline: None,
+                receipt: None,
             },
         );
 
@@ -1531,6 +2144,18 @@ mod tests {
             Some("worker never started / process terminated")
         );
         assert!(rb.ended_at.is_some());
+
+        // Both disk-reaper branches append taskId-bearing final events.
+        let ev_a = crate::runner::events::EventLogger::new(&state, "a").read_all();
+        assert!(ev_a.iter().any(|e| e["type"] == "final"
+            && e["taskId"] == a
+            && e["status"] == "failed"
+            && e["reason"] == "process terminated / system reboot"), "{ev_a:?}");
+        let ev_b = crate::runner::events::EventLogger::new(&state, "b").read_all();
+        assert!(ev_b.iter().any(|e| e["type"] == "final"
+            && e["taskId"] == b
+            && e["status"] == "cancelled"
+            && e["reason"] == "worker never started / process terminated"), "{ev_b:?}");
 
         let rc = reg.get(&c).await.unwrap();
         assert_eq!(rc.status, TaskStatus::Queued);
@@ -1565,6 +2190,8 @@ mod tests {
             &state,
             &task_id,
             &TaskRecord {
+                evidence: Default::default(),
+                serving_context: None,
                 id: task_id.clone(),
                 status: TaskStatus::Executing,
                 reason: None,
@@ -1572,16 +2199,21 @@ mod tests {
                 prompt: "p".into(),
                 cwd: "/tmp".into(),
                 session_id: "grace".into(),
+                parent_task_id: None,
+                lineage: Vec::new(),
+                depth: 0,
+                role: None,
                 pid: Some(dead),
                 heartbeat: now,
                 last_prompt_tokens: None,
                 queue_reason: None,
-                read_only: false,
                 pid_scope: None,
                 created_at: now,
                 started_at: Some(now),
                 ended_at: None,
+                #[cfg(feature = "mcp")]
                 baseline: None,
+                receipt: None,
             },
         );
 
@@ -1596,6 +2228,8 @@ mod tests {
             &state,
             &task_id,
             &TaskRecord {
+                evidence: Default::default(),
+                serving_context: None,
                 id: task_id.clone(),
                 status: TaskStatus::Executing,
                 reason: None,
@@ -1603,16 +2237,21 @@ mod tests {
                 prompt: "p".into(),
                 cwd: "/tmp".into(),
                 session_id: "grace".into(),
+                parent_task_id: None,
+                lineage: Vec::new(),
+                depth: 0,
+                role: None,
                 pid: Some(dead),
                 heartbeat: stale,
                 last_prompt_tokens: None,
                 queue_reason: None,
-                read_only: false,
                 pid_scope: None,
                 created_at: stale,
                 started_at: Some(stale),
                 ended_at: None,
+                #[cfg(feature = "mcp")]
                 baseline: None,
+                receipt: None,
             },
         );
 
@@ -1819,5 +2458,347 @@ mod tests {
 
         // The disk mirror is untouched by eviction.
         assert!(matches!(reg.read_disk(&id), DiskRead::Ok(_)));
+    }
+
+    /// A legacy task record written before delegation fields existed must
+    /// deserialize with serde defaults: no parent, empty lineage, depth 0,
+    /// no role.
+    #[test]
+    fn legacy_record_deserializes_delegation_defaults() {
+        let raw = r#"{
+  "id": "task_legacy",
+  "status": "queued",
+  "prompt": "p",
+  "cwd": "/tmp",
+  "session_id": "legacy_session",
+  "heartbeat": 1,
+  "created_at": 1
+}"#;
+        let rec: TaskRecord = serde_json::from_str(raw).unwrap();
+        assert_eq!(rec.parent_task_id, None);
+        assert!(rec.lineage.is_empty());
+        assert_eq!(rec.depth, 0);
+        assert_eq!(rec.role, None);
+        // Serializing a legacy-shaped record omits the empty/None delegation
+        // fields (skip_serializing_if) while depth round-trips as 0.
+        let json = serde_json::to_value(&rec).unwrap();
+        assert!(json.get("parent_task_id").is_none());
+        assert!(json.get("lineage").is_none());
+        assert!(json.get("role").is_none());
+        assert_eq!(json["depth"], serde_json::json!(0));
+    }
+
+    #[tokio::test]
+    async fn create_child_persists_lineage_depth_role_and_parent_queries() {
+        let _lock = crate::config::ENV_LOCK.lock().await;
+        let (state, _guard) = tmp_state();
+        let reg = TaskRegistry::new(&state);
+        let root = reg.create("root", "/tmp", "root_sess").await.unwrap();
+        let root_rec = reg.get(&root).await.unwrap();
+        assert_eq!(root_rec.parent_task_id, None);
+        assert!(root_rec.lineage.is_empty());
+        assert_eq!(root_rec.depth, 0);
+        assert_eq!(root_rec.role, None);
+
+        let child = reg
+            .create_child(&root, "implement", "/tmp", Some("child_sess"), Some(DelegateRole::Tester))
+            .await
+            .unwrap();
+        let child_rec = reg.get(&child).await.unwrap();
+        assert_eq!(child_rec.parent_task_id.as_deref(), Some(root.as_str()));
+        assert_eq!(child_rec.lineage, vec![root.clone()]);
+        assert_eq!(child_rec.depth, 1);
+        assert_eq!(child_rec.role, Some(DelegateRole::Tester));
+        assert_eq!(child_rec.session_id, "child_sess");
+
+        // Fresh generated session id when none is requested; role defaults to
+        // implementer; lineage extends root..parent.
+        let grandchild = reg
+            .create_child(&child, "verify", "/tmp", None, None)
+            .await
+            .unwrap();
+        let gc = reg.get(&grandchild).await.unwrap();
+        assert_eq!(gc.parent_task_id.as_deref(), Some(child.as_str()));
+        assert_eq!(gc.lineage, vec![root.clone(), child.clone()]);
+        assert_eq!(gc.depth, 2);
+        assert_eq!(gc.role, Some(DelegateRole::Implementer));
+        assert!(gc.session_id.starts_with("castor_session_"));
+        assert_ne!(gc.session_id, child_rec.session_id);
+        assert_ne!(gc.session_id, root_rec.session_id);
+
+        // Disk round-trip through a fresh registry preserves the fields.
+        let reg2 = TaskRegistry::new(&state);
+        let from_disk = reg2.get(&grandchild).await.unwrap();
+        assert_eq!(from_disk.lineage, vec![root.clone(), child.clone()]);
+        assert_eq!(from_disk.depth, 2);
+        // parent_task_id queries work over the list.
+        let all = reg2.list().await;
+        let children: Vec<_> = all
+            .iter()
+            .filter(|r| r.parent_task_id.as_deref() == Some(root.as_str()))
+            .collect();
+        assert_eq!(children.len(), 1);
+        assert_eq!(children[0].id, child);
+        let grandchildren: Vec<_> = all
+            .iter()
+            .filter(|r| r.parent_task_id.as_deref() == Some(child.as_str()))
+            .collect();
+        assert_eq!(grandchildren.len(), 1);
+        assert_eq!(grandchildren[0].id, grandchild);
+
+        // Unknown parent is a clean NotFound error.
+        let err = reg
+            .create_child("task_missing", "p", "/tmp", None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            RegistryError::NotFound {
+                id: "task_missing".to_string()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn create_child_rejects_depth_beyond_maximum() {
+        let _lock = crate::config::ENV_LOCK.lock().await;
+        let (state, _guard) = tmp_state();
+        let reg = TaskRegistry::new(&state);
+        let max = crate::tools::delegate::max_delegation_depth();
+        let root = reg.create("root", "/tmp", "root_sess").await.unwrap();
+        let mut parent = root;
+        for expected_depth in 1..=max {
+            let child = reg
+                .create_child(&parent, "next", "/tmp", None, None)
+                .await
+                .unwrap_or_else(|e| {
+                    panic!("depth {expected_depth} should be allowed (max {max}): {e}")
+                });
+            let rec = reg.get(&child).await.unwrap();
+            assert_eq!(rec.depth, expected_depth);
+            parent = child;
+        }
+        let err = reg
+            .create_child(&parent, "too deep", "/tmp", None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            RegistryError::DepthExceeded {
+                depth: max + 1,
+                max_depth: max
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn create_child_rejects_ancestor_session_cycles() {
+        let _lock = crate::config::ENV_LOCK.lock().await;
+        let (state, _guard) = tmp_state();
+        let reg = TaskRegistry::new(&state);
+        let root = reg.create("root", "/tmp", "root_sess").await.unwrap();
+        let child = reg
+            .create_child(&root, "child", "/tmp", Some("child_sess"), None)
+            .await
+            .unwrap();
+
+        // Child sharing its immediate parent's session is rejected.
+        let err = reg
+            .create_child(&child, "grandchild", "/tmp", Some("child_sess"), None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            RegistryError::AncestorSessionCycle {
+                session_id: "child_sess".to_string()
+            }
+        );
+        // Grandchild sharing the root ancestor's session is rejected too.
+        let err = reg
+            .create_child(&child, "grandchild", "/tmp", Some("root_sess"), None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            RegistryError::AncestorSessionCycle {
+                session_id: "root_sess".to_string()
+            }
+        );
+        // A fresh non-ancestor session is accepted.
+        let ok = reg
+            .create_child(&child, "grandchild", "/tmp", Some("fresh_sess"), None)
+            .await
+            .unwrap();
+        assert_eq!(reg.get(&ok).await.unwrap().session_id, "fresh_sess");
+    }
+
+    #[tokio::test]
+    async fn create_child_rejects_case_variant_ancestor_sessions() {
+        let _lock = crate::config::ENV_LOCK.lock().await;
+        let (state, _guard) = tmp_state();
+        let reg = TaskRegistry::new(&state);
+        let root = reg.create("root", "/tmp", "root_sess").await.unwrap();
+        let child = reg
+            .create_child(&root, "child", "/tmp", Some("child_sess"), None)
+            .await
+            .unwrap();
+
+        for (parent, variant) in [
+            (&child, "CHILD_SESS"),
+            (&child, "Child_Sess"),
+            (&child, "ROOT_SESS"),
+            (&child, "Root_Sess"),
+        ] {
+            let err = reg
+                .create_child(parent, "grandchild", "/tmp", Some(variant), None)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err,
+                RegistryError::AncestorSessionCycle {
+                    session_id: variant.to_string()
+                },
+                "case variant '{variant}' must collide with its ancestor session"
+            );
+        }
+        assert_eq!(
+            reg.list().await.len(),
+            2,
+            "no case-variant cycle may be persisted"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_child_rejects_unsafe_session_ids() {
+        let _lock = crate::config::ENV_LOCK.lock().await;
+        let (state, _guard) = tmp_state();
+        let reg = TaskRegistry::new(&state);
+        let root = reg.create("root", "/tmp", "root_sess").await.unwrap();
+        for bad in [
+            ".",
+            "..",
+            "../escape",
+            "a/b",
+            "a\\b",
+            "/absolute",
+            "C:\\abs",
+            "C:drive",
+            "\\\\server\\share",
+            "bad id",
+            "bad\nid",
+            "CON",
+            "con.txt",
+            "COM1",
+            "lpt9.log",
+            &"x".repeat(crate::tools::delegate::MAX_SESSION_ID_BYTES + 1),
+        ] {
+            let err = reg
+                .create_child(&root, "child", "/tmp", Some(bad), None)
+                .await
+                .unwrap_err();
+            match err {
+                RegistryError::InvalidSessionId { reason, .. } => {
+                    assert!(!reason.is_empty());
+                }
+                other => panic!("'{bad}' must be InvalidSessionId, got {other:?}"),
+            }
+        }
+        assert_eq!(reg.list().await.len(), 1, "no rejected child may be persisted");
+    }
+
+    #[tokio::test]
+    async fn create_child_fails_closed_when_an_ancestor_record_is_missing() {
+        let _lock = crate::config::ENV_LOCK.lock().await;
+        let (state, _guard) = tmp_state();
+        let reg = TaskRegistry::new(&state);
+        let root = reg.create("root", "/tmp", "root_sess").await.unwrap();
+        let child = reg
+            .create_child(&root, "child", "/tmp", Some("child_sess"), None)
+            .await
+            .unwrap();
+
+        // Remove the root's persisted record and use a fresh registry so no
+        // in-memory cache can hide the missing ancestor.
+        std::fs::remove_file(reg.task_path(&root)).unwrap();
+        let fresh = TaskRegistry::new(&state);
+        let err = fresh
+            .create_child(&child, "grandchild", "/tmp", None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            RegistryError::MissingAncestor { id: root.clone() }
+        );
+        assert_eq!(fresh.list().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn fresh_session_generation_avoids_existing_ledgers_and_task_sessions() {
+        let _lock = crate::config::ENV_LOCK.lock().await;
+        let (state, _guard) = tmp_state();
+        let reg = TaskRegistry::new(&state);
+
+        // Existing session ledger directory.
+        let ledger_sid = "castor_session_existing_ledger";
+        std::fs::create_dir_all(state.sessions().join(ledger_sid)).unwrap();
+        // Existing session lease lock.
+        let leased_sid = "castor_session_leased";
+        let lease = crate::task::session_lease::SessionLease::try_acquire(&state, leased_sid)
+            .unwrap()
+            .expect("lease acquired");
+        // Existing top-level task session and sibling child session.
+        let top_sid = "castor_session_top";
+        let root = reg.create("root", "/tmp", top_sid).await.unwrap();
+        let sibling_sid = "castor_session_sibling";
+        let sibling = reg
+            .create_child(&root, "sibling", "/tmp", Some(sibling_sid), None)
+            .await
+            .unwrap();
+        let sibling_rec = reg.get(&sibling).await.unwrap();
+
+        let mut used: HashSet<String> = reg
+            .list()
+            .await
+            .into_iter()
+            .map(|r| r.session_id)
+            .collect();
+        used.insert(sibling_rec.session_id.clone());
+        let mut candidates = vec![
+            ledger_sid.to_string(),
+            leased_sid.to_string(),
+            top_sid.to_string(),
+            sibling_sid.to_string(),
+            "castor_session_fresh".to_string(),
+        ]
+        .into_iter();
+        let picked = reg.pick_fresh_session_id(&used, || {
+            candidates.next().expect("enough candidates")
+        });
+        assert_eq!(picked, "castor_session_fresh");
+
+        // Default create_child generation also avoids the existing sessions.
+        let child = reg
+            .create_child(&root, "fresh child", "/tmp", None, None)
+            .await
+            .unwrap();
+        let child_sid = reg.get(&child).await.unwrap().session_id;
+        for taken in [
+            ledger_sid,
+            leased_sid,
+            top_sid,
+            sibling_sid,
+        ] {
+            assert_ne!(child_sid, taken);
+        }
+        // Shared generator: a top-level default session and a child default
+        // session never collide in the same process.
+        let top2_sid = generate_session_id();
+        let child2 = reg
+            .create_child(&root, "fresh child 2", "/tmp", None, None)
+            .await
+            .unwrap();
+        let child2_sid = reg.get(&child2).await.unwrap().session_id;
+        assert_ne!(top2_sid, child2_sid);
+        drop(lease);
     }
 }

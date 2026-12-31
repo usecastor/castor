@@ -191,11 +191,10 @@ pub enum RunnerError {
 /// event ledger at terminal.
 #[derive(Debug, Clone)]
 pub struct SessionOptions {
-    /// The castor state directory. `.scratch/` salvage reports are written here
-    /// (falling back to the workspace when unset).
+    /// The castor state directory (session history, event ledger, telemetry).
     pub state: Option<StateDir>,
-    /// The session's working directory. Used as the fallback `.scratch/`
-    /// location when no state dir is available.
+    /// The session's workspace root. `<workspace>/.scratch/` is the single
+    /// scratch root for salvaged reports and spilled tool outputs.
     pub workspace: Option<PathBuf>,
     /// Per-session reasoning-effort tier, forwarded to the engine on every
     /// chat turn. `None` means "no override": the client sends
@@ -349,13 +348,11 @@ impl SessionOptions {
             .unwrap_or_else(|| concat!("</th", "ink>").to_string())
     }
 
-    /// The directory `.scratch/` salvage reports are written under: the state
-    /// dir when available, otherwise the workspace. `None` when neither is
-    /// set (the salvage is then skipped with a clean log, not a crash).
-    pub fn scratch_root(&self) -> Option<PathBuf> {
-        self.state
-            .as_ref()
-            .map(|s| s.root().to_path_buf())
-            .or_else(|| self.workspace.clone())
+    /// The workspace root under which `.scratch/` lives. `None` when no
+    /// workspace is set (the salvage is then skipped with a clean log, not a
+    /// crash). There is deliberately no state-dir fallback: scratch artifacts
+    /// always belong to the workspace.
+    pub fn workspace_root(&self) -> Option<PathBuf> {
+        self.workspace.clone()
     }
 }

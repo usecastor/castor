@@ -118,10 +118,11 @@ pub(crate) fn python3_available() -> bool {
 }
 
 /// The built-in tools the worker's `tools` proxy exposes. Recursive `execute`
-/// and every name outside this list are refused by the worker. The legacy
-/// `ast_*` / `web_*` names stay listed so persisted REPL state from warm
-/// sessions keeps working; they route through the hidden dispatch aliases
-/// (the `ast_*` entries only dispatch under the `ast` feature).
+/// and every name outside this list are refused by the worker; `delegate` is
+/// deliberately not proxied (native worker tool only). The legacy `ast_*` /
+/// `web_*` names stay listed so persisted REPL state from warm sessions keeps
+/// working; they route through the hidden dispatch aliases (the `ast_*`
+/// entries only dispatch under the `ast` feature).
 pub const PROXY_TOOLS: [&str; 12] = [
     "read_file",
     "edit_file",
@@ -138,33 +139,10 @@ pub const PROXY_TOOLS: [&str; 12] = [
     "web_fetch",
 ];
 
-/// The read-only subset of [`PROXY_TOOLS`] exposed under a `read_only`
-/// dispatch: no writes, no `job` control, no `ast_*` mutation. `bash` calls
-/// still pass the Rust-side read-only command classifier.
-pub const READ_ONLY_PROXY_TOOLS: [&str; 7] = [
-    "read_file",
-    "list_dir",
-    "search_code",
-    "bash",
-    "web",
-    "web_search",
-    "web_fetch",
-];
-
-/// Whether a proxy tool is permitted under a `read_only` dispatch.
-pub fn is_read_only_proxy_tool(name: &str) -> bool {
-    READ_ONLY_PROXY_TOOLS.contains(&name)
-}
-
 /// The `PROXY_TOOLS` list rendered as a Python set literal, embedded in the
 /// worker bootstrap so the allowlist exists exactly once.
-fn proxy_tools_py_set_for(read_only: bool) -> String {
-    let tools: &[&str] = if read_only {
-        &READ_ONLY_PROXY_TOOLS
-    } else {
-        &PROXY_TOOLS
-    };
-    let items: Vec<String> = tools.iter().map(|t| format!("'{t}'")).collect();
+fn proxy_tools_py_set() -> String {
+    let items: Vec<String> = PROXY_TOOLS.iter().map(|t| format!("'{t}'")).collect();
     format!("{{{}}}", items.join(", "))
 }
 
@@ -641,17 +619,22 @@ impl Worker {
     /// platform-preferred order. `workspace_root` is the child's cwd; the
     /// audit-hook policy is derived from `sandbox_root` + `cfg` (the
     /// workspace the sandbox policy authorizes).
-    async fn spawn_with_read_only(
+    async fn spawn(
         workspace_root: &Path,
         sandbox_root: &Path,
         cfg: &SandboxConfig,
-        read_only: bool,
     ) -> Result<Self, ToolError> {
         let bootstrap = BOOTSTRAP
-            .replace("__PROXY_TOOLS__", &proxy_tools_py_set_for(read_only))
+            .replace("__PROXY_TOOLS__", &proxy_tools_py_set())
             .replace("__SANDBOX_POLICY__", &sandbox_policy_py(sandbox_root, cfg));
-        let scratch_tmp = workspace_root.join(".scratch").join("tmp");
-        let _ = std::fs::create_dir_all(&scratch_tmp);
+        let scratch_tmp = crate::scratch::safe_scratch_tmp_dir(sandbox_root, true).ok_or_else(|| {
+            ToolError::Execute {
+                name: TOOL_NAME.to_string(),
+                message: crate::scratch::unsafe_scratch_message(
+                    &sandbox_root.join(".scratch").join("tmp"),
+                ),
+            }
+        })?;
         let child_env =
             crate::tools::sandbox::env::scrubbed_child_env(cfg, &scratch_tmp, std::env::vars_os());
         let candidates = if cfg!(windows) {
@@ -785,7 +768,6 @@ pub struct Codemode {
     workspace_root: PathBuf,
     sandbox_cfg: SandboxConfig,
     slot: Mutex<Slot>,
-    read_only: bool,
 }
 
 impl Codemode {
@@ -796,19 +778,7 @@ impl Codemode {
             workspace_root: crate::platform::to_host_path(workspace_root.into()),
             sandbox_cfg,
             slot: Mutex::new(Slot::Empty),
-            read_only: false,
         }
-    }
-
-    /// Restrict the `tools` proxy to [`READ_ONLY_PROXY_TOOLS`].
-    pub fn with_read_only(mut self, read_only: bool) -> Self {
-        self.read_only = read_only;
-        self
-    }
-
-    /// Whether this holder is in read-only mode.
-    pub fn is_read_only(&self) -> bool {
-        self.read_only
     }
 
     /// The canonical `execute` tool schema.
@@ -864,11 +834,10 @@ impl Codemode {
         let mut worker = match taken {
             Slot::Live(w) => *w,
             Slot::Empty => {
-                Worker::spawn_with_read_only(
+                Worker::spawn(
                     &self.workspace_root,
                     &self.workspace_root,
                     &self.sandbox_cfg,
-                    self.read_only,
                 )
                 .await?
             }
@@ -967,13 +936,20 @@ async fn run_request(
                 let call_id = parsed.get("id").and_then(Value::as_u64).unwrap_or(0);
                 let outcome = inner.execute(tool, args_json).await;
                 reply = Some(match outcome {
-                    Ok(o) => json!({ "id": call_id, "ok": true, "result": o.text }),
+                    // A nested tool whose executor reported is_error (e.g. a
+                    // non-zero bash exit) is a failed call too: raise in the
+                    // worker and propagate the failure to the outer outcome.
+                    Ok(o) if !o.is_error => {
+                        json!({ "id": call_id, "ok": true, "result": o.text })
+                    }
+                    Ok(o) => json!({ "id": call_id, "ok": false, "error": o.text }),
                     Err(e) => json!({ "id": call_id, "ok": false, "error": e.to_string() }),
                 });
                 continue; // deliver the tool result to the worker, read again
             }
             let text = render_response(&parsed);
-            return Ok(ToolOutcome::ok(text));
+            let is_error = parsed.get("ok").and_then(Value::as_bool) == Some(false);
+            return Ok(ToolOutcome { text, is_error });
         }
     })
     .await
@@ -1013,6 +989,39 @@ mod tests {
         exec.execute("execute", &args.to_string())
             .await
             .map(|o| o.text)
+    }
+
+    #[tokio::test]
+    async fn codemode_refuses_linked_scratch_components() {
+        for link_tmp in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let ws = tmp.path().join("ws");
+            let target = tmp.path().join("target");
+            std::fs::create_dir_all(&ws).unwrap();
+            if link_tmp {
+                std::fs::create_dir_all(ws.join(".scratch")).unwrap();
+            }
+            std::fs::create_dir_all(&target).unwrap();
+            let link = if link_tmp {
+                ws.join(".scratch").join("tmp")
+            } else {
+                ws.join(".scratch")
+            };
+            crate::scratch::require_dir_link(&link, &target);
+
+            let exec = CompositeExecutor::new(&ws, None).unwrap();
+            let err = run(&exec, "1 + 1")
+                .await
+                .expect_err("a linked scratch component must be refused");
+            assert!(
+                err.to_string().contains("refusing"),
+                "refusal must be explicit: {err}"
+            );
+            assert!(
+                std::fs::read_dir(&target).unwrap().next().is_none(),
+                "code mode must not create/write through a linked scratch component"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1142,31 +1151,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn read_only_proxy_tools_exclude_writes_and_job() {
-        for ok in ["read_file", "list_dir", "search_code", "bash", "web", "web_search", "web_fetch"] {
-            assert!(is_read_only_proxy_tool(ok), "{ok} allowed");
-        }
-        for bad in ["write_file", "edit_file", "job", "ast_search", "ast_replace", "execute"] {
-            assert!(!is_read_only_proxy_tool(bad), "{bad} rejected");
-        }
-        assert!(proxy_tools_py_set_for(true).contains("'read_file'"));
-        assert!(!proxy_tools_py_set_for(true).contains("'write_file'"));
-        assert!(proxy_tools_py_set_for(false).contains("'write_file'"));
-    }
-
-    #[tokio::test]
-    async fn read_only_execute_proxy_rejects_write_tools() {
-        let (ws, _guard) = temp_workspace();
-        let exec = CompositeExecutor::new(&ws, None).unwrap().with_read_only(true);
-        let out = run(&exec, "tools.write_file(path='x.txt', content='y')").await.unwrap();
-        assert!(out.contains("not exposed through the proxy"), "write proxy refused: {out}");
-        let out = run(&exec, "tools.bash(command='echo hi > x.txt')").await.unwrap();
-        assert!(out.contains("read_only"), "mutating bash rejected: {out}");
-        let out = run(&exec, "tools.bash(command='ls')").await.unwrap();
-        assert!(!out.contains("read_only"), "read-only bash allowed: {out}");
-    }
-
     #[tokio::test]
     async fn timeout_kills_worker_and_next_call_respawns_cleanly() {
         let (ws, _guard) = temp_workspace();
@@ -1199,6 +1183,38 @@ mod tests {
         assert!(
             out.contains("not exposed through the proxy"),
             "recursion refused: {out}"
+        );
+    }
+
+    struct NeverCalledDelegator;
+
+    #[async_trait::async_trait]
+    impl crate::tools::delegate::Delegator for NeverCalledDelegator {
+        async fn delegate(
+            &self,
+            _request: crate::tools::delegate::DelegateRequest,
+        ) -> Result<crate::tools::delegate::DelegateResponse, crate::tools::delegate::DelegateError>
+        {
+            Err(crate::tools::delegate::DelegateError::new(
+                "code mode must never reach the delegator",
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn code_mode_tools_delegate_proxy_is_refused_before_dispatch() {
+        let (ws, _guard) = temp_workspace();
+        let exec = CompositeExecutor::new(&ws, None)
+            .unwrap()
+            .with_delegator(std::sync::Arc::new(NeverCalledDelegator));
+        let out = run(&exec, "tools.delegate(prompt='x')").await.unwrap();
+        assert!(
+            out.contains("tool not exposed through the proxy: delegate"),
+            "delegate must be refused by the Code Mode proxy: {out}"
+        );
+        assert!(
+            !out.contains("code mode must never reach the delegator"),
+            "refusal must happen in Python before returning to Rust: {out}"
         );
     }
 
@@ -1527,6 +1543,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn nested_bash_nonzero_propagates_is_error() {
+        let (ws, _guard) = temp_workspace();
+        let exec = CompositeExecutor::new(&ws, None).unwrap();
+        let outcome = exec
+            .execute(
+                "execute",
+                &json!({
+                    "code": "tools.bash(command='echo NESTED_BASH_FAIL; exit 5')"
+                })
+                .to_string(),
+            )
+            .await
+            .expect("nested failure returns Ok(ToolOutcome) with is_error");
+        assert!(
+            outcome.is_error,
+            "nested nonzero bash must propagate is_error: {outcome:?}"
+        );
+        assert!(
+            outcome.text.contains("exit code 5"),
+            "nested bash output must be preserved: {}",
+            outcome.text
+        );
+        assert!(
+            outcome.text.contains("NESTED_BASH_FAIL"),
+            "nested bash stdout must be preserved: {}",
+            outcome.text
+        );
+        // The worker survives the nested failure and answers the next turn.
+        assert_eq!(run(&exec, "1 + 1").await.unwrap(), "2");
+    }
+
+    #[tokio::test]
     async fn malformed_protocol_line_is_reported_and_worker_reset() {
         let (ws, _guard) = temp_workspace();
         let exec = CompositeExecutor::new(&ws, None).unwrap();
@@ -1534,7 +1582,7 @@ mod tests {
         // reports the breakage on the protocol stream and exits, so the
         // session does not desync silently — and the next call respawns
         // cleanly through the executor path.
-        let mut worker = Worker::spawn_with_read_only(&ws, &ws, &SandboxConfig::default(), false)
+        let mut worker = Worker::spawn(&ws, &ws, &SandboxConfig::default())
             .await
             .unwrap();
         worker.stdin.write_all(b"not json at all\n").await.unwrap();
