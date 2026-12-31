@@ -135,11 +135,10 @@ const DESTRUCTIVE: &[&str] = &[
     "shred",
     "wipefs",
 ];
-/// Wrappers whose own argument (not an `=value`) is the real command.
-/// `env` is handled separately in `analyze_segment` (it consumes
-/// `KEY=VAL` prefix tokens before the real command) and is intentionally
-/// absent here.
-const TRANSPARENT: &[&str] = &["sudo", "doas", "nice", "xargs"];
+/// Transparent wrappers whose remaining argument is the real command.
+/// `env` is also transparent (see `is_transparent_name`); it is kept out
+/// of this list because its `-S` payload needs separate handling.
+const TRANSPARENT: &[&str] = &["sudo", "doas", "nice", "xargs", "timeout", "stdbuf"];
 /// Process-detachment utilities refused at `Strict`/`Standard`: a child
 /// wrapped in any of these (or backgrounded alongside one) can survive the
 /// tool call, hold output pipes open, and escape process-tree termination.
@@ -787,6 +786,85 @@ pub(crate) fn is_env_assignment(token: &str) -> bool {
         }
     }
     false
+}
+
+/// Split a string into shell words with real quoting rules: single
+/// quotes are literal, double quotes allow backslash escapes, and a
+/// backslash outside quotes escapes the next character. Adjacent quoted
+/// and unquoted fragments form one word (`FOO='bar baz'` -> `FOO=bar baz`).
+fn shell_word_split(s: &str) -> Vec<String> {
+    let chars: Vec<char> = s.chars().collect();
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut started = false;
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '\'' => {
+                started = true;
+                i += 1;
+                while i < chars.len() && chars[i] != '\'' {
+                    cur.push(chars[i]);
+                    i += 1;
+                }
+                i += 1;
+            }
+            '"' => {
+                started = true;
+                i += 1;
+                while i < chars.len() && chars[i] != '"' {
+                    if chars[i] == '\\' && i + 1 < chars.len() {
+                        i += 1;
+                    }
+                    cur.push(chars[i]);
+                    i += 1;
+                }
+                i += 1;
+            }
+            '\\' => {
+                started = true;
+                if i + 1 < chars.len() {
+                    i += 1;
+                    cur.push(chars[i]);
+                }
+                i += 1;
+            }
+            c if c.is_ascii_whitespace() => {
+                if started {
+                    words.push(std::mem::take(&mut cur));
+                    started = false;
+                }
+                i += 1;
+            }
+            c => {
+                started = true;
+                cur.push(c);
+                i += 1;
+            }
+        }
+    }
+    if started {
+        words.push(cur);
+    }
+    words
+}
+
+/// Quote a word for re-joining a split payload so `analyze_command`
+/// re-tokenises it with the same word grouping (single quotes only).
+fn shell_quote_word(word: &str) -> String {
+    if !word.is_empty()
+        && word.chars().all(|c| {
+            !c.is_ascii_whitespace()
+                && !matches!(
+                    c,
+                    '\'' | '"' | '\\' | '`' | '$' | '(' | ')' | '{' | '}' | '[' | ']' | '<'
+                        | '>' | '&' | '|' | ';' | '~' | '*' | '?' | '#'
+                )
+        })
+    {
+        return word.to_string();
+    }
+    format!("'{}'", word.replace('\'', "'\\''"))
 }
 
 /// Is this operand the `.git/config` file of the workspace (a direct child or
@@ -1613,6 +1691,156 @@ fn is_windows_context(name: &str, cwd: &str, home: &str) -> bool {
         || is_windows_path(home)
 }
 
+fn is_transparent_name(name: &str) -> bool {
+    name == "env" || TRANSPARENT.contains(&name)
+}
+
+fn is_kill_command(name: &str) -> bool {
+    matches!(
+        name,
+        "kill" | "pkill" | "pgrep" | "killall" | "taskkill" | "stop-process" | "spps" | "wmic"
+    )
+}
+
+fn is_known_head(name: &str) -> bool {
+    is_kill_command(name)
+        || shell_wrapper(name)
+        || DESTRUCTIVE.contains(&name)
+        || matches!(name, "chmod" | "chown" | "icacls" | "find" | "git")
+}
+
+/// Locate the split-string payload carried by an `env` option token.
+/// Returns `(payload, consumed_next_token)`: `-S` / clustered `-iS`,
+/// `-vS`, `-0S`, `-i0S` (and attached `-S...`) take the next token;
+/// `--split-string` takes the next token and `--split-string=...` is
+/// attached (an empty `=` value, as tokenised from `--split-string="..."`,
+/// likewise takes the next token).
+fn split_string_payload(tok: &str, next: Option<&String>) -> Option<(String, bool)> {
+    if tok == "--split-string" {
+        return next.map(|p| (p.clone(), true));
+    }
+    if let Some(rest) = tok.strip_prefix("--split-string=") {
+        if !rest.is_empty() {
+            return Some((rest.to_string(), false));
+        }
+        return next.map(|p| (p.clone(), true));
+    }
+    if tok.starts_with('-')
+        && !tok.starts_with("--")
+        && tok.len() > 1
+        && let Some(pos) = tok[1..].find('S')
+    {
+        let after = &tok[1 + pos + 1..];
+        if after.is_empty() {
+            return next.map(|p| (p.clone(), true));
+        }
+        return Some((after.strip_prefix('=').unwrap_or(after).to_string(), false));
+    }
+    None
+}
+
+/// Recursively scan every `env -S` / `--split-string` payload in the
+/// segment. Payloads are word-split with real shell quoting, leading
+/// `NAME=VALUE` words are stripped, and the remainder is re-quoted and
+/// analysed as a command.
+fn scan_env_split_strings(
+    tokens: &[String],
+    cwd: &str,
+    home: &str,
+    depth: usize,
+    level: SandboxLevel,
+    engine: Option<&EngineProcessTarget>,
+) -> Result<(), ShellPolicyError> {
+    for idx in 0..tokens.len() {
+        if command_name(&tokens[idx]) != "env" {
+            continue;
+        }
+        let mut k = idx + 1;
+        while k < tokens.len() {
+            let tok = &tokens[k];
+            if tok == "--" {
+                break;
+            }
+            if is_env_assignment(tok) {
+                k += 1;
+                continue;
+            }
+            if let Some((payload, consumed_next)) =
+                split_string_payload(tok, tokens.get(k + 1))
+            {
+                if !payload.trim().is_empty() {
+                    let mut words = shell_word_split(payload.trim());
+                    while words.first().is_some_and(|w| is_env_assignment(w)) {
+                        words.remove(0);
+                    }
+                    if !words.is_empty() {
+                        let inner = words
+                            .iter()
+                            .map(|w| shell_quote_word(w))
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        analyze_command(&inner, cwd, home, depth + 1, level, engine)?;
+                    }
+                }
+                k += if consumed_next { 2 } else { 1 };
+                continue;
+            }
+            if is_flag(tok) {
+                k += 1;
+                continue;
+            }
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Find the head command after a chain of transparent wrappers, skipping
+/// flags (and a non-head token following a flag, treated as its value),
+/// assignments, and `timeout`'s single positional duration in any
+/// spelling (`+5`, `.5`, `inf`, `-0`, after `--`, ...). Engine-kill
+/// detection does not depend on this: it scans every candidate tail.
+fn head_after_wrappers(tokens: &[String]) -> usize {
+    let mut i = 0;
+    while i < tokens.len() {
+        let name = command_name(&tokens[i]);
+        if !is_transparent_name(&name) {
+            break;
+        }
+        i += 1;
+        while i < tokens.len() {
+            let tok = &tokens[i];
+            if tok == "--" {
+                i += 1;
+                if name == "timeout" {
+                    i += 1;
+                }
+                break;
+            }
+            if is_env_assignment(tok) {
+                i += 1;
+                continue;
+            }
+            if is_flag(tok) {
+                i += 1;
+                if !tok.contains('=')
+                    && i < tokens.len()
+                    && !is_flag(&tokens[i])
+                    && !is_known_head(&command_name(&tokens[i]))
+                {
+                    i += 1;
+                }
+                continue;
+            }
+            if name == "timeout" {
+                i += 1;
+            }
+            break;
+        }
+    }
+    i
+}
+
 fn analyze_segment(
     cmd: &str,
     cwd: &str,
@@ -1631,22 +1859,19 @@ fn analyze_segment(
     analyze_substitutions(cmd, cwd, home, depth, level, engine)?;
 
     let mut i = 0;
-    while i < tokens.len() {
-        let name = command_name(&tokens[i]);
-        if name == "env" {
-            i += 1;
-            while i < tokens.len() && (is_env_assignment(&tokens[i]) || is_flag(&tokens[i])) {
-                i += 1;
+    if !tokens.is_empty() && is_transparent_name(&command_name(&tokens[0])) {
+        scan_env_split_strings(&tokens, cwd, home, depth, level, engine)?;
+        // Engine-kill candidate scan: every tail headed by a kill command
+        // is checked, whatever wrapper flags/durations precede it.
+        // Benign tails such as `timeout 5 grep kill file` pass because
+        // `kill`'s arguments match no protected pid, name, or port.
+        for j in 1..tokens.len() {
+            let cand = command_name(&tokens[j]);
+            if is_kill_command(&cand) {
+                check_engine_process_kill(&cand, &tokens[j..], engine)?;
             }
-            if i >= tokens.len() {
-                return Ok(());
-            }
-        } else if TRANSPARENT.contains(&name.as_str()) {
-            i += 1;
-            continue;
-        } else {
-            break;
         }
+        i = head_after_wrappers(&tokens);
     }
     // Detachment-escape scan: a token is a refusal candidate only
     // in a *command position*. After the wrapper / env-assignment prefix walk
@@ -1915,25 +2140,42 @@ pub const ENGINE_PID_ENV: &str = "CASTOR_ENGINE_PID";
 pub const ENGINE_EXE_ENV: &str = "CASTOR_ENGINE_EXE";
 
 /// Identity of the Castor-managed serving engine process for the shell policy:
-/// its pid and/or executable basename(s), derived from `<state>/engine.pid`,
-/// the configured launch command, or the explicit `CASTOR_ENGINE_PID` /
+/// its pid(s) and/or executable basename(s), derived from `<state>/engine.pid`,
+/// the configured launch command, every pid currently listening on the
+/// configured engine port, or the explicit `CASTOR_ENGINE_PID` /
 /// `CASTOR_ENGINE_EXE` environment overrides. No engine or executable name is
 /// hardcoded.
+///
+/// `pids` preserves *all* discovered identities — the recorded `engine.pid`,
+/// the env override, and every listener pid — instead of collapsing to a
+/// single `pid`. `pid` remains the primary (recorded/env) identity for
+/// compatibility; kill checks must use [`Self::contains_pid`] / `pids`, never
+/// `pid` alone, or a restarted engine listening under a new pid stays
+/// unprotected. `engine_port` retains port-based protection when no pid or
+/// executable name can be resolved yet (e.g. a script launcher whose real
+/// executable is only known through the port probe), so a failed probe never
+/// fails open silently.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EngineProcessTarget {
     pub pid: Option<u32>,
+    pub pids: Vec<u32>,
     pub exe_names: Vec<String>,
+    pub engine_port: Option<u16>,
 }
 
 impl EngineProcessTarget {
-    pub fn new<I, S>(pid: Option<u32>, exe_names: I) -> Self
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<String>,
-    {
+    fn from_parts(
+        pid: Option<u32>,
+        mut pids: Vec<u32>,
+        exe_names: Vec<String>,
+        engine_port: Option<u16>,
+    ) -> Self {
+        pids.retain(|p| *p > 0);
+        pids.sort_unstable();
+        pids.dedup();
         let mut names: Vec<String> = Vec::new();
         for raw in exe_names {
-            for part in raw.into().split([',', ';']) {
+            for part in raw.split([',', ';']) {
                 if let Some(name) = normalize_engine_exe_name(part)
                     && !names.contains(&name)
                 {
@@ -1943,12 +2185,78 @@ impl EngineProcessTarget {
         }
         Self {
             pid: pid.filter(|p| *p > 0),
+            pids,
             exe_names: names,
+            engine_port: engine_port.filter(|p| *p != 0),
         }
     }
 
+    pub fn new<I, S>(pid: Option<u32>, exe_names: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let names: Vec<String> = exe_names.into_iter().map(Into::into).collect();
+        Self::from_parts(pid, pid.into_iter().collect(), names, None)
+    }
+
+    /// Build a target from an explicit pid set (recorded + env + listener
+    /// pids). The primary `pid` is the first pid in the sorted set.
+    pub fn new_with_pids<I, S>(pids: impl IntoIterator<Item = u32>, exe_names: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let names: Vec<String> = exe_names.into_iter().map(Into::into).collect();
+        let mut sorted: Vec<u32> = pids.into_iter().filter(|p| *p > 0).collect();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let primary = sorted.first().copied();
+        Self::from_parts(primary, sorted, names, None)
+    }
+
+    pub fn with_engine_port(mut self, port: u16) -> Self {
+        if port != 0 {
+            self.engine_port = Some(port);
+        }
+        self
+    }
+
+    pub fn contains_pid(&self, pid: u32) -> bool {
+        pid > 0 && (self.pid == Some(pid) || self.pids.contains(&pid))
+    }
+
+    /// Union of two targets: every pid and executable name from both, and
+    /// the first configured engine port. Used to merge a fresh probe into a
+    /// stored target so a restart adds protection instead of replacing it.
+    pub fn merged(&self, other: &Self) -> Self {
+        let mut pids = self.pids.clone();
+        pids.extend_from_slice(&other.pids);
+        if let Some(pid) = self.pid {
+            pids.push(pid);
+        }
+        if let Some(pid) = other.pid {
+            pids.push(pid);
+        }
+        let names = self
+            .exe_names
+            .iter()
+            .cloned()
+            .chain(other.exe_names.iter().cloned())
+            .collect::<Vec<_>>();
+        Self::from_parts(
+            self.pid.or(other.pid),
+            pids,
+            names,
+            self.engine_port.or(other.engine_port),
+        )
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.pid.is_none() && self.exe_names.is_empty()
+        self.pid.is_none()
+            && self.pids.is_empty()
+            && self.exe_names.is_empty()
+            && self.engine_port.is_none()
     }
 
     /// Read the explicit env overrides (never carries commands or secrets).
@@ -1960,25 +2268,51 @@ impl EngineProcessTarget {
         Self::new(pid, names.split([',', ';']).map(str::to_string))
     }
 
+    /// Re-probe config/state and merge the fresh discovery into `target`:
+    /// listener pids / executable names discovered now are added to the
+    /// stored identities, so an engine restart never leaves a stale single
+    /// pid as the only protection. Call this when scanning a kill-like
+    /// command (or before any bash dispatch that might contain one).
+    pub fn refresh_engine_target(
+        target: &Self,
+        config: &crate::config::Config,
+        state: &crate::state::StateDir,
+    ) -> Self {
+        target.merged(&Self::from_config_and_state(config, state))
+    }
+
     /// Derive the target from the state dir's `engine.pid` record and the
     /// configured launch command, merged with the env overrides. Reads only
-    /// the pid and executable basename(s): no launch-command text or secrets
-    /// are copied into the environment or target.
+    /// the pid(s) and executable basename(s): no launch-command text or
+    /// secrets are copied into the environment or target.
+    ///
+    /// Every discovered pid is preserved: the recorded `engine.pid`, the env
+    /// override, and *all* pids listening on the configured engine port.
+    /// Executable names are resolved from *all* of those pids, so a
+    /// script-launcher config (`start_castor_*.bat` / `start.sh`) — whose
+    /// launch command yields no executable — still protects the listening
+    /// executable (e.g. `glimmer-forge` / `llama-server`) through its
+    /// listener pid's image name. The configured engine port is retained
+    /// even when the listener probe finds nothing (engine not yet up, probe
+    /// unavailable on this platform, or a script launcher), so `pkill -f
+    /// <port>` stays blocked instead of failing open silently.
     pub fn from_config_and_state(
         config: &crate::config::Config,
         state: &crate::state::StateDir,
     ) -> Self {
         let file_pid = read_engine_pid(state);
+        let env = Self::from_env();
         let mut pids: Vec<u32> = Vec::new();
         if let Some(pid) = file_pid {
             pids.push(pid);
         }
+        if let Some(pid) = env.pid {
+            pids.push(pid);
+        }
         pids.extend(crate::engine::lifecycle::engine_listener_pids(config));
-        pids.sort_unstable();
-        pids.dedup();
         let mut names: Vec<String> = Vec::new();
-        for pid in pids {
-            if let Some(image) = crate::platform::process_image_name(pid) {
+        for pid in &pids {
+            if let Some(image) = crate::platform::process_image_name(*pid) {
                 let normalized = normalize_engine_exe_name(&image);
                 let is_generic_shell = matches!(
                     normalized.as_deref(),
@@ -1994,12 +2328,32 @@ impl EngineProcessTarget {
         {
             names.push(exe);
         }
-        let env = Self::from_env();
-        Self::new(
+        Self::from_parts(
             file_pid.or(env.pid),
-            names.into_iter().chain(env.exe_names),
+            pids,
+            names.into_iter().chain(env.exe_names).collect(),
+            configured_engine_port(config),
         )
     }
+}
+
+/// The engine port the config names: the loopback port of a loopback
+/// `base_url` when it parses to one, else `config.ports.engine`. Mirrors
+/// `crate::engine::lifecycle::effective_engine_port_for_config` (which is
+/// only compiled on Windows/test) so port-based protection works on every
+/// platform. Returns `None` only when no usable port is configured.
+fn configured_engine_port(config: &crate::config::Config) -> Option<u16> {
+    if let Some(base) = config.base_url.as_deref()
+        && let Ok(url) = reqwest::Url::parse(base)
+        && matches!(
+            url.host_str(),
+            Some("127.0.0.1" | "localhost" | "::1" | "[::1]")
+        )
+        && let Some(port) = url.port_or_known_default()
+    {
+        return Some(port);
+    }
+    (config.ports.engine != 0).then_some(config.ports.engine)
 }
 
 fn read_engine_pid(state: &crate::state::StateDir) -> Option<u32> {
@@ -2196,9 +2550,117 @@ fn next_flag_value(
     tokens.get(*i).cloned()
 }
 
+/// Whether a `pkill`/`killall`/`pgrep` pattern names the engine: a protected
+/// pid, an executable name (exact/glob for name matching, substring for
+/// `-f` full-cmdline matching, where the pattern is a search string), or the
+/// configured engine port as a standalone word (`18020`, `:18020`, or
+/// `host:18020`). Returns the hit description, if any.
+fn pattern_matches_engine(
+    pattern: &str,
+    target: &EngineProcessTarget,
+    full_match: bool,
+) -> Option<String> {
+    let trimmed = pattern.trim().trim_matches(|c: char| matches!(c, '"' | '\'' | '`'));
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(pid) = parse_pid_token(trimmed)
+        && target.contains_pid(pid)
+    {
+        return Some(format!("pid {pid}"));
+    }
+    if let Some(port) = target.engine_port {
+        for word in trimmed.split_whitespace() {
+            let clean: String = word
+                .chars()
+                .filter(|c| !matches!(c, '"' | '\'' | '`' | '(' | ')' | ',' | ';'))
+                .collect();
+            if clean.split(':').any(|seg| seg == port.to_string().as_str()) {
+                return Some(format!("engine port {port}"));
+            }
+        }
+    }
+    if candidate_matches_exe_name(trimmed, &target.exe_names) {
+        return Some(format!("executable '{trimmed}'"));
+    }
+    if full_match {
+        // `-f` patterns are searched inside the full command line, so a
+        // substring of an executable name (or a path containing it) matches.
+        for word in trimmed.split_whitespace() {
+            if candidate_matches_exe_name(word, &target.exe_names) {
+                return Some(format!("executable '{word}'"));
+            }
+            if let Some(norm) = normalize_engine_exe_name(word)
+                && target.exe_names.iter().any(|name| {
+                    name.contains(&norm) || norm.contains(name.as_str())
+                })
+            {
+                return Some(format!("executable '{word}'"));
+            }
+        }
+    }
+    // ERE regex matching for `pkill` / `pgrep` / `killall` patterns, with or
+    // without `-f`: without `-f` the pattern is matched against the process
+    // name, with `-f` against the full command line, but in both cases it is
+    // an extended regular expression (e.g. `glimmer.*`, `[g]limmer-forge`,
+    // `1802.`), not a glob. Run the bounded regex check regardless of
+    // `full_match`. Only invoke regex matching when the pattern actually
+    // contains regex metacharacters (so a literal prefix like `1802` does
+    // not falsely match port `18020`). There is deliberately no
+    // match-everything / decoy exemption: a pattern such as `.*`, `.`,
+    // `[a-z]+`, `^.*$`, or `(.*)` matches the engine's process name (and
+    // every other process), so it must be refused exactly when it matches
+    // an engine name or port.
+    let has_regex_meta = trimmed.chars().any(|c| {
+        matches!(
+            c,
+            '.' | '*' | '+' | '?' | '[' | ']' | '(' | ')' | '{' | '}' | '|' | '^' | '$' | '\\'
+        )
+    });
+    if has_regex_meta
+        && let Ok(re) = regex::RegexBuilder::new(trimmed)
+            .case_insensitive(true)
+            .size_limit(1 << 20)
+            .dfa_size_limit(1 << 20)
+            .build()
+    {
+        for name in &target.exe_names {
+            if re.is_match(name) {
+                return Some(format!("executable regex '{trimmed}'"));
+            }
+        }
+        if let Some(port) = target.engine_port {
+            let port_str = port.to_string();
+            let colon_port = format!(":{port}");
+            if re.is_match(&port_str) || re.is_match(&colon_port) {
+                return Some(format!("engine port regex '{trimmed}'"));
+            }
+            // `-f` matches the full command line, so an ERE can require
+            // the name and the port *together* (`glimmer.*18020`,
+            // `.*--port.*18020.*`) even though neither identifier alone
+            // matches. Test representative combined command lines.
+            if full_match {
+                for name in &target.exe_names {
+                    let candidates = [
+                        format!("{name} --port {port}"),
+                        format!("{name} --port={port}"),
+                        format!("{name} {port}"),
+                        format!("{name}:{port}"),
+                    ];
+                    if candidates.iter().any(|c| re.is_match(c)) {
+                        return Some(format!("engine cmdline regex '{trimmed}'"));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Refuse commands that terminate the managed engine process, matching
 /// Windows `taskkill` / `Stop-Process` and POSIX `kill` / `pkill` /
-/// `killall` against the derived pid or executable name(s).
+/// `killall` / `pgrep` against the derived pid(s), executable name(s), or
+/// configured engine port.
 fn check_engine_process_kill(
     name: &str,
     tokens: &[String],
@@ -2227,8 +2689,11 @@ fn check_engine_process_kill(
                     }
                     "pid" => {
                         if let Some(value) = next_flag_value(tokens, &mut i, inline)
-                            && let Some(pid) = parse_pid_token(&value)
-                            && target.pid == Some(pid)
+                            && let Some(pid) = value
+                                .split([',', ';'])
+                                .map(|s| s.trim_matches(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '"' | '\'' | '`')))
+                                .filter_map(parse_pid_token)
+                                .find(|&p| target.contains_pid(p))
                         {
                             hit = Some(format!("pid {pid}"));
                             break;
@@ -2240,6 +2705,16 @@ fn check_engine_process_kill(
             }
         }
         "stop-process" | "spps" => {
+            let pid_in_expr = |expr: &str| -> Option<u32> {
+                expr.split([',', ';', ' ', '\t'])
+                    .map(|s| {
+                        s.trim_matches(|c: char| {
+                            c.is_whitespace() || matches!(c, '(' | ')' | '"' | '\'' | '`')
+                        })
+                    })
+                    .filter_map(parse_pid_token)
+                    .find(|&p| target.contains_pid(p))
+            };
             let mut i = 1;
             while i < tokens.len() {
                 let tok = &tokens[i];
@@ -2247,12 +2722,29 @@ fn check_engine_process_kill(
                 if tokens[i].starts_with('-') || tokens[i].starts_with('/') {
                     match flag.as_str() {
                         "id" => {
-                            if let Some(value) = next_flag_value(tokens, &mut i, inline)
-                                && let Some(pid) = parse_pid_token(&value)
-                                && target.pid == Some(pid)
-                            {
-                                hit = Some(format!("pid {pid}"));
-                                break;
+                            if let Some(value) = next_flag_value(tokens, &mut i, inline) {
+                                if let Some(pid) = pid_in_expr(&value) {
+                                    hit = Some(format!("pid {pid}"));
+                                    break;
+                                }
+                                // Handle parenthesized array tokenized across
+                                // multiple tokens: `-Id ( 4242 , 5555 )`.
+                                if value.contains('(') && !value.contains(')') {
+                                    while i + 1 < tokens.len() {
+                                        i += 1;
+                                        let part = &tokens[i];
+                                        if let Some(pid) = pid_in_expr(part) {
+                                            hit = Some(format!("pid {pid}"));
+                                            break;
+                                        }
+                                        if part.contains(')') {
+                                            break;
+                                        }
+                                    }
+                                    if hit.is_some() {
+                                        break;
+                                    }
+                                }
                             }
                         }
                         "name" => {
@@ -2265,16 +2757,51 @@ fn check_engine_process_kill(
                         }
                         _ => {}
                     }
-                } else if let Some(pid) = parse_pid_token(tok) {
-                    if target.pid == Some(pid) {
-                        hit = Some(format!("pid {pid}"));
-                        break;
-                    }
+                } else if let Some(pid) = pid_in_expr(tok) {
+                    hit = Some(format!("pid {pid}"));
+                    break;
                 } else if candidate_matches_exe_name(tok, &target.exe_names) {
                     hit = Some(format!("executable '{tok}'"));
                     break;
                 }
                 i += 1;
+            }
+        }
+        "wmic" => {
+            let lowers: Vec<String> = tokens[1..].iter().map(|t| t.to_ascii_lowercase()).collect();
+            let is_process_delete = lowers.iter().any(|t| t == "process")
+                && lowers.iter().any(|t| t == "delete");
+            if is_process_delete {
+                let joined = tokens[1..].join(" ").to_ascii_lowercase();
+                for &pid in &target.pids {
+                    let pid_str = pid.to_string();
+                    let matches_pid = joined
+                        .split(|c: char| !c.is_ascii_digit())
+                        .any(|num| num == pid_str);
+                    if matches_pid {
+                        hit = Some(format!("pid {pid}"));
+                        break;
+                    }
+                }
+                if hit.is_none() {
+                    for exe in &target.exe_names {
+                        if joined.contains(exe) {
+                            hit = Some(format!("executable '{exe}'"));
+                            break;
+                        }
+                    }
+                }
+                if hit.is_none()
+                    && let Some(port) = target.engine_port
+                {
+                    let port_str = port.to_string();
+                    if joined
+                        .split(|c: char| !c.is_ascii_digit())
+                        .any(|num| num == port_str)
+                    {
+                        hit = Some(format!("engine port {port}"));
+                    }
+                }
             }
         }
         "kill" => {
@@ -2308,33 +2835,148 @@ fn check_engine_process_kill(
                         }
                     }
                 }
-                if let Some(pid) = parse_pid_token(t)
-                    && target.pid == Some(pid)
-                {
+                if let Some(pid) = parse_pid_token(t) && target.contains_pid(pid) {
                     hit = Some(format!("pid {pid}"));
                     break;
                 }
             }
         }
-        "pkill" | "killall" => {
+        "pkill" | "killall" | "pgrep" => {
+            // Pattern-bearing kill/discovery commands. The pattern is the
+            // positional token(s) left after flag handling: `-f`/`--full`
+            // only flips full-cmdline matching, it does NOT consume the
+            // pattern; value-taking flags (`-u`, `-F`, `--signal`, ...)
+            // consume their next token (or an attached `=`/cluster value,
+            // which must not swallow the pattern); `--` ends flag parsing.
+            // Every positional pattern is checked against the full pid set,
+            // executable names, and the configured engine port, so
+            // `pkill -f glimmer-forge` and `pkill -f 18020` are caught.
+            // `pgrep` is read-only discovery, but its `-f` pattern uses the
+            // same grammar and is refused for the same engine identity, so
+            // discovery cannot be used to enumerate the protected pid.
             let mut i = 1;
+            let mut full_match = false;
+            let mut after_double_dash = false;
             while i < tokens.len() {
-                let tok = &tokens[i];
+                let tok = tokens[i].clone();
                 let lower = tok.to_ascii_lowercase();
-                if lower.starts_with('-') && lower != "-" {
-                    let consumes_value = matches!(
-                        lower.as_str(),
-                        "-g" | "-G" | "-P" | "-s" | "-t" | "-u" | "-U" | "--signal"
-                            | "--ns" | "--nslist" | "-F" | "--user" | "--group"
-                    );
-                    if consumes_value {
-                        i += 1;
+                if after_double_dash {
+                    if let Some(desc) = pattern_matches_engine(&tok, target, full_match) {
+                        hit = Some(desc);
+                        break;
                     }
                     i += 1;
                     continue;
                 }
-                if candidate_matches_exe_name(tok, &target.exe_names) {
-                    hit = Some(format!("executable '{tok}'"));
+                if tok == "--" {
+                    after_double_dash = true;
+                    i += 1;
+                    continue;
+                }
+                let is_flag = lower.starts_with('-')
+                    && lower.len() > 1
+                    && !lower[1..].chars().all(|c| c.is_ascii_digit());
+                if is_flag {
+                    if let Some((flag_name, inline)) = lower.split_once('=') {
+                        match flag_name {
+                            "--full" => {
+                                full_match = true;
+                                if !inline.is_empty()
+                                    && let Some(desc) =
+                                        pattern_matches_engine(inline, target, true)
+                                {
+                                    hit = Some(desc);
+                                    break;
+                                }
+                            }
+                            "--exact" => full_match = false,
+                            "--pattern" => {
+                                if !inline.is_empty()
+                                    && let Some(desc) =
+                                        pattern_matches_engine(inline, target, full_match)
+                                {
+                                    hit = Some(desc);
+                                    break;
+                                }
+                                // Bare `--pattern` takes the next token
+                                // as the pattern itself.
+                                if inline.is_empty()
+                                    && let Some(next) = tokens.get(i + 1)
+                                {
+                                    if let Some(desc) =
+                                        pattern_matches_engine(next, target, full_match)
+                                    {
+                                        hit = Some(desc);
+                                        break;
+                                    }
+                                    i += 1;
+                                }
+                            }
+                            "--signal" | "--ns" | "--nslist" | "--user" | "--group" => {}
+                            _ => {}
+                        }
+                    } else if lower.starts_with("--") {
+                        match lower.as_str() {
+                            "--full" => full_match = true,
+                            "--exact" => full_match = false,
+                            "--signal" | "--ns" | "--nslist" | "--user" | "--group" => {
+                                i += 1; // skip the flag's value
+                            }
+                            _ => {}
+                        }
+                    } else {
+                        // Short-flag cluster: value-taking letters consume
+                        // the rest of the cluster or, if last, the next
+                        // token; `f` is boolean and marks full matching.
+                        // A non-flag remainder after `f` (e.g. `-fglimmer`)
+                        // is an attached pattern.
+                        let cluster: Vec<char> = lower[1..].chars().collect();
+                        let mut skip_next = false;
+                        let mut attached: Option<String> = None;
+                        let mut j = 0;
+                        while j < cluster.len() {
+                            match cluster[j] {
+                                'f' => {
+                                    full_match = true;
+                                    if j + 1 < cluster.len() {
+                                        let rest: String = cluster[j + 1..].iter().collect();
+                                        if !rest.chars().all(|c| {
+                                            matches!(
+                                                c,
+                                                'f' | 'x' | 'e' | 'a' | 'l' | 'o' | 'n' | 'i'
+                                                    | 'q' | 'v' | 'z' | '0'..='9'
+                                            )
+                                        }) {
+                                            attached = Some(rest);
+                                        }
+                                    }
+                                    break;
+                                }
+                                'F' | 'P' | 's' | 't' | 'u' | 'U' | 'G' | 'g' => {
+                                    if j + 1 == cluster.len() {
+                                        skip_next = true;
+                                    }
+                                    break;
+                                }
+                                _ => {}
+                            }
+                            j += 1;
+                        }
+                        if let Some(value) = attached
+                            && let Some(desc) = pattern_matches_engine(&value, target, true)
+                        {
+                            hit = Some(desc);
+                            break;
+                        }
+                        if skip_next {
+                            i += 1;
+                        }
+                    }
+                    i += 1;
+                    continue;
+                }
+                if let Some(desc) = pattern_matches_engine(&tok, target, full_match) {
+                    hit = Some(desc);
                     break;
                 }
                 i += 1;
@@ -2741,18 +3383,117 @@ mod tests {
         let target = EngineProcessTarget::from_config_and_state(&config, &state);
         assert_eq!(target.pid, Some(999_999));
         assert!(
+            target.pids.contains(&999_999),
+            "recorded pid must be preserved in pids: {:?}",
+            target.pids
+        );
+        assert!(
             target.exe_names.contains(&"myengine".to_string()),
             "{:?}",
             target.exe_names
         );
-        // Wrapper scripts never contribute the wrapper shell name.
-        config.launch_command = Some(r"cmd /c D:\scripts\start.bat".to_string());
+        // A configured engine port is retained even with no listener probe
+        // hit, so port-based protection does not fail open.
+        assert_eq!(target.engine_port, Some(config.ports.engine));
+        // Wrapper scripts never contribute the wrapper shell name, but the
+        // port (and the recorded pid) keep script-launcher protection live.
+        config.launch_command = Some(r"cmd /c D:\scripts\start_castor_gym.bat".to_string());
         let target = EngineProcessTarget::from_config_and_state(&config, &state);
         assert!(
             !target.exe_names.contains(&"cmd".to_string()),
             "{:?}",
             target.exe_names
         );
+        assert!(
+            !target.exe_names.contains(&"start_castor_gym".to_string()),
+            "script basename is not an executable name: {:?}",
+            target.exe_names
+        );
+        assert_eq!(target.engine_port, Some(config.ports.engine));
+        assert!(target.contains_pid(999_999));
         crate::config::remove_isolated_cfg_dir(state.root());
+    }
+
+    #[test]
+    fn engine_kill_guard_preserves_every_listener_pid() {
+        // A restarted engine listening under a new pid (5555), distinct
+        // from the stale recorded pid (4242), must stay protected by every
+        // kill verb, not only the primary pid.
+        let target = EngineProcessTarget::new_with_pids([4242, 5555, 4242], ["TestEngine"]);
+        assert_eq!(target.pids, vec![4242, 5555]);
+        assert!(target.contains_pid(4242));
+        assert!(target.contains_pid(5555));
+        assert!(!target.contains_pid(9999));
+        for cmd in [
+            "taskkill /F /PID 5555",
+            "Stop-Process -Id 5555 -Force",
+            "kill 5555",
+            "kill -9 5555",
+            "taskkill /F /PID 4242",
+        ] {
+            assert!(
+                matches!(
+                    check_target(cmd, &target),
+                    Err(ShellPolicyError::EngineProcessKill(_))
+                ),
+                "listener pid must be refused: {cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn pkill_full_pattern_matches_exe_name_and_engine_port() {
+        let target = EngineProcessTarget::new(Some(4242), ["glimmer-forge"])
+            .with_engine_port(18020);
+        for cmd in [
+            "pkill -f glimmer-forge",
+            "pkill -f glimmer-forge.exe",
+            "pkill --full glimmer-forge",
+            "pkill -9f glimmer-forge",
+            "pkill -f -- glimmer-forge",
+            "pkill -f 18020",
+            "pkill -f --port 18020",
+            "pkill -f 127.0.0.1:18020",
+            "pkill -u root -f glimmer-forge",
+            "pkill -F /tmp/pids -f glimmer-forge",
+            "pkill --signal TERM -f 18020",
+            "pgrep -f glimmer-forge",
+            "pgrep -f 18020",
+            "pkill -f glimmer",
+            "pkill glimmer-forge",
+        ] {
+            assert!(
+                matches!(
+                    check_target(cmd, &target),
+                    Err(ShellPolicyError::EngineProcessKill(_))
+                ),
+                "-f pattern must be refused: {cmd}"
+            );
+        }
+        for cmd in [
+            "pkill -f otherproc",
+            "pkill -f 9999",
+            "pkill -f 18021",
+            "pkill -f 1802",
+            "pkill otherproc",
+            "pgrep -f otherproc",
+        ] {
+            assert!(
+                check_target(cmd, &target).is_ok(),
+                "unrelated pattern must stay allowed: {cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn refresh_engine_target_merges_fresh_listener_pids() {
+        let stored = EngineProcessTarget::new(Some(4242), ["TestEngine"]);
+        let fresh = EngineProcessTarget::new_with_pids([5555, 4242], ["ListenerExe"])
+            .with_engine_port(18020);
+        let merged = stored.merged(&fresh);
+        assert_eq!(merged.pids, vec![4242, 5555]);
+        assert!(merged.exe_names.contains(&"testengine".to_string()));
+        assert!(merged.exe_names.contains(&"listenerexe".to_string()));
+        assert_eq!(merged.engine_port, Some(18020));
     }
 }

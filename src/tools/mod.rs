@@ -65,13 +65,22 @@ pub fn clamp_bash_timeout_ms(ms: u64) -> u64 {
 
 /// Strong failure markers in shell output. Used only by the masked-failure
 /// safety net (see [`detect_masked_failure`]) so ordinary output that merely
-/// mentions a word like "error" is never misclassified.
+/// mentions a word like "error" is never misclassified. Covers the real
+/// test/build runners: cargo, pytest/unittest, Go, and Python tracebacks.
+/// `N failed` counts are handled separately (they need a digit before the
+/// word, see [`output_failure_marker`]).
 const MASKED_FAILURE_MARKERS: &[&str] = &[
     "test result: FAILED",
     "error[E",
+    "error: could not compile",
     "could not compile",
+    "error: aborting due to",
     "Traceback (most recent call last)",
     "FAILED (",
+    "FAILED ",
+    "--- FAIL:",
+    "FAIL\t",
+    "AssertionError",
 ];
 
 /// Remove quoted spans and escapes from a shell command line so operator
@@ -110,12 +119,178 @@ fn shell_unquoted_text(cmd: &str) -> String {
     out
 }
 
+/// First word of each `;`/`|`/`&&`/`||`-separated segment of `unquoted`
+/// (env assignments skipped, basename only). `unquoted` must already have
+/// quoted spans removed by [`shell_unquoted_text`].
+fn segment_heads(unquoted: &str) -> Vec<String> {
+    let mut heads = Vec::new();
+    let mut words: Vec<String> = Vec::new();
+    let flush = |words: &mut Vec<String>, heads: &mut Vec<String>| {
+        for w in words.drain(..) {
+            if w.contains('=') && w.split('=').next().is_some_and(|k| {
+                !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            }) {
+                continue;
+            }
+            heads.push(
+                w.rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or(&w)
+                    .trim_end_matches(".exe")
+                    .to_ascii_lowercase(),
+            );
+            break;
+        }
+    };
+    let mut cur = String::new();
+    let mut chars = unquoted.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '|' | ';' | '\n' => {
+                if !cur.is_empty() {
+                    words.push(std::mem::take(&mut cur));
+                }
+                flush(&mut words, &mut heads);
+                if c == '|' && chars.peek() == Some(&'|') {
+                    chars.next();
+                }
+            }
+            '&' if chars.peek() == Some(&'&') => {
+                if !cur.is_empty() {
+                    words.push(std::mem::take(&mut cur));
+                }
+                flush(&mut words, &mut heads);
+                chars.next();
+            }
+            c if c.is_whitespace() => {
+                if !cur.is_empty() {
+                    words.push(std::mem::take(&mut cur));
+                }
+            }
+            _ => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    flush(&mut words, &mut heads);
+    heads
+}
+
+/// Whether `unquoted` (already quote-stripped) contains a single `&`
+/// backgrounding operator. `&&` is a list operator, not backgrounding;
+/// `>&` / `2>&1` / `>&2` are fd redirects and `&>` is a redirection, so
+/// an `&` immediately preceded by `>` or immediately followed by `>` is
+/// not backgrounding either.
+fn has_background_ampersand(unquoted: &str) -> bool {
+    let chars: Vec<char> = unquoted.chars().collect();
+    let mut idx = 0;
+    while idx < chars.len() {
+        if chars[idx] == '&' {
+            if chars.get(idx + 1) == Some(&'&') {
+                idx += 2;
+                continue;
+            }
+            if chars.get(idx + 1) == Some(&'>') {
+                idx += 1;
+                continue;
+            }
+            if idx > 0 && chars[idx - 1] == '>' {
+                idx += 1;
+                continue;
+            }
+            return true;
+        }
+        idx += 1;
+    }
+    false
+}
+
 /// True when `cmd` uses a shell construct that can make the shell exit 0 even
-/// though an earlier stage failed: a pipe (`|` / `||`, including the common
-/// `... | tail` and `... || true` idioms), `; true`, or `; exit 0`.
+/// though an earlier stage failed: any pipe (`|` / `||`), any `;` followed by
+/// another non-empty command (`pytest -q; ls`, `pytest -q; echo ok`), any
+/// newline-separated subsequent non-empty command (`pytest\necho ok`), or
+/// any background `&` (`printf '1 failed' & echo done` — the shell reports
+/// the foreground command's exit, not the backgrounded one's).
 fn command_can_mask_failure(cmd: &str) -> bool {
     let unquoted = shell_unquoted_text(cmd);
-    unquoted.contains('|') || unquoted.contains("; true") || unquoted.contains("; exit 0")
+    if unquoted.contains('|') || has_background_ampersand(&unquoted) {
+        return true;
+    }
+    let mut segments = unquoted.split([';', '\n']);
+    let _ = segments.next();
+    segments.any(|seg| !seg.trim().is_empty())
+}
+
+/// Whether `cmd` is a pure, single-pipeline search or plain file-reading
+/// command: only `|` joins stages, every stage's head is a read-only
+/// search/reading utility (`grep`/`rg`/`egrep`/`fgrep`/`cat`/`head`/
+/// `tail`/`wc`), and no wrapper, so legitimate read-only
+/// searches printing failure strings as source lines are not
+/// reclassified. Multi-statement commands (`;`, newline, `&`, `||`, or
+/// `&&`) are never exempt — a later statement can hide a failing
+/// producer — and neither is any command with a wrapper head
+/// (`bash`/`sh`/`env`/`timeout`/...) in any stage, whose payload the
+/// head list alone cannot vouch for.
+fn is_search_pipeline(cmd: &str) -> bool {
+    let unquoted = shell_unquoted_text(cmd);
+    if unquoted.contains([';', '\n', '\r'])
+        || unquoted.contains("||")
+        || unquoted.contains("&&")
+        || has_background_ampersand(&unquoted)
+        // Process/command substitution spawns a producer the head list
+        // cannot vouch for (`cat <(printf ...)`, `grep "$(...)"`).
+        || unquoted.contains("<(")
+        || unquoted.contains(">(")
+        || unquoted.contains("$(")
+        || unquoted.contains('`')
+    {
+        return false;
+    }
+    let heads = segment_heads(&unquoted);
+    if heads.is_empty() {
+        return false;
+    }
+    const WRAPPERS: &[&str] = &[
+        "bash", "sh", "dash", "zsh", "env", "timeout", "sudo", "doas", "nice", "xargs", "stdbuf",
+        "cmd", "powershell", "pwsh", "time", "exec", "nohup", "setsid",
+    ];
+    // `sed`/`awk` are excluded: their programs can execute commands
+    // (`awk 'BEGIN{system(...)}'`) or synthesise output (`sed s///`).
+    const SEARCH_HEADS: &[&str] = &["grep", "rg", "egrep", "fgrep", "cat", "head", "tail", "wc"];
+    !heads.iter().any(|h| WRAPPERS.contains(&h.as_str()))
+        && heads.iter().all(|h| SEARCH_HEADS.contains(&h.as_str()))
+}
+
+/// Strong failure marker in captured output, if any: a literal marker from
+/// [`MASKED_FAILURE_MARKERS`], a counted `N failed` (pytest summary), or a
+/// bare Go `FAIL` line.
+fn output_failure_marker(combined: &str) -> Option<&'static str> {
+    if let Some(marker) = MASKED_FAILURE_MARKERS
+        .iter()
+        .copied()
+        .find(|marker| combined.contains(marker))
+    {
+        return Some(marker);
+    }
+    for line in combined.lines() {
+        let trimmed = line.trim();
+        if trimmed == "FAIL" {
+            return Some("FAIL");
+        }
+        let mut words = trimmed.split_whitespace().peekable();
+        while let Some(word) = words.next() {
+            if word.chars().all(|c| c.is_ascii_digit())
+                && words.peek().is_some_and(|next| {
+                    next.trim_end_matches([',', '.', ';', ':', ')'])
+                        == "failed"
+                })
+            {
+                return Some("N failed");
+            }
+        }
+    }
+    None
 }
 
 /// Masked-failure rule: only when the shell reported exit code 0, the command
@@ -123,20 +298,36 @@ fn command_can_mask_failure(cmd: &str) -> bool {
 /// AND the captured output contains a strong failure marker. This keeps
 /// ordinary `grep "test result: FAILED" file` output (no pipe) from being
 /// misclassified while catching `cargo test 2>&1 | tail` and similar.
+/// Pure single-pipeline stages (`grep`/`rg`/... only, joined by `|`) are
+/// exempt: they print failure strings as source lines by design.
+/// Whether `cmd` mentions a process-termination/discovery verb
+/// (`taskkill`, `Stop-Process`, `kill`, `pkill`, `killall`, `pgrep`) as a
+/// command head or after a control operator. Used only to decide when to
+/// re-probe the engine target; the scanner makes the binding decision.
+fn looks_like_kill_command(cmd: &str) -> bool {
+    // Whole-word scan of the raw text (including quoted wrapper payloads
+    // such as `bash -c 'kill 4242'`, which shell_unquoted_text would hide):
+    // over-matching only costs a re-probe, never a wrong decision.
+    cmd.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-')))
+        .filter(|w| !w.is_empty())
+        .any(|word| {
+            matches!(
+                word.to_ascii_lowercase().as_str(),
+                "taskkill" | "stop-process" | "spps" | "kill" | "pkill" | "killall" | "pgrep" | "wmic"
+            )
+        })
+}
+
 pub(crate) fn detect_masked_failure(
     cmd: &str,
     exit_code: i32,
     stdout: &str,
     stderr: &str,
 ) -> Option<&'static str> {
-    if exit_code != 0 || !command_can_mask_failure(cmd) {
+    if exit_code != 0 || !command_can_mask_failure(cmd) || is_search_pipeline(cmd) {
         return None;
     }
-    let combined = format!("{stdout}\n{stderr}");
-    MASKED_FAILURE_MARKERS
-        .iter()
-        .copied()
-        .find(|marker| combined.contains(marker))
+    output_failure_marker(&format!("{stdout}\n{stderr}"))
 }
 
 /// Canonicalize a dot-prefixed builtin tool name. A name is recognized as a
@@ -247,10 +438,17 @@ pub struct CompositeExecutor {
     /// The sandbox knobs every child spawn (shell, codemode) scrubs its
     /// environment with (config `sandbox_*` keys).
     sandbox_cfg: SandboxConfig,
-    /// Identity (pid / executable basename) of the Castor-managed serving
-    /// engine, passed to the shell policy so model-initiated termination of
-    /// the engine is refused. Derived from config + state; never hardcoded.
+    /// Identity (pid(s) / executable basename(s) / engine port) of the
+    /// Castor-managed serving engine, passed to the shell policy so
+    /// model-initiated termination of the engine is refused. Derived from
+    /// config + state; never hardcoded. Refreshed on demand (see
+    /// [`Self::current_engine_target`]) before kill-like bash commands so
+    /// an engine restart is not protected only by a stale snapshot.
     engine_target: shell::EngineProcessTarget,
+    /// Loaded config retained solely to re-probe the engine target on
+    /// demand; `None` when config loading failed (env-only target).
+    engine_config: Option<crate::config::Config>,
+    engine_state: Option<crate::state::StateDir>,
     /// Optional bounded recursive-delegation boundary. When installed, the
     /// `delegate` tool schema is advertised and dispatched; when absent the
     /// tool is neither advertised nor callable.
@@ -292,7 +490,13 @@ impl CompositeExecutor {
                     &crate::state::StateDir::from_config(&l.config),
                 )
             })
-            .unwrap_or_default();
+            // Config load failure must not fail open to an empty target:
+            // fall back to the explicit env override (pid / exe names).
+            .unwrap_or_else(shell::EngineProcessTarget::from_env);
+        let engine_config = loaded.as_ref().map(|l| l.config.clone());
+        let engine_state = engine_config
+            .as_ref()
+            .map(crate::state::StateDir::from_config);
         let policy = sandbox::SandboxPolicy::for_workspace_with_config(
             &root,
             state_dir.as_deref(),
@@ -336,6 +540,8 @@ impl CompositeExecutor {
             bash_bg_promote_on_timeout,
             sandbox_cfg,
             engine_target,
+            engine_config,
+            engine_state,
             delegator: None,
         })
     }
@@ -356,6 +562,27 @@ impl CompositeExecutor {
     ) -> Self {
         self.engine_target = target;
         self
+    }
+
+    /// Engine target for a bash command: re-probe config/state (fresh
+    /// `engine.pid` + listener pids, merged into the stored target) when
+    /// the command looks kill-like, so an engine restart is protected by
+    /// its current pid/executable/port instead of only a stale snapshot.
+    /// Non-kill commands use the stored target unchanged (no probe cost).
+    fn current_engine_target(&self, cmd: &str) -> shell::EngineProcessTarget {
+        if !looks_like_kill_command(cmd) {
+            return self.engine_target.clone();
+        }
+        match (&self.engine_config, &self.engine_state) {
+            (Some(config), Some(state)) => {
+                shell::EngineProcessTarget::refresh_engine_target(
+                    &self.engine_target,
+                    config,
+                    state,
+                )
+            }
+            _ => self.engine_target.clone(),
+        }
     }
 
     /// Set the active task's working directory (canonicalized through the OS
@@ -530,9 +757,22 @@ impl CompositeExecutor {
         if job.truncated() {
             text.push_str("[output truncated: a stream exceeded its capture cap]\n");
         }
-        // Reading a finished job with a non-zero exit is a failed tool
-        // outcome; a running job or a clean exit stays a successful read.
-        if exit_code.is_some_and(|code| code != 0) {
+        // Masked failure (exit 0 via a pipe/masking suffix, strong failure
+        // marker in the full captured output): an error, mirroring
+        // foreground `bash`. Detection runs on the full streams, not the
+        // tail-truncated display bodies.
+        let masked = job.masked_failure_marker();
+        if let Some(marker) = masked {
+            use std::fmt::Write;
+            let _ = writeln!(
+                text,
+                "[masked failure: exit code 0 from a command with a pipe/masking operator, but output contains '{marker}'; treating this command as failed]"
+            );
+        }
+        // Reading a finished job with a non-zero exit (or a masked
+        // failure) is a failed tool outcome; a running job or a clean
+        // exit stays a successful read.
+        if exit_code.is_some_and(|code| code != 0) || masked.is_some() {
             Ok(ToolOutcome::error(text))
         } else {
             Ok(ToolOutcome::ok(text))
@@ -978,6 +1218,9 @@ impl ToolExecutor for CompositeExecutor {
                 // child's working directory when set; an unset cwd falls back
                 // to the workspace root, so an omitted cwd is a no-op.
                 let cwd = self.cwd.as_deref().unwrap_or(&self.workspace_root);
+                // Re-probe the engine target for kill-like commands so a
+                // restarted engine is protected by its current identity.
+                let engine_target = self.current_engine_target(cmd);
 
                 // Explicit background spawn: register the child directly and
                 // return its job id without waiting for output.
@@ -991,7 +1234,7 @@ impl ToolExecutor for CompositeExecutor {
                         cmd,
                         cwd,
                         &self.sandbox_cfg,
-                        Some(&self.engine_target),
+                        Some(&engine_target),
                     )
                     .await
                     .map_err(|e| ToolError::Execute {
@@ -1014,7 +1257,7 @@ impl ToolExecutor for CompositeExecutor {
                     self.bash_bg_promote_on_timeout,
                     &self.jobs,
                     &self.sandbox_cfg,
-                    Some(&self.engine_target),
+                    Some(&engine_target),
                 )
                 .await
                 {
@@ -2635,8 +2878,68 @@ mod tests {
         assert!(quiet.text.contains("test result: FAILED"), "{}", quiet.text);
     }
 
+    #[test]
+    fn detect_masked_failure_covers_new_suffixes_and_runner_markers() {
+        // Masking suffixes beyond `| ...` / `; true` / `; exit 0`.
+        assert!(detect_masked_failure("pytest -q; echo done", 0, "1 failed, 2 passed", "").is_some());
+        assert!(detect_masked_failure("pytest -q;echo done", 0, "FAILED test_x", "").is_some());
+        assert!(detect_masked_failure("go test ./... || true", 0, "--- FAIL: TestX\nFAIL", "").is_some());
+        assert!(detect_masked_failure("go test ./... || :", 0, "FAIL\tpkg", "").is_some());
+        assert!(detect_masked_failure("cargo test || echo ok", 0, "error: aborting due to previous error", "").is_some());
+        assert!(detect_masked_failure("cargo test; exit 0", 0, "error: could not compile `x` due to 1 previous error", "").is_some());
+        assert!(detect_masked_failure("python check.py | tail -1", 0, "AssertionError: boom", "").is_some());
+        assert!(detect_masked_failure("cargo test | tail", 0, "2 failed", "").is_some());
+        // Non-zero exits are never "masked" (already errors), and plain
+        // output without a masking construct stays untouched.
+        assert!(detect_masked_failure("pytest -q", 1, "1 failed", "").is_none());
+        assert!(detect_masked_failure("pytest -q", 0, "1 failed", "").is_none());
+        // Legitimate single-pipeline grep/rg searches printing failure
+        // strings as source lines stay untouched; a multi-statement
+        // `;` suffix is never exempt, so it is reclassified.
+        assert!(detect_masked_failure("grep -rn \"FAILED \" src | head", 0, "src/x.rs:FAILED test", "").is_none());
+        assert!(detect_masked_failure("rg -n \"test result: FAILED\" src; echo done", 0, "src/y.rs:test result: FAILED", "").is_some());
+        assert!(detect_masked_failure("grep -rn \"AssertionError\" src", 0, "src/z.py:AssertionError", "").is_none());
+        // A runner segment after a grep head is not a pure search pipeline.
+        assert!(detect_masked_failure("grep -n failed src; pytest -q; echo done", 0, "1 failed", "").is_some());
+    }
+
     #[tokio::test]
-    async fn invalid_tool_args_are_rejected_before_side_effects() {
+    async fn background_job_masked_failure_is_reported_as_error() {
+        let (ws, _guard) = temp_workspace();
+        let executor = CompositeExecutor::new(&ws, None).expect("failed to create executor");
+        let started = executor
+            .execute(
+                "bash",
+                &json!({"command": "echo '1 failed, 2 passed'; echo done", "run_in_background": true}).to_string(),
+            )
+            .await
+            .unwrap();
+        let job_id = started
+            .text
+            .split("job ")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .unwrap_or_default()
+            .to_string();
+        assert!(!job_id.is_empty(), "{}", started.text);
+        let observed = executor
+            .execute("job", &json!({"job_id": job_id, "wait_ms": 5000}).to_string())
+            .await
+            .unwrap();
+        assert!(
+            observed.is_error,
+            "background masked failure must be an error: {observed:?}"
+        );
+        assert!(
+            observed.text.contains("masked failure"),
+            "masked-failure note required: {}",
+            observed.text
+        );
+        assert!(observed.text.contains("exited with code 0"), "{}", observed.text);
+        }
+
+        #[tokio::test]
+        async fn invalid_tool_args_are_rejected_before_side_effects() {
         let (ws, _guard) = temp_workspace();
         let existing = ws.join("existing.txt");
         std::fs::write(&existing, "original content\n").unwrap();

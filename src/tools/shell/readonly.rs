@@ -168,12 +168,47 @@ fn program_name(token: &str) -> String {
 
 /// Flags that turn a read-only `git` subcommand into a mutating or
 /// arbitrary-code-execution invocation (`git log --output=/etc/passwd`,
-/// `git diff --ext-diff`): never qualify for the read lane.
-const GIT_DISQUALIFYING_FLAGS: &[&str] = &["--output", "--ext-diff"];
+/// `git diff --ext-diff`, `git -c core.pager=... status`,
+/// `git diff --textconv`, `git --exec-path=... status`): never qualify for
+/// the read lane. Includes external-driver flags (`--external-diff`,
+/// `--ext-diff`, `--textconv`), config injection (`-c`, `--config-env`),
+/// helper resolution (`--exec-path`), transport handlers
+/// (`--upload-pack`, `--receive-pack`), and pager invocation
+/// (`--paginate`), whether the flag carries its value inline (`=`) or in
+/// the following token.
+const GIT_DISQUALIFYING_FLAGS: &[&str] = &[
+    "--output",
+    "--external-diff",
+    "--ext-diff",
+    "--textconv",
+    "--config-env",
+    "--exec-path",
+    "--upload-pack",
+    "--receive-pack",
+    "--paginate",
+];
 
-fn git_flag_disqualifies(tok: &str) -> bool {
+fn git_flag_disqualifies(tok: &str, before_subcommand: bool) -> bool {
     let name = tok.split('=').next().unwrap_or(tok);
-    GIT_DISQUALIFYING_FLAGS.contains(&name)
+    if GIT_DISQUALIFYING_FLAGS.contains(&name) {
+        return true;
+    }
+    // `-c` (global config override), `-o` (short `--output` on log/diff/show),
+    // and global `-p` (paginate, before the subcommand) in separate, attached,
+    // or short-flag cluster form. Case-sensitive: `-C` (work-tree) is distinct.
+    if name.starts_with('-') && !name.starts_with("--") && name.len() > 1 {
+        return name[1..]
+            .chars()
+            .any(|c| c == 'c' || c == 'o' || (before_subcommand && c == 'p'));
+    }
+    false
+}
+
+fn is_bare_program_token(token: &str) -> bool {
+    !token.is_empty()
+        && !token.contains('/')
+        && !token.contains('\\')
+        && !token.to_ascii_lowercase().ends_with(".exe")
 }
 
 /// The first positional (non-flag, non-flag-value) tokens of a segment, so
@@ -218,19 +253,123 @@ fn segment_is_read_only(tokens: &[String]) -> bool {
     if tokens.is_empty() {
         return false;
     }
+    // Path-qualified programs (`./ls`, `/bin/rm`, `/usr/bin/git`, `ls.exe`)
+    // may execute an arbitrary binary or planted script instead of the system
+    // utility; never treat them as provably read-only.
+    if !is_bare_program_token(&tokens[0]) {
+        return false;
+    }
     let program = program_name(&tokens[0]);
 
     if program == "git" {
         // `git` itself spans read and write subcommands; only an explicit
         // read-only subcommand (the first positional token) qualifies, and
-        // output-writing / external-diff flags disqualify the segment.
+        // output-writing / external-diff / global paginate flags disqualify.
+        //
+        // Global options before the subcommand may consume a separate
+        // value token (`-C <path>`, `--git-dir <path>`, `--work-tree
+        // <path>`, `--namespace <name>`, `--super-prefix <prefix>`, ...).
+        // That value must be consumed here, not mistaken for the
+        // subcommand: `git --work-tree status push` treats `status` as
+        // the work-tree value and `push` as the (mutating) subcommand.
+        // Unknown global flags before the subcommand fail closed: an
+        // unrecognised flag may take a value, so assuming it is boolean
+        // could again hide the real subcommand. After the subcommand,
+        // flags belong to the subcommand and are only screened for
+        // disqualifying forms.
         let rest = &tokens[1..];
-        if rest.iter().any(|t| git_flag_disqualifies(t)) {
-            return false;
+        let mut before_sub = true;
+        let mut seen_double_dash = false;
+        let mut expect_value = false;
+        let mut sub: Option<String> = None;
+        for t in rest {
+            if expect_value {
+                expect_value = false;
+                continue;
+            }
+            let is_flag = t.len() > 1 && t.starts_with('-') && !(before_sub && seen_double_dash);
+            if is_flag {
+                if t == "--" && before_sub {
+                    seen_double_dash = true;
+                    continue;
+                }
+                if git_flag_disqualifies(t, before_sub) {
+                    return false;
+                }
+                if !before_sub {
+                    // Subcommand flag: only the disqualifying screen above
+                    // applies; its value (if any) cannot hide the
+                    // subcommand, which was already captured.
+                    continue;
+                }
+                if let Some(long) = t.strip_prefix("--") {
+                    let (flag_name, has_inline) = match long.split_once('=') {
+                        Some((name, _)) => (name, true),
+                        None => (long, false),
+                    };
+                    if has_inline {
+                        // Inline values are self-contained; only known
+                        // global value-taking flags may carry one.
+                        if matches!(
+                            flag_name,
+                            "git-dir" | "work-tree" | "namespace" | "super-prefix"
+                        ) {
+                            continue;
+                        }
+                        return false;
+                    }
+                    match flag_name {
+                        "git-dir" | "work-tree" | "namespace" | "super-prefix" => {
+                            expect_value = true;
+                        }
+                        "bare" | "no-pager" | "no-replace-objects" | "replace-objects"
+                        | "no-lazy-fetch" | "lazy-fetch" | "no-optional-locks"
+                        | "optional-locks" | "no-advice" | "advice" | "version" | "help"
+                        | "html-path" | "man-path" | "info-path" | "literal-pathspecs"
+                        | "no-literal-pathspecs" | "glob-pathspecs" | "no-glob-pathspecs"
+                        | "noglob-pathspecs" | "no-noglob-pathspecs" | "icase-pathspecs"
+                        | "no-icase-pathspecs" | "not-pathspecs" | "no-not-pathspecs"
+                        | "list-cmds" => {}
+                        _ => return false,
+                    }
+                    continue;
+                }
+                // Short-flag cluster: `-C` takes a value (attached if
+                // characters follow it, otherwise the next token); `-v`,
+                // `-h`, and `-P` are boolean. Anything else fails closed.
+                let mut chars = t[1..].chars();
+                let mut ok_cluster = true;
+                let mut consume_next = false;
+                while let Some(c) = chars.next() {
+                    match c {
+                        'C' => {
+                            if chars.next().is_none() {
+                                consume_next = true;
+                            }
+                            break;
+                        }
+                        'v' | 'h' | 'P' => {}
+                        _ => {
+                            ok_cluster = false;
+                            break;
+                        }
+                    }
+                }
+                if !ok_cluster {
+                    return false;
+                }
+                if consume_next {
+                    expect_value = true;
+                }
+                continue;
+            }
+            if before_sub {
+                sub = Some(t.to_ascii_lowercase());
+                before_sub = false;
+                seen_double_dash = false;
+            }
+            // Non-flag tokens after the subcommand are its arguments.
         }
-        let sub = positional_tokens(rest)
-            .first()
-            .map(|s| s.to_ascii_lowercase());
         return matches!(
             sub.as_deref(),
             Some("status" | "log" | "diff" | "show" | "rev-parse")
@@ -658,6 +797,18 @@ mod tests {
             // subcommand into a write or arbitrary-code-execution path.
             "git log --output=/etc/passwd",
             "git diff --ext-diff",
+            "git diff --external-diff",
+            "git diff --textconv",
+            "git -c core.pager=cat status",
+            "git -cfoo=bar status",
+            "git --config-env FOO status",
+            "git --config-env=FOO status",
+            "git --exec-path /evil status",
+            "git --exec-path=/evil status",
+            "git --upload-pack evil status",
+            "git --receive-pack evil status",
+            "git log --paginate",
+            "git status --paginate",
             "git show --output=x",
             // `--web` is no longer an allowlisted gh flag.
             "gh pr view --web",

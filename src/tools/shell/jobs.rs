@@ -194,6 +194,16 @@ impl BackgroundJob {
         self.state.truncated.load(Ordering::SeqCst)
     }
 
+    /// Masked-failure marker for this job, if its exit code was 0 despite a
+    /// masking construct (`|`, `||`, `; echo`, ...) and a strong failure
+    /// marker in its captured output. Same rule as foreground `bash`.
+    pub fn masked_failure_marker(&self) -> Option<&'static str> {
+        let code = self.exit_code()?;
+        let (stdout, _) = self.read_stream(Stream::Stdout, 0);
+        let (stderr, _) = self.read_stream(Stream::Stderr, 0);
+        super::super::detect_masked_failure(&self.command, code, &stdout, &stderr)
+    }
+
     /// Wait until the child exits (or the wait deadline elapses), then return
     /// the exit code. A deadline elapse while still running yields `None`. The
     /// deadline is computed once, so a chatty job cannot stretch the wait past
@@ -503,11 +513,33 @@ impl BackgroundJobRegistry {
                 let guard = state.stderr.lock().unwrap_or_else(|e| e.into_inner());
                 String::from_utf8_lossy(&guard).replace("\r\n", "\n")
             };
+            let mut tail = completed_tail_preview(&stdout, &stderr);
+            // Surface masked failures in proactive completion notices too:
+            // exit 0 with a masking construct but a strong failure marker
+            // is a failure, even though the child reported success.
+            let command = self
+                .inner
+                .commands
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(id)
+                .cloned()
+                .unwrap_or_default();
+            if let Some(marker) =
+                super::super::detect_masked_failure(&command, exit_code, &stdout, &stderr)
+            {
+                if !tail.is_empty() {
+                    tail.push('\n');
+                }
+                tail.push_str(&format!(
+                    "[masked failure: exit code 0 from a command with a pipe/masking operator, but output contains '{marker}'; treating this command as failed]"
+                ));
+            }
             notices.push(CompletedJobNotice {
                 job_id: id.clone(),
                 exit_code,
                 elapsed_ms: state.started.elapsed().as_millis() as u64,
-                tail: completed_tail_preview(&stdout, &stderr),
+                tail,
             });
         }
         notices
@@ -1054,6 +1086,30 @@ mod tests {
         assert!(
             registry.take_newly_completed().is_empty(),
             "each exit must be reported exactly once"
+        );
+    }
+
+    #[tokio::test]
+    async fn take_newly_completed_surfaces_masked_failure() {
+        let (dir, _guard) = temp_dir("castor_jobs_masked");
+        let registry = BackgroundJobRegistry::new();
+        let job = spawn_background(
+            &registry,
+            "echo '1 failed, 2 passed'; echo done",
+            &dir,
+            &crate::config::SandboxConfig::default(),
+        )
+        .await
+        .unwrap();
+        job.wait_exit(Duration::from_secs(10)).await;
+        assert_eq!(job.exit_code(), Some(0));
+        assert!(job.masked_failure_marker().is_some());
+        let notices = registry.take_newly_completed();
+        assert_eq!(notices.len(), 1, "one exited job reported: {notices:?}");
+        assert!(
+            notices[0].tail.contains("masked failure"),
+            "completion notice must surface the masked failure: {}",
+            notices[0].tail
         );
     }
 
