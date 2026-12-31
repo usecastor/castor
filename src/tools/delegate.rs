@@ -97,9 +97,25 @@ pub fn delegation_enabled() -> bool {
     parse_delegation_enabled(std::env::var(DELEGATION_ENABLED_ENV).ok().as_deref())
 }
 
+/// Whether `name` matches a Windows reserved device name (`CON`, `PRN`,
+/// `AUX`, `NUL`, `COM1`..`COM9`, `LPT1`..`LPT9`), case-insensitively and
+/// ignoring any extension (e.g. `con.txt` or `COM1.log`).
+pub fn is_windows_reserved_device_name(name: &str) -> bool {
+    let base = name.split('.').next().unwrap_or(name);
+    let upper = base.to_ascii_uppercase();
+    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+        return true;
+    }
+    let bytes = upper.as_bytes();
+    bytes.len() == 4
+        && (upper.starts_with("COM") || upper.starts_with("LPT"))
+        && matches!(bytes[3], b'1'..=b'9')
+}
+
 /// Validate a caller-supplied `session_id` as a path-safe token:
 /// `[A-Za-z0-9._-]` only, non-empty, at most [`MAX_SESSION_ID_BYTES`] bytes,
-/// never `.` or `..`, and never carrying path separators, drive prefixes,
+/// never `.` or `..`, never a Windows reserved device name (with or without
+/// an extension), and never carrying path separators, drive prefixes,
 /// UNC roots, whitespace, or control characters (all rejected by the charset).
 pub fn validate_session_id(session_id: &str) -> Result<(), String> {
     if session_id.is_empty() {
@@ -123,6 +139,12 @@ pub fn validate_session_id(session_id: &str) -> Result<(), String> {
     {
         return Err(
             "must contain only ASCII letters, digits, '.', '_' or '-' (no drive, UNC, or control characters)"
+                .to_string(),
+        );
+    }
+    if is_windows_reserved_device_name(session_id) {
+        return Err(
+            "must not be a Windows reserved device name (CON, PRN, AUX, NUL, COM1-COM9, LPT1-LPT9)"
                 .to_string(),
         );
     }
@@ -780,6 +802,7 @@ mod tests {
 
     #[test]
     fn max_delegation_depth_parses_env_override_with_fallback() {
+        let _lock = crate::config::ENV_LOCK.blocking_lock();
         assert_eq!(parse_max_delegation_depth(None), MAX_DELEGATION_DEPTH);
         assert_eq!(parse_max_delegation_depth(Some("2")), 2);
         assert_eq!(parse_max_delegation_depth(Some(" 7 ")), 7);
@@ -847,7 +870,18 @@ mod tests {
 
     #[test]
     fn validate_session_id_accepts_only_path_safe_tokens() {
-        for ok in ["child_sess", "castor_session_1_0", "a.b-c_d", "A1"] {
+        for ok in [
+            "child_sess",
+            "castor_session_1_0",
+            "a.b-c_d",
+            "A1",
+            "CONSOLE",
+            "COM0",
+            "COM10",
+            "LPT0",
+            "AUX_1",
+            "nul_file",
+        ] {
             assert!(validate_session_id(ok).is_ok(), "'{ok}' must be accepted");
         }
         for bad in [
@@ -872,6 +906,36 @@ mod tests {
         }
         let too_long = "a".repeat(MAX_SESSION_ID_BYTES + 1);
         assert!(validate_session_id(&too_long).is_err());
+    }
+
+    #[test]
+    fn validate_session_id_rejects_windows_reserved_device_names() {
+        for bad in [
+            "CON", "con", "Con.txt", "CON.", "CON.tar.gz", "PRN", "prn.log", "AUX",
+            "aux.json", "NUL", "nul.txt", "COM1", "com9", "Com5.log", "LPT1", "lpt9.txt",
+        ] {
+            let err = validate_session_id(bad).unwrap_err();
+            assert!(
+                err.contains("reserved device name"),
+                "'{bad}' must be rejected as a reserved device name: {err}"
+            );
+        }
+        for ok in [
+            "CON_1",
+            "console",
+            "COM0",
+            "COM10",
+            "LPT0",
+            "LPT10",
+            "AUXILIARY",
+            "null",
+            ".CON",
+        ] {
+            assert!(
+                validate_session_id(ok).is_ok(),
+                "'{ok}' must not be treated as a reserved device name"
+            );
+        }
     }
 
     #[test]

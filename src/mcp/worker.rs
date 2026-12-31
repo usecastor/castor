@@ -1826,6 +1826,7 @@ mod tests {
 
     #[tokio::test]
     async fn run_job_happy_path_transitions_to_completed() {
+        let _lock = state_dir_env_lock().lock().await;
         let (state, dir, _guard) = tmp_state();
         let registry = TaskRegistry::new(&state);
 
@@ -1900,6 +1901,7 @@ mod tests {
     /// not mutate it.
     #[tokio::test]
     async fn run_job_persists_completion_receipt_immutably() {
+        let _lock = state_dir_env_lock().lock().await;
         let (state, dir, _guard) = tmp_state();
         let registry = TaskRegistry::new(&state);
         let workspace = tempfile::tempdir().unwrap();
@@ -2095,6 +2097,7 @@ mod tests {
     /// event and transitions the queued record to `failed`.
     #[tokio::test]
     async fn run_job_with_engine_acquire_slot_failure_logs_task_id_final_event() {
+        let _lock = state_dir_env_lock().lock().await;
         let (state, dir, _guard) = tmp_state();
         let registry = TaskRegistry::new(&state);
         let task_id = registry
@@ -2151,6 +2154,7 @@ mod tests {
     /// shows it as a live QUEUED/executing session again.
     #[tokio::test]
     async fn run_job_never_resurrects_a_cancelled_task() {
+        let _lock = state_dir_env_lock().lock().await;
         let (state, dir, _guard) = tmp_state();
         let registry = TaskRegistry::new(&state);
 
@@ -2219,6 +2223,7 @@ mod tests {
     /// file stays current after every completed or failed session.
     #[tokio::test]
     async fn run_job_persists_telemetry_stats_json_on_session_end() {
+        let _lock = state_dir_env_lock().lock().await;
         let (state, dir, _guard) = tmp_state();
         let registry = TaskRegistry::new(&state);
 
@@ -2280,6 +2285,7 @@ mod tests {
     /// every chat turn).
     #[tokio::test]
     async fn session_start_carries_reasoning_effort() {
+        let _lock = state_dir_env_lock().lock().await;
         let (state, dir, _guard) = tmp_state();
         let registry = TaskRegistry::new(&state);
 
@@ -2339,6 +2345,7 @@ mod tests {
 
     #[tokio::test]
     async fn session_start_records_engine_provenance_once_per_session() {
+        let _lock = state_dir_env_lock().lock().await;
         let (state, dir, _guard) = tmp_state();
         let registry = TaskRegistry::new(&state);
         let task_id = registry
@@ -2818,6 +2825,7 @@ mod tests {
 
     #[tokio::test]
     async fn status_simplification_exhausted_reasoning_marks_task_completed_with_salvage() {
+        let _lock = state_dir_env_lock().lock().await;
         let (state, dir, _guard) = tmp_state();
         let registry = TaskRegistry::new(&state);
         let task_id = registry
@@ -2899,6 +2907,7 @@ mod tests {
 
     #[tokio::test]
     async fn run_job_with_engine_fails_fast_when_dgi_probe_fails() {
+        let _lock = state_dir_env_lock().lock().await;
         let (state, dir, _guard) = tmp_state();
         let registry = TaskRegistry::new(&state);
         let task_id = registry
@@ -2961,6 +2970,7 @@ mod tests {
     /// before the gate precisely so rejections are explainable).
     #[tokio::test]
     async fn run_job_with_engine_rejects_monolith_and_logs_dgi_event() {
+        let _lock = state_dir_env_lock().lock().await;
         let (state, dir, _guard) = tmp_state();
         let registry = TaskRegistry::new(&state);
         let task_id = registry
@@ -3065,6 +3075,7 @@ mod tests {
     /// before the task flips to Failed (terminal-event guarantee).
     #[tokio::test]
     async fn run_job_with_engine_logs_dgi_probe_error_event() {
+        let _lock = state_dir_env_lock().lock().await;
         let (state, dir, _guard) = tmp_state();
         let registry = TaskRegistry::new(&state);
         let task_id = registry
@@ -3126,6 +3137,7 @@ mod tests {
     /// event is emitted.
     #[tokio::test]
     async fn run_job_with_engine_dgi_disabled_skips_probe() {
+        let _lock = state_dir_env_lock().lock().await;
         let (state, dir, _guard) = tmp_state();
         let registry = TaskRegistry::new(&state);
         let task_id = registry
@@ -3192,6 +3204,7 @@ mod tests {
     /// `ports.engine = 0` points the profile probe at a dead port.
     #[tokio::test]
     async fn dgi_missing_model_fails_open_when_configured() {
+        let _lock = state_dir_env_lock().lock().await;
         let (state, dir, _guard) = tmp_state();
         let registry = TaskRegistry::new(&state);
         let task_id = registry
@@ -3257,6 +3270,7 @@ mod tests {
     /// task to Failed — the engine never runs. Hermetic via `ports.engine = 0`.
     #[tokio::test]
     async fn dgi_missing_model_fails_closed_when_fail_open_disabled() {
+        let _lock = state_dir_env_lock().lock().await;
         let (state, dir, _guard) = tmp_state();
         let registry = TaskRegistry::new(&state);
         let task_id = registry
@@ -3574,6 +3588,7 @@ mod tests {
     /// gate slot (the session never completes).
     #[tokio::test]
     async fn run_job_timeout_ms_deadline_fails_task_and_releases_slot() {
+        let _lock = state_dir_env_lock().lock().await;
         let (state, dir, _guard) = tmp_state();
         let registry = TaskRegistry::new(&state);
         let task_id = registry

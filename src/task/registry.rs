@@ -408,6 +408,15 @@ impl Inner {
     }
 }
 
+/// Whether two session ids refer to the same session ledger. Session ids are
+/// ASCII tokens that name a directory under `state/sessions`; on Windows and
+/// other case-insensitive filesystems `Root_Sess` and `root_sess` share one
+/// ledger, so comparisons are case-insensitive to keep cycle checks and fresh
+/// generation safe on every platform.
+fn session_ids_match(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+}
+
 impl TaskRegistry {
     pub fn new(state: &StateDir) -> Self {
         Self {
@@ -517,7 +526,10 @@ impl TaskRegistry {
     ) -> String {
         loop {
             let candidate = next();
-            if used_sessions.contains(&candidate) {
+            if used_sessions
+                .iter()
+                .any(|session| session_ids_match(session, &candidate))
+            {
                 continue;
             }
             if self.state.sessions().join(&candidate).exists() {
@@ -584,7 +596,10 @@ impl TaskRegistry {
                     reason,
                 }
             })?;
-            if ancestor_sessions.iter().any(|a| a == sid) {
+            if ancestor_sessions
+                .iter()
+                .any(|a| session_ids_match(a, sid))
+            {
                 return Err(RegistryError::AncestorSessionCycle {
                     session_id: sid.to_string(),
                 });
@@ -2201,6 +2216,7 @@ mod tests {
 
     #[tokio::test]
     async fn create_child_persists_lineage_depth_role_and_parent_queries() {
+        let _lock = crate::config::ENV_LOCK.lock().await;
         let (state, _guard) = tmp_state();
         let reg = TaskRegistry::new(&state);
         let root = reg.create("root", "/tmp", "root_sess").await.unwrap();
@@ -2271,6 +2287,7 @@ mod tests {
 
     #[tokio::test]
     async fn create_child_rejects_depth_beyond_maximum() {
+        let _lock = crate::config::ENV_LOCK.lock().await;
         let (state, _guard) = tmp_state();
         let reg = TaskRegistry::new(&state);
         let max = crate::tools::delegate::max_delegation_depth();
@@ -2302,6 +2319,7 @@ mod tests {
 
     #[tokio::test]
     async fn create_child_rejects_ancestor_session_cycles() {
+        let _lock = crate::config::ENV_LOCK.lock().await;
         let (state, _guard) = tmp_state();
         let reg = TaskRegistry::new(&state);
         let root = reg.create("root", "/tmp", "root_sess").await.unwrap();
@@ -2341,7 +2359,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn create_child_rejects_case_variant_ancestor_sessions() {
+        let _lock = crate::config::ENV_LOCK.lock().await;
+        let (state, _guard) = tmp_state();
+        let reg = TaskRegistry::new(&state);
+        let root = reg.create("root", "/tmp", "root_sess").await.unwrap();
+        let child = reg
+            .create_child(&root, "child", "/tmp", Some("child_sess"), None)
+            .await
+            .unwrap();
+
+        for (parent, variant) in [
+            (&child, "CHILD_SESS"),
+            (&child, "Child_Sess"),
+            (&child, "ROOT_SESS"),
+            (&child, "Root_Sess"),
+        ] {
+            let err = reg
+                .create_child(parent, "grandchild", "/tmp", Some(variant), None)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err,
+                RegistryError::AncestorSessionCycle {
+                    session_id: variant.to_string()
+                },
+                "case variant '{variant}' must collide with its ancestor session"
+            );
+        }
+        assert_eq!(
+            reg.list().await.len(),
+            2,
+            "no case-variant cycle may be persisted"
+        );
+    }
+
+    #[tokio::test]
     async fn create_child_rejects_unsafe_session_ids() {
+        let _lock = crate::config::ENV_LOCK.lock().await;
         let (state, _guard) = tmp_state();
         let reg = TaskRegistry::new(&state);
         let root = reg.create("root", "/tmp", "root_sess").await.unwrap();
@@ -2357,6 +2412,10 @@ mod tests {
             "\\\\server\\share",
             "bad id",
             "bad\nid",
+            "CON",
+            "con.txt",
+            "COM1",
+            "lpt9.log",
             &"x".repeat(crate::tools::delegate::MAX_SESSION_ID_BYTES + 1),
         ] {
             let err = reg
@@ -2375,6 +2434,7 @@ mod tests {
 
     #[tokio::test]
     async fn create_child_fails_closed_when_an_ancestor_record_is_missing() {
+        let _lock = crate::config::ENV_LOCK.lock().await;
         let (state, _guard) = tmp_state();
         let reg = TaskRegistry::new(&state);
         let root = reg.create("root", "/tmp", "root_sess").await.unwrap();
@@ -2400,6 +2460,7 @@ mod tests {
 
     #[tokio::test]
     async fn fresh_session_generation_avoids_existing_ledgers_and_task_sessions() {
+        let _lock = crate::config::ENV_LOCK.lock().await;
         let (state, _guard) = tmp_state();
         let reg = TaskRegistry::new(&state);
 
