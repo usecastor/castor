@@ -865,6 +865,7 @@ mod tests {
             created_at: now_ms(),
             started_at: None,
             ended_at: None,
+            #[cfg(feature = "mcp")]
             baseline: None,
             receipt: None,
         };

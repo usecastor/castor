@@ -12,7 +12,7 @@ produces: [../objects/engine-profile.md]
 ## Input
 
 A profile name via MCP `castor_server` `switch_profile`
-(`src/mcp/mod.rs:1006`) or CLI `castor server profile <name>`
+(`src/mcp/mod.rs:985`) or CLI `castor server profile <name>`
 (`src/cli.rs:1829`). The name must exist in `profiles`; active
 tasks refuse the switch unless `force` (`src/cli.rs:1129`,
 `src/cli.rs:1132`).
@@ -70,4 +70,4 @@ error naming the failed step. Activation syncs top-level
 
 - [engine-profile.md](../objects/engine-profile.md)
 - `src/cli.rs:1123`
-- `src/mcp/mod.rs:1006`
+- `src/mcp/mod.rs:985`

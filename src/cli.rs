@@ -2578,6 +2578,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "mcp")]
     fn run_no_dgi_override_disables_the_gate_in_memory() {
         // `--no-dgi` maps to `dgi_enabled: Some(false)` in the override, and
         // applying it flips the gate off without touching anything else.

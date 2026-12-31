@@ -30,11 +30,11 @@ engine, with no engine-product branching
   `base_url`, `max_context`, `max_slots`, `model`, `description`
   (`src/config.rs:195`).
 - `active_profile_config` resolves only a present `profiles` entry;
-  a dangling name resolves to `None` (`src/config.rs:439`).
+  a dangling name resolves to `None` (`src/config.rs:470`).
 - `effective_max_slots` prefers discovered capacity, then configured
   `max_slots`, then the active profile's `max_slots`
-  (`src/config.rs:447`); `hard_ceiling` fails safe to `1` when
-  capacity is unknown (`src/config.rs:457`).
+  (`src/config.rs:478`); `hard_ceiling` fails safe to `1` when
+  capacity is unknown (`src/config.rs:488`).
 - `EngineProfile::discover` probes models first, then `/health`,
   then `/props`, then the models payload for slot capacity, and
   treats a failed or field-less probe as non-gating
@@ -77,7 +77,7 @@ engine, with no engine-product branching
 
 - `~/.castor/config.json` `profiles` / `active_profile` entries.
 - `castor_server` `profiles`, `switch_profile`, `status`
-  (`src/mcp/mod.rs:982`, `src/mcp/mod.rs:1006`).
+  (`src/mcp/mod.rs:961`, `src/mcp/mod.rs:985`).
 
 ## See
 

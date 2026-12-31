@@ -48,7 +48,8 @@ that reacts to engine pressure instead of a fixed config number alone.
   slots fail safe to `1`), then by persisted `cwnd`
   (`src/task/semaphore.rs:686`).
 - Worker entry reads the live `cwnd` and sizes the gate to it before
-  `gate.acquire` (`src/mcp/worker.rs:264`, `src/mcp/worker.rs:271`).
+  `gate.acquire` (`src/mcp/worker.rs:261`, `src/mcp/worker.rs:268`,
+  `src/mcp/worker.rs:270`).
 
 ## Connected to
 

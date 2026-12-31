@@ -1904,6 +1904,7 @@ mod tests {
             created_at: 0,
             started_at: None,
             ended_at: None,
+            #[cfg(feature = "mcp")]
             baseline: None,
             receipt: None,
         };
@@ -1944,6 +1945,7 @@ mod tests {
             created_at: 0,
             started_at: None,
             ended_at: None,
+            #[cfg(feature = "mcp")]
             baseline: None,
             receipt: None,
         };
@@ -1991,6 +1993,7 @@ mod tests {
                 created_at: 0,
                 started_at: None,
                 ended_at: None,
+                #[cfg(feature = "mcp")]
                 baseline: None,
                 receipt: None,
             };

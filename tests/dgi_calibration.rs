@@ -23,6 +23,8 @@
 //! Run: `cargo test --test dgi_calibration -- --ignored --nocapture`
 //! Also run `cargo test --test dgi_calibration` for the pure selection tests.
 
+#![cfg(feature = "mcp")]
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};

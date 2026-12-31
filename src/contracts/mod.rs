@@ -257,6 +257,7 @@ mod tests {
                     "skeleton::SPILL_THRESHOLD_BYTES" => {
                         crate::runner::skeleton::SPILL_THRESHOLD_BYTES as u64
                     }
+                    #[cfg(feature = "ast")]
                     "ast::MAX_MATCHES" => crate::tools::ast::MAX_MATCHES as u64,
                     "tools::codemode::MAX_OUTPUT_BYTES" => {
                         crate::tools::codemode::MAX_OUTPUT_BYTES as u64

@@ -1617,6 +1617,7 @@ mod tests {
                 created_at: old,
                 started_at: None,
                 ended_at: None,
+                #[cfg(feature = "mcp")]
                 baseline: None,
                 receipt: None,
             },
@@ -1665,6 +1666,7 @@ mod tests {
                 created_at: now,
                 started_at: None,
                 ended_at: None,
+                #[cfg(feature = "mcp")]
                 baseline: None,
                 receipt: None,
             },
@@ -1719,6 +1721,7 @@ mod tests {
                 created_at: now - 10 * 60_000,
                 started_at: None,
                 ended_at: None,
+                #[cfg(feature = "mcp")]
                 baseline: None,
                 receipt: None,
             },
@@ -1779,6 +1782,7 @@ mod tests {
                 created_at: old,
                 started_at: Some(old),
                 ended_at: None,
+                #[cfg(feature = "mcp")]
                 baseline: None,
                 receipt: None,
             },
@@ -1806,6 +1810,7 @@ mod tests {
                 created_at: old,
                 started_at: None,
                 ended_at: None,
+                #[cfg(feature = "mcp")]
                 baseline: None,
                 receipt: None,
             },
@@ -1833,6 +1838,7 @@ mod tests {
                 created_at: now,
                 started_at: None,
                 ended_at: None,
+                #[cfg(feature = "mcp")]
                 baseline: None,
                 receipt: None,
             },
@@ -1860,6 +1866,7 @@ mod tests {
                 created_at: now,
                 started_at: Some(now),
                 ended_at: None,
+                #[cfg(feature = "mcp")]
                 baseline: None,
                 receipt: None,
             },
@@ -1887,6 +1894,7 @@ mod tests {
                 created_at: old,
                 started_at: Some(old),
                 ended_at: Some(old),
+                #[cfg(feature = "mcp")]
                 baseline: None,
                 receipt: None,
             },
@@ -1980,6 +1988,7 @@ mod tests {
                 created_at: now,
                 started_at: Some(now),
                 ended_at: None,
+                #[cfg(feature = "mcp")]
                 baseline: None,
                 receipt: None,
             },
@@ -2015,6 +2024,7 @@ mod tests {
                 created_at: stale,
                 started_at: Some(stale),
                 ended_at: None,
+                #[cfg(feature = "mcp")]
                 baseline: None,
                 receipt: None,
             },

@@ -503,6 +503,21 @@ pub async fn capture_child_baseline(
         })
 }
 
+/// Mark a freshly created child failed and append its `taskId`-bearing final
+/// ledger event. Shared by every pre-spawn delegate failure path so a child
+/// can never be left non-terminal without a final event.
+#[cfg(feature = "mcp")]
+async fn fail_child_with_final_event(
+    registry: &crate::task::registry::TaskRegistry,
+    state: &crate::state::StateDir,
+    task_id: &str,
+    session_id: &str,
+    reason: &str,
+) {
+    let logger = crate::runner::events::EventLogger::new(state, session_id);
+    crate::mcp::worker::fail_task_with_final_event(registry, &logger, task_id, reason).await;
+}
+
 /// Stamp a freshly created task with its worker pid/scope and baseline,
 /// propagating any registry persistence failure instead of discarding it.
 #[cfg(feature = "mcp")]
@@ -675,19 +690,31 @@ impl Delegator for LocalDelegator {
             )
             .await
             .map_err(|e| DelegateError::new(format!("delegate: {e}")))?;
-        let rec = registry.get(&task_id).await.ok_or_else(|| {
-            DelegateError::new(format!(
-                "delegate: created child task '{task_id}' could not be read back"
-            ))
-        })?;
+        let rec = match registry.get(&task_id).await {
+            Some(rec) => rec,
+            None => {
+                let msg = format!(
+                    "delegate: created child task '{task_id}' could not be read back"
+                );
+                let session_id = request.session_id.as_deref().unwrap_or(&self.session_id);
+                fail_child_with_final_event(
+                    &registry, &self.state, &task_id, session_id, &msg,
+                )
+                .await;
+                return Err(DelegateError::new(msg));
+            }
+        };
 
         let baseline = match capture_child_baseline(&canonical_cwd).await {
             Ok(b) => b,
             Err(e) => {
                 let msg = format!("delegate: {e}");
-                let logger = crate::runner::events::EventLogger::new(&self.state, &rec.session_id);
-                crate::mcp::worker::fail_task_with_final_event(
-                    &registry, &logger, &task_id, &msg,
+                fail_child_with_final_event(
+                    &registry,
+                    &self.state,
+                    &task_id,
+                    &rec.session_id,
+                    &msg,
                 )
                 .await;
                 return Err(DelegateError::new(msg));
@@ -695,9 +722,14 @@ impl Delegator for LocalDelegator {
         };
         if let Err(e) = stamp_task_launch(&registry, &task_id, &baseline).await {
             let msg = format!("delegate: {e}");
-            let logger = crate::runner::events::EventLogger::new(&self.state, &rec.session_id);
-            crate::mcp::worker::fail_task_with_final_event(&registry, &logger, &task_id, &msg)
-                .await;
+            fail_child_with_final_event(
+                &registry,
+                &self.state,
+                &task_id,
+                &rec.session_id,
+                &msg,
+            )
+            .await;
             return Err(DelegateError::new(msg));
         }
 
@@ -1294,5 +1326,40 @@ mod tests {
         // A dead/unreachable status port yields no wait URL rather than a
         // bogus (or test-harness-spawned) server.
         assert_eq!(resolve_wait_port(&state, 1).await, None);
+    }
+
+    #[cfg(feature = "mcp")]
+    #[tokio::test]
+    async fn created_child_readback_failure_marks_failed_with_final_event() {
+        let _lock = crate::config::ENV_LOCK.lock().await;
+        let state_guard = crate::platform::TempDirGuard::new("castor_delegate_readback_state");
+        let state = crate::state::StateDir::new(state_guard.path().to_path_buf());
+        state.ensure().unwrap();
+        let ws_guard = crate::platform::TempDirGuard::new("castor_delegate_readback_ws");
+        let ws = ws_guard.path().to_string_lossy().into_owned();
+
+        let registry = crate::task::registry::TaskRegistry::new(&state);
+        let root = registry.create("root", ws.clone(), "root_sess").await.unwrap();
+        let child = registry
+            .create_child(&root, "child", ws, Some("child_sess"), None)
+            .await
+            .unwrap();
+
+        let reason = format!("delegate: created child task '{child}' could not be read back");
+        fail_child_with_final_event(&registry, &state, &child, "child_sess", &reason).await;
+
+        let rec = registry.get(&child).await.unwrap();
+        assert_eq!(rec.status, crate::task::registry::TaskStatus::Failed);
+        assert_eq!(rec.reason.as_deref(), Some(reason.as_str()));
+        let logger = crate::runner::events::EventLogger::new(&state, "child_sess");
+        let events = logger.read_all();
+        let final_ev = events
+            .iter()
+            .rev()
+            .find(|e| e["type"] == "final")
+            .expect("readback failure must log a final event");
+        assert_eq!(final_ev["taskId"], child);
+        assert_eq!(final_ev["status"], "failed");
+        assert_eq!(final_ev["reason"], reason);
     }
 }

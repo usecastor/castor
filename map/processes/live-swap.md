@@ -35,7 +35,7 @@ would fail to link while the binary is live
 6. Status-server refresh is separate, not scripted: a fresh
    `mcp` start probes then spawns the `18021` status server via
    `ensure_status_server` (default `status: 18021` at
-   `src/config.rs:181`, `src/task/wait.rs:1106`), and its
+   `src/config.rs:181`, `src/task/wait.rs:1154`), and its
    periodic reaper reclaims stale slots
    (`src/task/wait.rs:139`).
 7. MCP reload boundary: dispatched tasks run in-process inside

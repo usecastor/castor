@@ -514,6 +514,7 @@ async fn malformed_health_and_wrong_model_are_not_ready() {
     }
 }
 
+#[cfg(feature = "mcp")]
 #[tokio::test]
 async fn gate_http_failure_preserves_status_and_body() {
     let base = mock(Router::new().route(
@@ -549,6 +550,7 @@ async fn gate_http_failure_preserves_status_and_body() {
     );
 }
 
+#[cfg(feature = "mcp")]
 #[tokio::test]
 async fn constrained_gate_validates_verdicts_and_request() {
     for verdict in ["ADMIT", "OVERLOADED", "INVALID", "EXTRA"] {
@@ -725,6 +727,7 @@ async fn streaming_errors_and_disconnects_are_not_completions() {
 }
 
 /// Attach to an already running server; this test never starts or stops it.
+#[cfg(feature = "mcp")]
 #[tokio::test]
 #[ignore = "requires CASTOR_EXISTING_BASE_URL, CASTOR_EXISTING_MODEL and ALLOW_ENGINE_INTERRUPT=1"]
 async fn live_existing_engine_tool_round_trip() {

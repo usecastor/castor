@@ -4,6 +4,8 @@
 //! test runs — a lib test resolving the binary through `current_exe()` would
 //! instead risk exercising a stale `target/debug` artifact.
 
+#![cfg(feature = "mcp")]
+
 use serde_json::{Value, json};
 use std::process::Stdio;
 
