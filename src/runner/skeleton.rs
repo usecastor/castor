@@ -325,7 +325,8 @@ mod tests {
         let (bytes, path) = spilled.unwrap();
         assert_eq!(bytes, 200);
         assert!(path.exists());
-        assert!(path.starts_with(tmp.path().join(".scratch")));
+        let scratch = dunce::canonicalize(tmp.path()).unwrap().join(".scratch");
+        assert!(path.starts_with(scratch));
         assert_eq!(fs::read_to_string(path).unwrap(), payload);
     }
 

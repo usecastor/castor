@@ -1279,8 +1279,9 @@ fn tool_output_spill_above_threshold_spills_to_workspace_scratch_only() {
     let (bytes, path) = spilled.unwrap();
     assert_eq!(bytes, large.len());
     assert!(path.exists());
+    let scratch = dunce::canonicalize(workspace.path()).unwrap().join(".scratch");
     assert!(
-        path.starts_with(workspace.path().join(".scratch")),
+        path.starts_with(&scratch),
         "spill must land under <workspace>/.scratch: {path:?}"
     );
     assert!(
@@ -1399,8 +1400,9 @@ fn spill_tool_output_respects_custom_threshold() {
     let (bytes, path) = spilled.unwrap();
     assert_eq!(bytes, payload.len());
     assert!(path.exists());
+    let scratch = dunce::canonicalize(workspace.path()).unwrap().join(".scratch");
     assert!(
-        path.starts_with(workspace.path().join(".scratch")),
+        path.starts_with(&scratch),
         "custom-threshold spill must use the workspace scratch: {path:?}"
     );
     assert!(
