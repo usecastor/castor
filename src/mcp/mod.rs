@@ -624,13 +624,8 @@ impl CastorMcpServer {
                     let msg = format!(
                         "Failed to capture pre-dispatch baseline for task '{task_id}': {e}"
                     );
-                    let _ = registry
-                        .transition(
-                            &task_id,
-                            crate::task::registry::TaskStatus::Failed,
-                            Some(msg.clone()),
-                        )
-                        .await;
+                    let logger = events::EventLogger::new(&state, &session_id);
+                    worker::fail_task_with_final_event(&registry, &logger, &task_id, &msg).await;
                     return CallToolResult::error(vec![ContentBlock::text(msg)]);
                 }
             };
@@ -640,13 +635,8 @@ impl CastorMcpServer {
                 let msg = format!(
                     "Failed to record launch metadata for task '{task_id}': {e}"
                 );
-                let _ = registry
-                    .transition(
-                        &task_id,
-                        crate::task::registry::TaskStatus::Failed,
-                        Some(msg.clone()),
-                    )
-                    .await;
+                let logger = events::EventLogger::new(&state, &session_id);
+                worker::fail_task_with_final_event(&registry, &logger, &task_id, &msg).await;
                 return CallToolResult::error(vec![ContentBlock::text(msg)]);
             }
             let spec = worker::JobSpec {

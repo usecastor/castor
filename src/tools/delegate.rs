@@ -685,24 +685,18 @@ impl Delegator for LocalDelegator {
             Ok(b) => b,
             Err(e) => {
                 let msg = format!("delegate: {e}");
-                let _ = registry
-                    .transition(
-                        &task_id,
-                        crate::task::registry::TaskStatus::Failed,
-                        Some(msg.clone()),
-                    )
-                    .await;
+                let logger = crate::runner::events::EventLogger::new(&self.state, &rec.session_id);
+                crate::mcp::worker::fail_task_with_final_event(
+                    &registry, &logger, &task_id, &msg,
+                )
+                .await;
                 return Err(DelegateError::new(msg));
             }
         };
         if let Err(e) = stamp_task_launch(&registry, &task_id, &baseline).await {
             let msg = format!("delegate: {e}");
-            let _ = registry
-                .transition(
-                    &task_id,
-                    crate::task::registry::TaskStatus::Failed,
-                    Some(msg.clone()),
-                )
+            let logger = crate::runner::events::EventLogger::new(&self.state, &rec.session_id);
+            crate::mcp::worker::fail_task_with_final_event(&registry, &logger, &task_id, &msg)
                 .await;
             return Err(DelegateError::new(msg));
         }

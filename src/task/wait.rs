@@ -386,6 +386,32 @@ fn normalize_post_ids(raw: Option<Vec<String>>) -> Result<Vec<String>, String> {
     dedup_wait_ids(ids)
 }
 
+/// Render a task's terminal output. With `mcp` enabled this is the shared
+/// Ground-Truth Receipt renderer; without it, fall back to the persisted raw
+/// output (or the completion reason) without receipt recomputation.
+#[cfg(feature = "mcp")]
+fn render_task_output(state: &StateDir, rec: &TaskRecord) -> Option<String> {
+    crate::mcp::receipt::render_task_output(state, rec)
+}
+
+#[cfg(not(feature = "mcp"))]
+fn render_task_output(_state: &StateDir, rec: &TaskRecord) -> Option<String> {
+    match rec.status {
+        TaskStatus::Completed | TaskStatus::CompletedWithSalvage => rec
+            .output
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| rec.reason.as_deref().filter(|s| !s.trim().is_empty()))
+            .or(Some("Task completed."))
+            .map(str::to_string),
+        _ => rec
+            .output
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string),
+    }
+}
+
 /// Concise receipt for one completed (terminal) task in a batch response:
 /// only the fields a caller needs to render a receipt, never the prompt.
 pub(crate) fn completed_receipt(state: &crate::state::StateDir, rec: &TaskRecord) -> serde_json::Value {
@@ -395,7 +421,7 @@ pub(crate) fn completed_receipt(state: &crate::state::StateDir, rec: &TaskRecord
         "status": rec.status,
         "elapsed_s": elapsed_seconds(rec, now_ms()),
     });
-    if let Some(output) = crate::mcp::receipt::render_task_output(state, rec) {
+    if let Some(output) = render_task_output(state, rec) {
         body["output"] = json!(output);
     }
     if let Some(reason) = &rec.reason {
@@ -1080,7 +1106,7 @@ pub(crate) fn task_body(state: &crate::state::StateDir, rec: &TaskRecord) -> ser
     if let Some(reason) = &rec.reason {
         body["reason"] = json!(reason);
     }
-    if let Some(output) = crate::mcp::receipt::render_task_output(state, rec) {
+    if let Some(output) = render_task_output(state, rec) {
         body["output"] = json!(output);
     }
     body
@@ -1988,6 +2014,7 @@ mod tests {
     /// Wait and batch readers render the persisted completion receipt
     /// verbatim instead of recomputing from the workspace/ledger; later
     /// workspace changes do not mutate the output.
+    #[cfg(feature = "mcp")]
     #[test]
     fn wait_and_batch_use_persisted_receipt_without_recompute() {
         use crate::task::registry::{TaskReceipt, TaskStatus};

@@ -596,6 +596,7 @@ pub fn dgi_rubric_contract() -> ContractEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "mcp")]
     use crate::mcp::worker::build_worker_system_prompt;
 
     /// The OS-aware Python executable for the current platform (mirrors the
@@ -605,6 +606,7 @@ mod tests {
         if cfg!(windows) { "python" } else { "python3" }
     }
 
+    #[cfg(feature = "mcp")]
     #[test]
     fn worker_prompt_contract_matches_built_prompt_facts() {
         // The contract describes what the builder actually emits: pin the
@@ -755,6 +757,7 @@ mod tests {
         assert!(entries.len() >= 16);
     }
 
+    #[cfg(feature = "mcp")]
     #[test]
     fn worker_prompt_builder_is_canonical_source_of_truth() {
         // The runtime builder delegates to the contract module: identical
@@ -777,6 +780,7 @@ mod tests {
         assert_eq!(bash.description, BASH_TOOL_DESCRIPTION);
     }
 
+    #[cfg(feature = "mcp")]
     #[test]
     fn dgi_rubric_contract_binds_live_rubric_bytes() {
         let entry = dgi_rubric_contract();

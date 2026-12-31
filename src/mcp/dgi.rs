@@ -41,13 +41,15 @@
 //! calibration record for the effective serving model (keyed by model id,
 //! rubric hash, probe-shape hash -- over post-strip `extra_body`,
 //! reasoning effort and decode contract -- and golden split hashes), or from
-//! an explicit config override. The registry is schema/policy validated at
-//! runtime; records whose rubric/probe-shape/split hashes do not match the
-//! current identity are skipped loudly. If no calibration record matches and
-//! no explicit override is set: default `dgi_require_calibration == false`
-//! fails open with a loud warning + `CALIBRATION_MISSING` ledger event;
-//! explicit `dgi_require_calibration == true` fails closed with
-//! `DgiCalibrationError`. A malformed/invalid registry is a hard
+//! an explicit config override. When an explicit override is set, it wins
+//! before any calibration lookup and the registry is neither consulted nor
+//! validated. Otherwise the registry is schema/policy validated at runtime;
+//! records whose rubric/probe-shape/split hashes do not match the current
+//! identity are skipped loudly. If no calibration record matches and no
+//! explicit override is set: default `dgi_require_calibration == false` fails
+//! open with a loud warning + `CALIBRATION_MISSING` ledger event; explicit
+//! `dgi_require_calibration == true` fails closed with `DgiCalibrationError`.
+//! When calibration lookup runs, a malformed/invalid registry is a hard
 //! `DgiCalibrationError` even under the default policy (it never fails open).
 //! `finish_reason` `"length"` or `"stop"` both accept. When a backend omits
 //! logprobs the decode falls back to a token-0 / `content` prefix scan,
@@ -148,7 +150,8 @@ fn is_sha256_hex(value: &str) -> bool {
 /// Why DGI calibration resolution failed. The worker treats a missing record
 /// (a valid registry with no record matching the effective model/identity) as
 /// the policy-controlled "missing calibration" case; a malformed/invalid
-/// registry or explicit margin is a hard configuration error that never
+/// registry (when lookup runs; an explicit margin returns before validation)
+/// or a non-finite explicit margin is a hard configuration error that never
 /// fails open.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CalibrationError {
@@ -3001,5 +3004,18 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, CalibrationError::InvalidRegistry(_)), "{err:?}");
         assert!(!err.is_missing_record());
+    }
+
+    #[test]
+    fn explicit_margin_override_skips_calibration_registry_validation() {
+        let mut cfg = calibration_test_config();
+        cfg.dgi_reject_margin_explicit = true;
+        cfg.dgi_reject_margin = 1.75;
+        let golden = serde_json::to_string(&mini_golden_json()).unwrap();
+        let resolved = resolve_calibration_from_json("{not json", &golden, &cfg, "model-a")
+            .expect("explicit override wins before registry validation");
+        assert_eq!(resolved.margin, 1.75);
+        assert_eq!(resolved.source, "explicit_override");
+        assert_eq!(resolved.model_id, "model-a");
     }
 }

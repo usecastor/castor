@@ -269,7 +269,9 @@ pub struct Config {
     /// (`dgi_require_calibration == false`) it fails open with a loud warning
     /// and `CALIBRATION_MISSING` ledger event; with
     /// `dgi_require_calibration == true` it fails closed with
-    /// `DgiCalibrationError`. A malformed/invalid registry is always a hard
+    /// `DgiCalibrationError`. When an explicit override is set, the
+    /// calibration registry is not consulted or validated. When calibration
+    /// lookup runs, a malformed/invalid registry is always a hard
     /// `DgiCalibrationError` (never fails open). Env:
     /// `CASTOR_DGI_REJECT_MARGIN`.
     pub dgi_reject_margin: f64,
@@ -304,9 +306,10 @@ pub struct Config {
     /// `false`: missing calibration admits the dispatch (with a loud warning
     /// and a `CALIBRATION_MISSING` ledger event) and ambiguous probe outcomes
     /// admit with a loud warning plus a distinct `AMBIGUOUS` ledger event
-    /// (never counted as calibrated ADMIT evidence). A malformed/invalid
-    /// registry always fails closed regardless of this flag. Env:
-    /// `CASTOR_DGI_REQUIRE_CALIBRATION`.
+    /// (never counted as calibrated ADMIT evidence). When calibration lookup
+    /// runs, a malformed/invalid registry always fails closed regardless of
+    /// this flag (an explicit `dgi_reject_margin` override returns before
+    /// registry validation). Env: `CASTOR_DGI_REQUIRE_CALIBRATION`.
     pub dgi_require_calibration: bool,
     /// Reasoning open tag the runner strips from assistant content and
     /// sanitizes in tool results. Defaulting to `concat!("<th","ink>")` keeps

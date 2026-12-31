@@ -32,7 +32,7 @@ docs and code.
   `local::entries()`, plus the DGI rubric entry under the `mcp`
   feature (`src/contracts/mod.rs:49`).
 - Cloud contracts own the handshake instructions and dispatch
-  protocol (`src/contracts/cloud.rs:20`, `src/contracts/cloud.rs:57`);
+  protocol (`src/contracts/cloud.rs:20`, `src/contracts/cloud.rs:56`);
   Local contracts own the worker system prompt builder
   (`src/contracts/local.rs:37`).
 - `render::filter` partitions by `all` / `cloud` / `local`;

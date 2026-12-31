@@ -546,7 +546,7 @@ fn final_event(task_id: &str, status: &str, reason: &str) -> serde_json::Value {
 /// `final` event recording the resulting status. When the record is already
 /// terminal (for example cancelled while queued), the terminal status is
 /// preserved and reported verbatim.
-async fn fail_task_with_final_event(
+pub(crate) async fn fail_task_with_final_event(
     registry: &TaskRegistry,
     logger: &EventLogger,
     task_id: &str,
@@ -1743,6 +1743,69 @@ mod tests {
         let state = StateDir::new(&dir);
         let _ = state.ensure();
         (state, dir, guard)
+    }
+
+    /// Pre-spawn failure paths share `fail_task_with_final_event`: the task
+    /// becomes `failed` and a `final` event carrying its `taskId` is appended.
+    #[tokio::test]
+    async fn fail_task_with_final_event_logs_task_id_final_event() {
+        let (state, dir, _guard) = tmp_state();
+        let registry = TaskRegistry::new(&state);
+        let task_id = registry
+            .create(
+                "pre-spawn failure",
+                dir.to_str().unwrap(),
+                "sess_prespawn_fail",
+            )
+            .await
+            .unwrap();
+        let logger = EventLogger::new(&state, "sess_prespawn_fail");
+        fail_task_with_final_event(&registry, &logger, &task_id, "baseline capture failed").await;
+
+        let rec = registry.get(&task_id).await.unwrap();
+        assert_eq!(rec.status, TaskStatus::Failed);
+        assert_eq!(rec.reason.as_deref(), Some("baseline capture failed"));
+        let events = logger.read_all();
+        let final_ev = events
+            .iter()
+            .rev()
+            .find(|e| e["type"] == "final")
+            .expect("pre-spawn failure must log a final event");
+        assert_eq!(final_ev["taskId"], task_id);
+        assert_eq!(final_ev["status"], "failed");
+        assert_eq!(final_ev["reason"], "baseline capture failed");
+
+        // An already-terminal task keeps its status, and the final event
+        // records that preserved status for this task id.
+        let cancelled = registry
+            .create(
+                "pre-spawn failure after cancel",
+                dir.to_str().unwrap(),
+                "sess_prespawn_cancelled",
+            )
+            .await
+            .unwrap();
+        registry
+            .transition(
+                &cancelled,
+                TaskStatus::Cancelled,
+                Some("Cancelled by request.".into()),
+            )
+            .await
+            .unwrap();
+        let logger2 = EventLogger::new(&state, "sess_prespawn_cancelled");
+        fail_task_with_final_event(&registry, &logger2, &cancelled, "launch stamp failed").await;
+        let rec2 = registry.get(&cancelled).await.unwrap();
+        assert_eq!(rec2.status, TaskStatus::Cancelled);
+        let final_ev2 = logger2
+            .read_all()
+            .into_iter()
+            .rev()
+            .find(|e| e["type"] == "final")
+            .expect("already-terminal task still logs a final event");
+        assert_eq!(final_ev2["taskId"], cancelled);
+        assert_eq!(final_ev2["status"], "cancelled");
+        assert_eq!(final_ev2["reason"], "launch stamp failed");
     }
 
     #[test]
