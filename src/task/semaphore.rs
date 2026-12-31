@@ -1083,6 +1083,11 @@ mod tests {
     /// Cross-process holder: when `CASTOR_SEM_CHILD_*` env vars are set, this
     /// test process acts as a `__sem_child` worker (acquire, print HELD,
     /// hold, release). Without them it is a no-op so the suite stays green.
+    ///
+    /// The holder keeps its slot until the parent writes the release marker
+    /// file `CASTOR_SEM_CHILD_RELEASE` (or `CASTOR_SEM_CHILD_HOLD_SECS`
+    /// elapses as a safety timeout), so the observation window never races a
+    /// fixed sleep.
     #[tokio::test]
     async fn __sem_child_holder() {
         let Ok(state_root) = std::env::var("CASTOR_SEM_CHILD_STATE") else {
@@ -1090,9 +1095,16 @@ mod tests {
         };
         let task_id = std::env::var("CASTOR_SEM_CHILD_TASK").unwrap_or_default();
         let max_slots: usize = std::env::var("CASTOR_SEM_CHILD_MAX_SLOTS")
-            .ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1);
         let hold_secs: u64 = std::env::var("CASTOR_SEM_CHILD_HOLD_SECS")
-            .ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(30);
+        let release_marker = std::env::var("CASTOR_SEM_CHILD_RELEASE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from(&state_root).join("__release"));
         let state = StateDir::new(state_root);
         let _ = state.ensure();
         let gate = TaskGate::with_poll_interval(&state, max_slots, 50);
@@ -1100,7 +1112,10 @@ mod tests {
         println!("HELD {task_id}");
         use std::io::Write as _;
         let _ = std::io::stdout().flush();
-        tokio::time::sleep(Duration::from_secs(hold_secs)).await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(hold_secs);
+        while !release_marker.exists() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
         guard.release();
     }
 
@@ -1108,13 +1123,20 @@ mod tests {
     fn cross_process_four_slots_concurrent_and_cap_enforced() {
         let (state, _guard) = tmp_state("xproc");
         let exe = std::env::current_exe().unwrap();
+        let release_marker = state.root().join("__release");
         let spawn = |task: &str| {
             std::process::Command::new(&exe)
-                .args(["--exact", "task::semaphore::tests::__sem_child_holder", "--nocapture", "--test-threads=1"])
+                .args([
+                    "--exact",
+                    "task::semaphore::tests::__sem_child_holder",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
                 .env("CASTOR_SEM_CHILD_STATE", state.root())
                 .env("CASTOR_SEM_CHILD_TASK", task)
                 .env("CASTOR_SEM_CHILD_MAX_SLOTS", "4")
-                .env("CASTOR_SEM_CHILD_HOLD_SECS", "3")
+                .env("CASTOR_SEM_CHILD_HOLD_SECS", "30")
+                .env("CASTOR_SEM_CHILD_RELEASE", &release_marker)
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::null())
                 .spawn()
@@ -1164,15 +1186,26 @@ mod tests {
             }
         });
         let deadline = std::time::Instant::now() + Duration::from_millis(800);
+        let mut cap_violation: Option<String> = None;
         while std::time::Instant::now() < deadline {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             match rx5.recv_timeout(remaining) {
-                Ok(line) => assert!(!line.contains("HELD"), "fifth claimant broke the 4-slot cap: {line}"),
+                Ok(line) if line.contains("HELD") => {
+                    cap_violation = Some(line);
+                    break;
+                }
+                Ok(_) => continue,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
                 Err(e) => panic!("fifth claimant channel closed early: {e}"),
             }
         }
-        // After holders release (~3s), the fifth acquires.
+        // Signal holders to release only after the observation window closes.
+        // The marker is written even on a cap violation so no child lingers.
+        fs::write(&release_marker, "release").expect("write release marker");
+        if let Some(line) = cap_violation {
+            panic!("fifth claimant broke the 4-slot cap: {line}");
+        }
+        // After holders release, the fifth acquires.
         let line = wait_held(&rx5, 10);
         assert!(line.contains("HELD"), "fifth line: {line}");
         for mut c in children.into_iter().chain([fifth]) {
