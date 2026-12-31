@@ -68,7 +68,7 @@ Once registered, check in with `castor stats` for the telemetry card or `castor 
 ## How it works
 
 ```
-Cloud model (plan / review)  <->  3 MCP tools  <->  Local 10-tool sandboxed coworker  <->  OpenAI-compatible engine
+Cloud model (plan / review)  <->  3 MCP tools  <->  Local 11-tool sandboxed coworker  <->  OpenAI-compatible engine
 ```
 
 Castor exposes exactly three tools over stdio:
@@ -85,7 +85,7 @@ OpenAI-compatible engine. Discover profiles with `profiles` / `status`;
 never assume a profile, model, or engine name. The CLI mirrors these
 surfaces: `server`, `tasks`, `concurrency`, and `doctor`.
 
-The coworker is a ten-tool agent under OS-native confinement:
+The coworker is an eleven-tool agent under OS-native confinement:
 
 | Tool | Purpose |
 |---|---|
@@ -98,6 +98,7 @@ The coworker is a ten-tool agent under OS-native confinement:
 | `job` | List, read, wait on, and kill background jobs. |
 | `web` | Fetch URLs as clean Markdown, or search the web. |
 | `execute` | Sandboxed Python REPL that can compose the other tools. |
+| `delegate` | Spawn a bounded child Castor task (`implementer` or `tester`) in this workspace; non-blocking, returns task/session ids and an HTTP wait URL. |
 | `finish` | Return the grounded completion report for the slice. |
 
 Writes from `write_file` and `edit_file` pass an AST syntax gate before they reach disk. Sessions are persistent and KV-warm: the coworker reuses one named session across the slices of a task so the engine's prefix cache stays hot, and rotates when moving between repositories. Any OpenAI-compatible engine works: Seppia, llama.cpp, llamAmpere, vLLM, SGLang, LM Studio, Ollama, Strata.

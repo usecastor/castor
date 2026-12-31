@@ -118,10 +118,11 @@ pub(crate) fn python3_available() -> bool {
 }
 
 /// The built-in tools the worker's `tools` proxy exposes. Recursive `execute`
-/// and every name outside this list are refused by the worker. The legacy
-/// `ast_*` / `web_*` names stay listed so persisted REPL state from warm
-/// sessions keeps working; they route through the hidden dispatch aliases
-/// (the `ast_*` entries only dispatch under the `ast` feature).
+/// and every name outside this list are refused by the worker; `delegate` is
+/// deliberately not proxied (native worker tool only). The legacy `ast_*` /
+/// `web_*` names stay listed so persisted REPL state from warm sessions keeps
+/// working; they route through the hidden dispatch aliases (the `ast_*`
+/// entries only dispatch under the `ast` feature).
 pub const PROXY_TOOLS: [&str; 12] = [
     "read_file",
     "edit_file",
@@ -1175,6 +1176,38 @@ mod tests {
         assert!(
             out.contains("not exposed through the proxy"),
             "recursion refused: {out}"
+        );
+    }
+
+    struct NeverCalledDelegator;
+
+    #[async_trait::async_trait]
+    impl crate::tools::delegate::Delegator for NeverCalledDelegator {
+        async fn delegate(
+            &self,
+            _request: crate::tools::delegate::DelegateRequest,
+        ) -> Result<crate::tools::delegate::DelegateResponse, crate::tools::delegate::DelegateError>
+        {
+            Err(crate::tools::delegate::DelegateError::new(
+                "code mode must never reach the delegator",
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn code_mode_tools_delegate_proxy_is_refused_before_dispatch() {
+        let (ws, _guard) = temp_workspace();
+        let exec = CompositeExecutor::new(&ws, None)
+            .unwrap()
+            .with_delegator(std::sync::Arc::new(NeverCalledDelegator));
+        let out = run(&exec, "tools.delegate(prompt='x')").await.unwrap();
+        assert!(
+            out.contains("tool not exposed through the proxy: delegate"),
+            "delegate must be refused by the Code Mode proxy: {out}"
+        );
+        assert!(
+            !out.contains("code mode must never reach the delegator"),
+            "refusal must happen in Python before returning to Rust: {out}"
         );
     }
 

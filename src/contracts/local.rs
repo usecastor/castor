@@ -77,6 +77,9 @@ Peer Engineering Invariants:\n\
     routing.push(
         "  * Shell (`bash`): Also use for builds (`cargo build`), test/lint gates (`cargo test`, `cargo clippy`), and process/CI execution.\n",
     );
+    routing.push(
+        "  * Delegation: Use `delegate` to spawn a child Castor task in this workspace (`role`: `implementer` or `tester`). It is non-blocking and returns the child task id, session id, role, status, and an HTTP wait URL/command; the child cwd must stay inside this workspace and delegation depth is structurally bounded.\n",
+    );
     let routing = routing.concat();
     system_prompt.push_str(&routing);
     system_prompt.push_str(
@@ -118,7 +121,8 @@ of its text.
 
 Shape, in strict low-churn to high-churn KV prefix order: (1) static \
 persona, invariants, and tool-routing hierarchy (including Code Mode \
-batching, the background-job completion rule, and the anti-spiral rule); \
+batching, the background-job completion rule, delegation routing, and the \
+anti-spiral rule); \
 (2) `[Workspace]` root, then the deterministic `[Workspace Skeleton]` when \
 enabled; (3) the active-skills index. The builder takes only workspace \
 shape and the build (root, skeleton enabled/skeleton text, skills index) — \
@@ -375,6 +379,35 @@ the next `execute` call respawns cleanly; failures report the exact error \
 plus the most recent CODEMODE_MAX_RAN_CALLS_REPORTED (10) `ran_calls` \
 entries so retries never duplicate side effects.";
 
+/// The Local `delegate` tool contract: bounded recursive delegation boundary.
+const DELEGATE_TOOL_CONTRACT: &str = "\
+`delegate` spawns a child Castor task in the same workspace and returns \
+immediately (non-blocking spawn-and-detach; there is no inline wait). \
+Arguments: `prompt` (required, non-empty string), `role` (`implementer` \
+default or `tester`; a tester is full-tool, never read-only, and each role's \
+concise instruction is prepended to the child task prompt), optional `cwd` \
+(resolved relative to the parent cwd, `..` forbidden, canonicalized and \
+required to reside inside the parent workspace so symlink/junction escapes \
+are rejected; defaults to the parent cwd), and optional `session_id` (a \
+path-safe token `[A-Za-z0-9._-]`, never `.`/`..`, separators, drive/UNC, or \
+control characters, of at most MAX_SESSION_ID_BYTES = 256 bytes; must not \
+match any ancestor task's session; omitted generates a fresh session id that \
+avoids existing task sessions, session ledgers, and session leases). Missing \
+lineage records fail closed rather than skipping the ancestor cycle check. \
+Unknown keys and malformed or oversized input are rejected cleanly. The child \
+task record carries `parent_task_id`, `lineage` (root..parent task ids), \
+`depth` (parent.depth + 1), and `role`; the structural depth bound is \
+MAX_DELEGATION_DEPTH = 4 and CASTOR_MAX_DELEGATION_DEPTH is clamped into \
+MIN_DELEGATION_DEPTH = 1..=MAX_DELEGATION_DEPTH_CAP = 16 (invalid or zero \
+values fall back to the default). CASTOR_DELEGATION_ENABLED=0 hides and \
+disables the tool. The child goes through the normal session lease, FIFO \
+execution-slot gate, and task registry (no separate scheduler); no token, \
+time, turn, or tool-call caps are added and the child timeout stays unset. \
+The tool result contains the child task id, session id, role, status, and, \
+when a live status server port is resolved, the HTTP wait URL and curl \
+command for that server (omitted cleanly when unavailable). `delegate` is NOT \
+exposed through the Code Mode `tools.*` proxy.";
+
 /// Build all Local-facing contract entries.
 pub fn entries() -> Vec<ContractEntry> {
     vec![
@@ -435,6 +468,19 @@ pub fn entries() -> Vec<ContractEntry> {
                 ("60000", "tools::codemode::DEFAULT_TIMEOUT_MS"),
                 ("300000", "tools::codemode::MAX_TIMEOUT_MS"),
                 ("10", "tools::codemode::MAX_RAN_CALLS_REPORTED"),
+            ],
+        },
+        ContractEntry {
+            id: "local.tool.delegate",
+            title: "delegate tool contract (bounded recursive delegation)",
+            audience: Audience::Local,
+            source_location: "src/tools/delegate.rs (Delegator, LocalDelegator, tool_schema), src/tools/mod.rs (CompositeExecutor::with_delegator)",
+            body: DELEGATE_TOOL_CONTRACT.to_string(),
+            bound_constants: vec![
+                ("4", "tools::delegate::MAX_DELEGATION_DEPTH"),
+                ("1", "tools::delegate::MIN_DELEGATION_DEPTH"),
+                ("16", "tools::delegate::MAX_DELEGATION_DEPTH_CAP"),
+                ("256", "tools::delegate::MAX_SESSION_ID_BYTES"),
             ],
         },
         ContractEntry {
@@ -611,10 +657,10 @@ mod tests {
             !WORKER_SYSTEM_PROMPT_CONTRACT.contains("Finish Self-Audit:"),
             "contract must not restate invariant text"
         );
-        // The built prompt carries the new batching, job, and anti-spiral
+        // The built prompt carries the batching, job, delegation, and anti-spiral
         // rules, each exactly once where the rule is a single bullet.
         let prompt = build_system_prompt(std::path::Path::new("."), false, "", "");
-        for needle in ["<background-job-completed>", "Anti-spiral", "15,000"] {
+        for needle in ["<background-job-completed>", "Anti-spiral", "15,000", "`delegate`"] {
             assert!(prompt.contains(needle), "worker prompt missing '{needle}'");
             assert_eq!(
                 prompt.matches(needle).count(),
@@ -629,6 +675,33 @@ mod tests {
         assert!(
             !prompt.contains("read_only"),
             "worker prompt must not mention read_only"
+        );
+    }
+
+    #[test]
+    fn delegate_contract_pins_depth_bound_and_full_tool_tester() {
+        assert_eq!(
+            crate::tools::delegate::MAX_DELEGATION_DEPTH,
+            4,
+            "delegate contract pins MAX_DELEGATION_DEPTH = 4"
+        );
+        assert!(DELEGATE_TOOL_CONTRACT.contains("MAX_DELEGATION_DEPTH = 4"));
+        assert!(DELEGATE_TOOL_CONTRACT.contains("CASTOR_MAX_DELEGATION_DEPTH"));
+        assert!(DELEGATE_TOOL_CONTRACT.contains("CASTOR_DELEGATION_ENABLED"));
+        assert!(DELEGATE_TOOL_CONTRACT.contains("MAX_DELEGATION_DEPTH_CAP = 16"));
+        assert!(DELEGATE_TOOL_CONTRACT.contains("full-tool"));
+        assert!(DELEGATE_TOOL_CONTRACT.contains("NOT exposed through the Code Mode"));
+        assert!(DELEGATE_TOOL_CONTRACT.contains("parent_task_id"));
+        assert!(DELEGATE_TOOL_CONTRACT.contains("lineage"));
+        assert!(!DELEGATE_TOOL_CONTRACT.contains("read_only"));
+        assert_eq!(
+            crate::tools::delegate::MAX_DELEGATION_DEPTH_CAP,
+            16,
+            "delegate contract pins MAX_DELEGATION_DEPTH_CAP = 16"
+        );
+        assert!(
+            entries().iter().any(|e| e.id == "local.tool.delegate"),
+            "delegate contract entry must be registered"
         );
     }
 

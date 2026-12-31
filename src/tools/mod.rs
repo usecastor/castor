@@ -4,9 +4,11 @@
 //! [`crate::runner::ToolExecutor`] that routes tool calls to filesystem,
 //! sandboxed shell, web search/fetch, or stdio extensions.
 //!
-//! Capability gates: the default build exposes the ten-tool workspace
+//! Capability gates: the default build exposes the eleven-tool workspace
 //! surface (file I/O, search, shell, merged `job` + `web` tools, the
-//! `execute` Code-Mode REPL, and the `finish` control-flow tool). The `ast`
+//! `execute` Code-Mode REPL, the `finish` control-flow tool, and the
+//! conditionally advertised `delegate` tool when a delegator is installed and
+//! the delegation kill-switch/depth allow it). The `ast`
 //! feature gates the write-path AST syntax validation; the structural
 //! `ast_search` / `ast_replace` tools are not advertised and remain reachable
 //! only through their hidden `#[cfg(feature = "ast")]` dispatch arms.
@@ -18,6 +20,7 @@
 #[cfg(feature = "ast")]
 pub mod ast;
 pub mod codemode;
+pub mod delegate;
 pub mod extensions;
 pub mod fs;
 #[cfg(feature = "ast")]
@@ -73,7 +76,7 @@ pub fn canonicalize_tool_name(name: &str) -> String {
     if matches!(
         last,
         "read_file" | "write_file" | "edit_file" | "list_dir" | "search_code" | "bash"
-            | "job" | "web" | "execute" | "finish"
+            | "job" | "web" | "execute" | "finish" | "delegate"
     ) {
         last.to_string()
     } else {
@@ -122,6 +125,10 @@ pub struct CompositeExecutor {
     /// The sandbox knobs every child spawn (shell, codemode) scrubs its
     /// environment with (config `sandbox_*` keys).
     sandbox_cfg: SandboxConfig,
+    /// Optional bounded recursive-delegation boundary. When installed, the
+    /// `delegate` tool schema is advertised and dispatched; when absent the
+    /// tool is neither advertised nor callable.
+    delegator: Option<Arc<dyn delegate::Delegator>>,
 }
 
 impl CompositeExecutor {
@@ -187,7 +194,16 @@ impl CompositeExecutor {
             bash_timeout_ms,
             bash_bg_promote_on_timeout,
             sandbox_cfg,
+            delegator: None,
         })
+    }
+
+    /// Install a delegation boundary on this executor. The `delegate` tool is
+    /// advertised in [`Self::tool_schemas`] and dispatched in
+    /// [`ToolExecutor::execute`] only when this is configured.
+    pub fn with_delegator(mut self, delegator: Arc<dyn delegate::Delegator>) -> Self {
+        self.delegator = Some(delegator);
+        self
     }
 
     /// Set the active task's working directory (canonicalized through the OS
@@ -258,6 +274,13 @@ impl CompositeExecutor {
             let mut ext_schemas = ext.tool_schemas();
             ext_schemas.sort_by(|a, b| a.name.cmp(&b.name));
             schemas.extend(ext_schemas);
+        }
+        if self
+            .delegator
+            .as_ref()
+            .is_some_and(|d| d.available() && delegate::delegation_enabled())
+        {
+            schemas.push(delegate::tool_schema());
         }
         schemas
     }
@@ -564,9 +587,12 @@ fn web_tool_schema(search: bool) -> ToolSchema {
 /// The default surface is the ten-tool workspace set: `read_file`,
 /// `write_file`, `edit_file`, `list_dir`, `search_code`, `bash`, the merged
 /// `job` tool, the merged `web` tool, the `execute` Code-Mode REPL, and the
-/// `finish` control-flow termination tool. The structural AST tools are
-/// deliberately not advertised (hidden dispatch arms remain); `web`
-/// degrades to a fetch-only schema when no search backend is available.
+/// `finish` control-flow termination tool. `delegate` is appended separately
+/// by [`CompositeExecutor::tool_schemas`] only when a delegator is installed,
+/// delegation is enabled, and the depth bound allows another child. The
+/// structural AST tools are deliberately not advertised (hidden dispatch arms
+/// remain); `web` degrades to a fetch-only schema when no search backend is
+/// available.
 pub fn builtin_tool_schemas() -> Vec<ToolSchema> {
     // The `edit_file` and `write_file` descriptions depend on the `ast` feature gate:
     // with `ast`, writes pass an in-memory AST syntax gate before commit; without it,
@@ -984,6 +1010,46 @@ impl ToolExecutor for CompositeExecutor {
             // aliases for the same warm-session/prior-compatibility reason.
             "job" | "job_output" | "job_list" | "job_kill" => self.job_tool(name, &args).await,
 
+            // Bounded recursive delegation (only when a delegator is installed).
+            delegate::TOOL_NAME => {
+                if !delegate::delegation_enabled() {
+                    return Err(ToolError::Execute {
+                        name: name.to_string(),
+                        message: format!(
+                            "delegate tool is disabled ({})",
+                            delegate::DELEGATION_ENABLED_ENV
+                        ),
+                    });
+                }
+                let Some(delegator) = self.delegator.as_ref() else {
+                    return Err(ToolError::Execute {
+                        name: name.to_string(),
+                        message: "delegate tool is not configured for this executor".to_string(),
+                    });
+                };
+                if !delegator.available() {
+                    return Err(ToolError::Execute {
+                        name: name.to_string(),
+                        message: "delegate tool is unavailable at the maximum delegation depth"
+                            .to_string(),
+                    });
+                }
+                let request = delegate::parse_delegate_request(&args).map_err(|message| {
+                    ToolError::Execute {
+                        name: name.to_string(),
+                        message,
+                    }
+                })?;
+                let response = delegator
+                    .delegate(request)
+                    .await
+                    .map_err(|e| ToolError::Execute {
+                        name: name.to_string(),
+                        message: e.to_string(),
+                    })?;
+                Ok(ToolOutcome::ok(delegate::render_delegate_response(&response)))
+            }
+
             // Code-Mode REPL: the per-session persistent Python worker.
             // Nested `tools.<name>` calls route back through `self.execute`,
             // preserving full sandbox / AST gate / shell scanner enforcement.
@@ -1042,6 +1108,8 @@ mod tests {
         assert_eq!(canonicalize_tool_name("ns.bash"), "bash");
         assert_eq!(canonicalize_tool_name("tools.bash"), "bash");
         assert_eq!(canonicalize_tool_name("a.b.c.finish"), "finish");
+        assert_eq!(canonicalize_tool_name("delegate.delegate"), "delegate");
+        assert_eq!(canonicalize_tool_name("tools.delegate"), "delegate");
         assert_eq!(canonicalize_tool_name("bash"), "bash");
         // Unknown / MCP-extension names pass through untouched.
         assert_eq!(canonicalize_tool_name("ns.custom_tool"), "ns.custom_tool");
@@ -1260,8 +1328,9 @@ mod tests {
 
         // Check schemas list: the merged 10-tool default surface (6 workspace
         // tools + `job` + `web` + `execute` code-mode REPL + `finish`
-        // control-flow tool). The structural AST tools and the pre-merge
-        // job/web splits are no longer advertised.
+        // control-flow tool); `delegate` is appended only when a delegator is
+        // installed. The structural AST tools and the pre-merge job/web splits
+        // are no longer advertised.
         let schemas = executor.tool_schemas();
         assert_eq!(schemas.len(), 10);
         let names: Vec<&str> = schemas.iter().map(|s| s.name.as_str()).collect();
@@ -1951,5 +2020,286 @@ mod tests {
             .unwrap();
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[derive(Default)]
+    struct RecordingDelegator {
+        requests: std::sync::Mutex<Vec<delegate::DelegateRequest>>,
+        fail: Option<String>,
+    }
+
+    #[async_trait::async_trait]
+    impl delegate::Delegator for RecordingDelegator {
+        async fn delegate(
+            &self,
+            request: delegate::DelegateRequest,
+        ) -> Result<delegate::DelegateResponse, delegate::DelegateError> {
+            if let Some(msg) = &self.fail {
+                return Err(delegate::DelegateError::new(msg.clone()));
+            }
+            let mut requests = self.requests.lock().unwrap();
+            requests.push(request.clone());
+            let n = requests.len();
+            drop(requests);
+            let task_id = format!("task_fake_{n}");
+            let session_id = request
+                .session_id
+                .clone()
+                .unwrap_or_else(|| format!("castor_session_fake_{n}"));
+            let status_port = 18021u16;
+            Ok(delegate::DelegateResponse {
+                task_id: task_id.clone(),
+                session_id,
+                role: request.role,
+                status: "queued".to_string(),
+                depth: 1,
+                parent_task_id: "task_parent".to_string(),
+                status_port,
+                wait_url: delegate::wait_url(status_port, &task_id),
+                wait_command: delegate::wait_command(status_port, &task_id),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn delegation_env_disable_hides_schema_and_refuses_execute() {
+        let _lock = crate::config::ENV_LOCK.lock().await;
+        let prev = std::env::var(delegate::DELEGATION_ENABLED_ENV).ok();
+        unsafe { std::env::set_var(delegate::DELEGATION_ENABLED_ENV, "0") };
+        let (ws, _guard) = temp_workspace();
+        let rec = Arc::new(RecordingDelegator::default());
+        let executor = CompositeExecutor::new(&ws, None)
+            .unwrap()
+            .with_delegator(rec);
+        let names: Vec<String> = executor
+            .tool_schemas()
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert!(
+            !names.iter().any(|n| n == delegate::TOOL_NAME),
+            "delegate schema must be hidden when CASTOR_DELEGATION_ENABLED=0: {names:?}"
+        );
+        let err = executor
+            .execute("delegate", r#"{"prompt":"p"}"#)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("disabled"), "{err}");
+        match prev {
+            Some(v) => unsafe { std::env::set_var(delegate::DELEGATION_ENABLED_ENV, v) },
+            None => unsafe { std::env::remove_var(delegate::DELEGATION_ENABLED_ENV) },
+        }
+    }
+
+    #[cfg(feature = "mcp")]
+    #[tokio::test]
+    async fn delegate_schema_hidden_at_max_depth() {
+        let _lock = crate::config::ENV_LOCK.lock().await;
+        let prev = std::env::var(delegate::DELEGATION_ENABLED_ENV).ok();
+        let prev_depth = std::env::var(delegate::MAX_DELEGATION_DEPTH_ENV).ok();
+        unsafe { std::env::set_var(delegate::DELEGATION_ENABLED_ENV, "1") };
+        unsafe { std::env::set_var(delegate::MAX_DELEGATION_DEPTH_ENV, "2") };
+
+        let (ws, _guard) = temp_workspace();
+        let state_guard = crate::platform::TempDirGuard::new("castor_delegate_depth_state");
+        let state = crate::state::StateDir::new(state_guard.path().to_path_buf());
+        state.ensure().unwrap();
+        let registry = crate::task::registry::TaskRegistry::new(&state);
+        let root = registry
+            .create("root", ws.to_string_lossy().into_owned(), "root_sess")
+            .await
+            .unwrap();
+        let local = Arc::new(delegate::LocalDelegator::new(
+            state.clone(),
+            root,
+            ws.clone(),
+            ws.clone(),
+            Vec::new(),
+            delegate::max_delegation_depth(),
+            "root_sess",
+            18021,
+        ));
+        let executor = CompositeExecutor::new(&ws, None)
+            .unwrap()
+            .with_delegator(local);
+        let names: Vec<String> = executor
+            .tool_schemas()
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert!(
+            !names.iter().any(|n| n == delegate::TOOL_NAME),
+            "delegate schema must be hidden at max depth: {names:?}"
+        );
+        let err = executor
+            .execute("delegate", r#"{"prompt":"p"}"#)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("maximum delegation depth"), "{err}");
+
+        match prev {
+            Some(v) => unsafe { std::env::set_var(delegate::DELEGATION_ENABLED_ENV, v) },
+            None => unsafe { std::env::remove_var(delegate::DELEGATION_ENABLED_ENV) },
+        }
+        match prev_depth {
+            Some(v) => unsafe { std::env::set_var(delegate::MAX_DELEGATION_DEPTH_ENV, v) },
+            None => unsafe { std::env::remove_var(delegate::MAX_DELEGATION_DEPTH_ENV) },
+        }
+    }
+
+    #[tokio::test]
+    async fn delegate_schema_advertised_only_when_configured() {
+        let _lock = crate::config::ENV_LOCK.lock().await;
+        let (ws, _guard) = temp_workspace();
+        let plain = CompositeExecutor::new(&ws, None).unwrap();
+        let plain_names: Vec<String> = plain
+            .tool_schemas()
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert!(!plain_names.iter().any(|n| n == delegate::TOOL_NAME));
+        assert!(!codemode::PROXY_TOOLS.contains(&delegate::TOOL_NAME));
+
+        let rec = Arc::new(RecordingDelegator::default());
+        let configured = plain.with_delegator(rec);
+        let schemas = configured.tool_schemas();
+        let schema = schemas
+            .iter()
+            .find(|s| s.name == delegate::TOOL_NAME)
+            .expect("delegate schema must be advertised when a delegator is installed");
+        assert_eq!(schema.parameters["required"], json!(["prompt"]));
+        assert_eq!(schema.parameters["additionalProperties"], json!(false));
+        assert_eq!(
+            schema.parameters["properties"]["role"]["enum"],
+            json!(["implementer", "tester"])
+        );
+        assert!(schema.parameters["properties"].get("timeout_ms").is_none());
+        assert_eq!(schemas.len(), 11);
+        assert!(!codemode::PROXY_TOOLS.contains(&delegate::TOOL_NAME));
+    }
+
+    #[tokio::test]
+    async fn delegate_dispatches_implementer_then_tester_with_distinct_sessions() {
+        let _lock = crate::config::ENV_LOCK.lock().await;
+        let (ws, _guard) = temp_workspace();
+        let rec = Arc::new(RecordingDelegator::default());
+        let executor = CompositeExecutor::new(&ws, None)
+            .unwrap()
+            .with_delegator(rec.clone());
+
+        let implementer = executor
+            .execute(
+                "delegate",
+                r#"{"prompt":"implement the change","role":"implementer"}"#,
+            )
+            .await
+            .expect("implementer delegate succeeds");
+        assert!(implementer.text.contains("task=task_fake_1"), "{}", implementer.text);
+        assert!(implementer.text.contains("role=implementer"), "{}", implementer.text);
+        assert!(implementer.text.contains("status=queued"), "{}", implementer.text);
+        assert!(
+            implementer.text.contains("session=castor_session_fake_1"),
+            "{}",
+            implementer.text
+        );
+        assert!(
+            implementer
+                .text
+                .contains("http://127.0.0.1:18021/task/task_fake_1/wait?timeout_s=3600"),
+            "{}",
+            implementer.text
+        );
+        assert!(implementer.text.contains("wait: "), "{}", implementer.text);
+
+        // Default role is implementer.
+        let defaulted = executor
+            .execute("delegate", r#"{"prompt":"default role"}"#)
+            .await
+            .expect("default-role delegate succeeds");
+        assert!(defaulted.text.contains("role=implementer"), "{}", defaulted.text);
+        {
+            let requests = rec.requests.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(
+                requests[0].role,
+                crate::task::registry::DelegateRole::Implementer
+            );
+            assert_eq!(
+                requests[1].role,
+                crate::task::registry::DelegateRole::Implementer
+            );
+        }
+
+        let tester = executor
+            .execute(
+                "delegate",
+                r#"{"prompt":"verify the change","role":"tester"}"#,
+            )
+            .await
+            .expect("tester delegate succeeds");
+        assert!(tester.text.contains("task=task_fake_3"), "{}", tester.text);
+        assert!(tester.text.contains("role=tester"), "{}", tester.text);
+        assert!(
+            tester.text.contains("session=castor_session_fake_3"),
+            "{}",
+            tester.text
+        );
+        assert_ne!(
+            implementer.text.lines().next(),
+            tester.text.lines().next(),
+            "implementer and tester children must be distinct tasks/sessions"
+        );
+    }
+
+    #[tokio::test]
+    async fn delegate_rejects_malformed_oversized_and_missing_delegator() {
+        let _lock = crate::config::ENV_LOCK.lock().await;
+        let (ws, _guard) = temp_workspace();
+        let plain = CompositeExecutor::new(&ws, None).unwrap();
+        let err = plain
+            .execute("delegate", r#"{"prompt":"x"}"#)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("not configured"), "{err}");
+
+        let rec = Arc::new(RecordingDelegator::default());
+        let executor = CompositeExecutor::new(&ws, None)
+            .unwrap()
+            .with_delegator(rec.clone());
+        for (args, needle) in [
+            (r#"{"role":"tester"}"#, "'prompt' is required"),
+            (r#"{"prompt":""}"#, "must not be empty"),
+            (r#"{"prompt":"p","role":"reviewer"}"#, "unsupported role"),
+            (r#"{"prompt":"p","bogus":1}"#, "unknown parameter"),
+            (r#"{"prompt":123}"#, "'prompt' must be a string"),
+            (r#"{"prompt":"p","cwd":""}"#, "'cwd' must not be empty"),
+            (r#"{"prompt":"p","session_id":""}"#, "'session_id' must not be empty"),
+        ] {
+            let err = executor.execute("delegate", args).await.unwrap_err();
+            assert!(
+                err.to_string().contains(needle),
+                "args {args} should fail with '{needle}', got: {err}"
+            );
+        }
+        let huge = json!({"prompt": "x".repeat(delegate::MAX_PROMPT_BYTES + 1)}).to_string();
+        let err = executor.execute("delegate", &huge).await.unwrap_err();
+        assert!(err.to_string().contains("too large"), "{err}");
+        assert!(
+            rec.requests.lock().unwrap().is_empty(),
+            "rejected calls must never reach the delegator"
+        );
+
+        let failing = Arc::new(RecordingDelegator {
+            requests: std::sync::Mutex::new(Vec::new()),
+            fail: Some("backend exploded".to_string()),
+        });
+        let failing_exec = CompositeExecutor::new(&ws, None)
+            .unwrap()
+            .with_delegator(failing);
+        let err = failing_exec
+            .execute("delegate", r#"{"prompt":"p"}"#)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("backend exploded"), "{err}");
     }
 }

@@ -7,7 +7,7 @@ Execute tools under one sandbox policy: filesystem, AST, shell
 
 ## Files owned
 
-`mod.rs`, `fs.rs`, `ast.rs`, `codemode.rs`, `graph.rs`,
+`mod.rs`, `fs.rs`, `ast.rs`, `codemode.rs`, `delegate.rs`, `graph.rs`,
 `web.rs`, `extensions.rs`; `shell/mod.rs`, `shell/process.rs`,
 `shell/jobs.rs`, `shell/readonly.rs`, `shell/scanner.rs`,
 `shell/tests.rs`; `sandbox/mod.rs`, `sandbox/path.rs`,

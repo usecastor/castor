@@ -268,6 +268,18 @@ mod tests {
                     "tools::codemode::MAX_RAN_CALLS_REPORTED" => {
                         crate::tools::codemode::MAX_RAN_CALLS_REPORTED as u64
                     }
+                    "tools::delegate::MAX_DELEGATION_DEPTH" => {
+                        crate::tools::delegate::MAX_DELEGATION_DEPTH as u64
+                    }
+                    "tools::delegate::MIN_DELEGATION_DEPTH" => {
+                        crate::tools::delegate::MIN_DELEGATION_DEPTH as u64
+                    }
+                    "tools::delegate::MAX_DELEGATION_DEPTH_CAP" => {
+                        crate::tools::delegate::MAX_DELEGATION_DEPTH_CAP as u64
+                    }
+                    "tools::delegate::MAX_SESSION_ID_BYTES" => {
+                        crate::tools::delegate::MAX_SESSION_ID_BYTES as u64
+                    }
                     "fs::MAX_SEARCH_LINE_CHARS" => crate::tools::fs::MAX_SEARCH_LINE_CHARS as u64,
                     #[cfg(feature = "mcp")]
                     "mcp::TIMEOUT_MS_MIN" => crate::mcp::TIMEOUT_MS_MIN,
