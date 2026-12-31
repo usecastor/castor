@@ -322,9 +322,8 @@ fn build_ruleset(workspace: &Path, cfg: &SandboxConfig) -> Result<RulesetCreated
 
     let ws = dunce::canonicalize(workspace)
         .map_err(|e| format!("canonicalize {}: {e}", workspace.display()))?;
-    let scratch = ws.join(".scratch").join("tmp");
-    std::fs::create_dir_all(&scratch)
-        .map_err(|e| format!("create scratch {}: {e}", scratch.display()))?;
+    let scratch = crate::scratch::safe_scratch_tmp_dir(&ws, true)
+        .ok_or_else(|| format!("unsafe scratch path {}", ws.join(".scratch").display()))?;
 
     let rw = |ruleset: RulesetCreated, path: &Path| -> Result<RulesetCreated, String> {
         let fd = PathFd::new(path).map_err(|e| format!("PathFd {}: {e}", path.display()))?;

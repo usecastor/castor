@@ -326,9 +326,11 @@ impl SandboxPolicy {
 
     /// The per-workspace temp dir tool and child processes write through
     /// (`<workspace>/.scratch/tmp`): the only sanctioned temp location, so a
-    /// child can never stage files in the shared system temp dir.
-    pub fn scratch_tmp_dir(&self) -> PathBuf {
-        self.workspace.join(".scratch").join("tmp")
+    /// child can never stage files in the shared system temp dir. `None` when
+    /// `.scratch` or `.scratch/tmp` is a symlink/reparse point or not a
+    /// directory (see [`crate::scratch::safe_scratch_tmp_dir`]).
+    pub fn scratch_tmp_dir(&self) -> Option<PathBuf> {
+        crate::scratch::safe_scratch_tmp_dir(&self.workspace, false)
     }
 
     /// The sandbox knobs this policy enforces.
@@ -368,7 +370,10 @@ impl SandboxPolicy {
     /// confinement grants the workspace-write capability SID on exactly
     /// these directories.
     pub fn child_write_roots(&self) -> Vec<PathBuf> {
-        let mut roots = vec![self.workspace.clone(), self.scratch_tmp_dir()];
+        let mut roots = vec![self.workspace.clone()];
+        if let Some(tmp) = self.scratch_tmp_dir() {
+            roots.push(tmp);
+        }
         for p in &self.cfg.extra_write_paths {
             let candidate = PathBuf::from(p);
             if candidate.exists() {

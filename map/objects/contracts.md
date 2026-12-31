@@ -53,8 +53,9 @@ docs and code.
 
 - [engine-profile.md](engine-profile.md) — contracts must discover
   profiles generically, never name one.
-- [tool-sandbox.md](tool-sandbox.md) — Local contracts pin the
-  read-only and sandbox behavior the tools enforce.
+- [tool-sandbox.md](tool-sandbox.md) - Local contracts pin the
+  `AccessClass::ReadOnly`, scheduler read-lane, and sandbox behavior the
+  tools enforce.
 - [job-registry.md](job-registry.md) — Local contracts pin the
   `<background-job-completed>` delivery shape.
 

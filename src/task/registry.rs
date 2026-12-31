@@ -131,17 +131,18 @@ pub struct TaskRecord {
     #[serde(alias = "completed_at", skip_serializing_if = "Option::is_none")]
     pub ended_at: Option<u64>,
     /// Pre-dispatch git baseline snapshot (`repo` flag + baseline untracked
-    /// set) captured when the task was dispatched. Persisted on the record so
-    /// ANY terminal reader — sync completion, `wait`, or `status` — renders
-    /// the Ground-Truth Receipt against the same baseline the worker used,
-    /// instead of the default (empty) baseline a reader without dispatch
-    /// context would otherwise fall back to.
+    /// set) captured when the task was dispatched. New records render from
+    /// the persisted `receipt`; this field is retained for legacy records
+    /// (written before `receipt` existed) so the shared terminal renderer can
+    /// recompute their Ground-Truth Receipt from the same baseline the worker
+    /// used instead of an empty default.
     #[cfg(feature = "mcp")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baseline: Option<crate::mcp::receipt::Baseline>,
     /// Rendered completion receipt sections persisted at terminal transition.
     /// `None` on active records and on legacy records written before the
-    /// field existed; terminal readers never recompute a receipt when absent.
+    /// field existed; legacy readers fall back to the documented baseline +
+    /// session-ledger recomputation (see `mcp::receipt::render_task_output`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receipt: Option<TaskReceipt>,
 }
@@ -727,7 +728,16 @@ impl TaskRegistry {
                 .transition(&id, TaskStatus::Failed, Some("orphaned worker died".into()))
                 .await
             {
-                Ok(_) => reaped += 1,
+                Ok(rec) => {
+                    crate::runner::events::append_final_event(
+                        &self.state,
+                        &rec.session_id,
+                        &rec.id,
+                        &rec.status.to_string(),
+                        rec.reason.as_deref().unwrap_or("orphaned worker died"),
+                    );
+                    reaped += 1;
+                }
                 Err(RegistryError::AlreadyTerminal { .. }) => {}
                 Err(e) => {
                     eprintln!("castor: orphan reap failed for {id}: {e}");
@@ -848,7 +858,16 @@ impl TaskRegistry {
                 continue;
             }
             match self.save_to_disk(&rec) {
-                Ok(()) => reaped += 1,
+                Ok(()) => {
+                    crate::runner::events::append_final_event(
+                        &self.state,
+                        &rec.session_id,
+                        &rec.id,
+                        &rec.status.to_string(),
+                        rec.reason.as_deref().unwrap_or(""),
+                    );
+                    reaped += 1;
+                }
                 Err(_) => eprintln!("castor: failed to persist reaped task {}", rec.id),
             }
         }
@@ -1270,6 +1289,14 @@ mod tests {
         let rec = reg.get(&id).await.unwrap();
         assert_eq!(rec.status, TaskStatus::Failed);
         assert_eq!(rec.reason.as_deref(), Some("orphaned worker died"));
+        let events = crate::runner::events::EventLogger::new(&state, "s").read_all();
+        let fin = events
+            .iter()
+            .find(|e| e["type"] == "final")
+            .unwrap_or_else(|| panic!("reaper must append a final event: {events:?}"));
+        assert_eq!(fin["taskId"], id);
+        assert_eq!(fin["status"], "failed");
+        assert_eq!(fin["reason"], "orphaned worker died");
 
         // Idempotent: a second pass reaps nothing.
         assert_eq!(reg.reap_orphans().await, 0);
@@ -1597,6 +1624,18 @@ mod tests {
             Some("worker never started / process terminated")
         );
         assert!(rb.ended_at.is_some());
+
+        // Both disk-reaper branches append taskId-bearing final events.
+        let ev_a = crate::runner::events::EventLogger::new(&state, "a").read_all();
+        assert!(ev_a.iter().any(|e| e["type"] == "final"
+            && e["taskId"] == a
+            && e["status"] == "failed"
+            && e["reason"] == "process terminated / system reboot"), "{ev_a:?}");
+        let ev_b = crate::runner::events::EventLogger::new(&state, "b").read_all();
+        assert!(ev_b.iter().any(|e| e["type"] == "final"
+            && e["taskId"] == b
+            && e["status"] == "cancelled"
+            && e["reason"] == "worker never started / process terminated"), "{ev_b:?}");
 
         let rc = reg.get(&c).await.unwrap();
         assert_eq!(rc.status, TaskStatus::Queued);

@@ -802,7 +802,9 @@ fn policy_global_temp_dir_is_not_a_write_root() {
     // `workspace_root()` is the policy's canonical (long-path) spelling; the
     // guard's `temp_dir()`-based path can be an 8.3 short path on Windows
     // (`C:\Users\RUNNER~1\...`), so compare against the canonical root.
-    let scratch = policy.scratch_tmp_dir();
+    let scratch = policy
+        .scratch_tmp_dir()
+        .expect("safe scratch tmp path resolves");
     assert!(
         scratch.starts_with(policy.workspace_root()),
         "scratch {} is not under canonical workspace root {}",
@@ -1041,7 +1043,9 @@ fn policy_scratch_tmp_dir_lives_under_the_workspace() {
     let _guard = crate::platform::TempDirGuard::new("castor_sandbox_policy_scratchtmp");
     let ws = _guard.path().to_path_buf();
     let policy = SandboxPolicy::for_workspace(&ws, None);
-    let scratch = policy.scratch_tmp_dir();
+    let scratch = policy
+        .scratch_tmp_dir()
+        .expect("safe scratch tmp path resolves");
     assert!(
         scratch.starts_with(policy.workspace_root()),
         "scratch tmp must live under the workspace root: {}",

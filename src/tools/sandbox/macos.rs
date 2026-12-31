@@ -38,10 +38,10 @@ fn sbpl_escape(path: &Path) -> String {
 /// `.scratch/tmp`, and every existing `extra_write_paths` entry — the same
 /// list the Windows capability-ACE grant and the Linux Landlock ruleset use.
 fn write_roots(workspace: &Path, cfg: &SandboxConfig) -> Vec<PathBuf> {
-    let mut roots = vec![
-        workspace.to_path_buf(),
-        workspace.join(".scratch").join("tmp"),
-    ];
+    let mut roots = vec![workspace.to_path_buf()];
+    if let Some(tmp) = crate::scratch::safe_scratch_tmp_dir(workspace, false) {
+        roots.push(tmp);
+    }
     for extra in &cfg.extra_write_paths {
         let p = PathBuf::from(extra);
         if p.is_dir() {

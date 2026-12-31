@@ -4,6 +4,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::scratch::is_link_or_reparse;
+
 /// Default tool-output spill threshold (16 KiB). The `read_file` tool keeps
 /// its output at or below `tools::fs::MAX_TOTAL_READ_BYTES` (12 KiB), so a
 /// read can never be the trigger for a middle-deleting spill.
@@ -48,12 +50,14 @@ pub fn spill_tool_output(
     let safe_id = sanitize(tool_call_id);
 
     // Single scratch root: the workspace's own `.scratch/`. There is no
-    // temp-dir fallback; without a workspace root the output stays inline.
+    // temp-dir fallback; without a workspace root - or when `.scratch` is a
+    // symlink/reparse point - the output stays inline and nothing is written.
     let Some(base) = workspace_root else {
         return (output.to_string(), None);
     };
-    let scratch_dir = base.join(".scratch");
-    let _ = fs::create_dir_all(&scratch_dir);
+    let Some(scratch_dir) = crate::scratch::safe_scratch_dir(base, true) else {
+        return (output.to_string(), None);
+    };
     let file_path = scratch_dir.join(format!("tool_out_{safe_scope}_{safe_id}.txt"));
 
     match fs::write(&file_path, output) {
@@ -96,22 +100,6 @@ const SCRATCH_TMP_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 /// (`tool_out_*` / `salvage_*`) directly under `<workspace>/.scratch`.
 const SCRATCH_ARTIFACT_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
-/// Whether metadata describes a symlink or (on Windows) a reparse point.
-/// Scratch pruning never follows these.
-fn is_link_or_reparse(meta: &fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if meta.file_attributes() & 0x0400 != 0 {
-            return true;
-        }
-    }
-    false
-}
-
 fn is_stale(meta: &fs::Metadata, max_age: Duration) -> bool {
     meta.modified()
         .ok()
@@ -148,15 +136,11 @@ fn prune_stale_tree(dir: &Path, max_age: Duration) {
 /// `salvage_*` artifacts older than 7d). Symlinks/reparse points are never
 /// followed and active files are left untouched.
 pub fn prepare_scratch(workspace: &Path) {
-    let scratch = workspace.join(".scratch");
-    if let Ok(meta) = fs::symlink_metadata(&scratch)
-        && (!meta.is_dir() || is_link_or_reparse(&meta))
-    {
+    // One safe resolver: never create or write through a linked/reparse
+    // `.scratch` (or prune through a linked `.scratch/tmp`).
+    let Some(scratch) = crate::scratch::safe_scratch_dir(workspace, true) else {
         return;
-    }
-    if fs::create_dir_all(&scratch).is_err() {
-        return;
-    }
+    };
     let gitignore = scratch.join(".gitignore");
     let gitignore_ok = fs::symlink_metadata(&gitignore)
         .map(|meta| !is_link_or_reparse(&meta))
@@ -164,11 +148,7 @@ pub fn prepare_scratch(workspace: &Path) {
     if gitignore_ok && !gitignore.exists() {
         let _ = fs::write(&gitignore, "*\n");
     }
-    let tmp = scratch.join("tmp");
-    if let Ok(meta) = fs::symlink_metadata(&tmp)
-        && meta.is_dir()
-        && !is_link_or_reparse(&meta)
-    {
+    if let Some(tmp) = crate::scratch::safe_scratch_tmp_dir(workspace, false) {
         prune_stale_tree(&tmp, SCRATCH_TMP_MAX_AGE);
     }
     if let Ok(entries) = fs::read_dir(&scratch) {
@@ -364,34 +344,6 @@ mod tests {
         file.set_modified(std::time::SystemTime::now() - age).unwrap();
     }
 
-    /// Create a directory symlink (or a Windows junction, which also carries
-    /// the reparse-point attribute). Returns false only when the platform
-    /// refuses to create any link.
-    fn create_dir_link(link: &Path, target: &Path) -> bool {
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(target, link).is_ok()
-        }
-        #[cfg(windows)]
-        {
-            if std::os::windows::fs::symlink_dir(target, link).is_ok() {
-                return true;
-            }
-            std::process::Command::new("cmd")
-                .args(["/C", "mklink", "/J"])
-                .arg(link)
-                .arg(target)
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false)
-        }
-        #[cfg(not(any(unix, windows)))]
-        {
-            let _ = (link, target);
-            false
-        }
-    }
-
     #[test]
     fn prepare_scratch_creates_self_ignoring_gitignore_and_is_idempotent() {
         let tmp = tempfile::tempdir().unwrap();
@@ -512,14 +464,20 @@ mod tests {
         fs::create_dir_all(&target).unwrap();
         let target_file = target.join("old.txt");
         fs::write(&target_file, "keep").unwrap();
-        if create_dir_link(&workspace.join(".scratch"), &target) {
-            prepare_scratch(&workspace);
-            assert!(
-                !target.join(".gitignore").exists(),
-                "must not write through a symlinked .scratch"
-            );
-            assert!(target_file.exists(), "must not prune through a symlinked .scratch");
-        }
+        crate::scratch::require_dir_link(&workspace.join(".scratch"), &target);
+        prepare_scratch(&workspace);
+        assert!(
+            !target.join(".gitignore").exists(),
+            "must not write through a symlinked .scratch"
+        );
+        assert!(
+            target_file.exists(),
+            "must not prune through a symlinked .scratch"
+        );
+        assert!(
+            !target.join("tmp").exists(),
+            "must not create tmp through a symlinked .scratch"
+        );
 
         // A link inside `.scratch/tmp` is skipped by prune_stale_tree: its
         // target's old file must survive and the link itself must remain.
@@ -532,18 +490,55 @@ mod tests {
         fs::write(&outside_old, "keep").unwrap();
         age_file(&outside_old, Duration::from_secs(2 * 24 * 60 * 60));
         let link = tmp_ws.join(".scratch").join("tmp").join("linked");
-        fs::create_dir_all(link.parent().unwrap()).unwrap();
-        if create_dir_link(&link, &outside) {
-            prepare_scratch(&tmp_ws);
-            assert!(
-                outside_old.exists(),
-                "pruning must never follow a symlink/reparse-point target"
-            );
-            assert!(
-                fs::symlink_metadata(&link).is_ok(),
-                "the link itself must not be removed by pruning"
-            );
-        }
+        crate::scratch::require_dir_link(&link, &outside);
+        prepare_scratch(&tmp_ws);
+        assert!(
+            outside_old.exists(),
+            "pruning must never follow a symlink/reparse-point target"
+        );
+        assert!(
+            fs::symlink_metadata(&link).is_ok(),
+            "the link itself must not be removed by pruning"
+        );
+
+        // A linked `.scratch/tmp` root is refused entirely: nothing is pruned
+        // through it.
+        let tmp_ws2 = tmp.path().join("workspace3");
+        fs::create_dir_all(tmp_ws2.join(".scratch")).unwrap();
+        let outside2 = tmp.path().join("outside_tmp2");
+        fs::create_dir_all(&outside2).unwrap();
+        let outside_old2 = outside2.join("old.txt");
+        fs::write(&outside_old2, "keep").unwrap();
+        age_file(&outside_old2, Duration::from_secs(2 * 24 * 60 * 60));
+        crate::scratch::require_dir_link(&tmp_ws2.join(".scratch").join("tmp"), &outside2);
+        prepare_scratch(&tmp_ws2);
+        assert!(
+            outside_old2.exists(),
+            "must not prune through a linked .scratch/tmp"
+        );
+    }
+
+    #[test]
+    fn spill_tool_output_refuses_linked_scratch_and_keeps_payload_inline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("ws");
+        let target = tmp.path().join("target");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        crate::scratch::require_dir_link(&workspace.join(".scratch"), &target);
+
+        let payload = "x".repeat(200);
+        let (out, spilled) =
+            spill_tool_output(&payload, "sess", "call_link", Some(&workspace), Some(100));
+        assert_eq!(
+            out, payload,
+            "spill must stay inline when .scratch is a symlink/reparse point"
+        );
+        assert!(spilled.is_none());
+        assert!(
+            fs::read_dir(&target).unwrap().next().is_none(),
+            "nothing may be written through a linked .scratch"
+        );
     }
 
     #[test]

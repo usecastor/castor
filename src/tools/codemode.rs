@@ -626,12 +626,14 @@ impl Worker {
         let bootstrap = BOOTSTRAP
             .replace("__PROXY_TOOLS__", &proxy_tools_py_set())
             .replace("__SANDBOX_POLICY__", &sandbox_policy_py(sandbox_root, cfg));
-        let scratch_tmp = crate::tools::sandbox::SandboxPolicy::workspace_only_with_config(
-            sandbox_root,
-            cfg,
-        )
-        .scratch_tmp_dir();
-        let _ = std::fs::create_dir_all(&scratch_tmp);
+        let scratch_tmp = crate::scratch::safe_scratch_tmp_dir(sandbox_root, true).ok_or_else(|| {
+            ToolError::Execute {
+                name: TOOL_NAME.to_string(),
+                message: crate::scratch::unsafe_scratch_message(
+                    &sandbox_root.join(".scratch").join("tmp"),
+                ),
+            }
+        })?;
         let child_env =
             crate::tools::sandbox::env::scrubbed_child_env(cfg, &scratch_tmp, std::env::vars_os());
         let candidates = if cfg!(windows) {
@@ -979,6 +981,39 @@ mod tests {
         exec.execute("execute", &args.to_string())
             .await
             .map(|o| o.text)
+    }
+
+    #[tokio::test]
+    async fn codemode_refuses_linked_scratch_components() {
+        for link_tmp in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let ws = tmp.path().join("ws");
+            let target = tmp.path().join("target");
+            std::fs::create_dir_all(&ws).unwrap();
+            if link_tmp {
+                std::fs::create_dir_all(ws.join(".scratch")).unwrap();
+            }
+            std::fs::create_dir_all(&target).unwrap();
+            let link = if link_tmp {
+                ws.join(".scratch").join("tmp")
+            } else {
+                ws.join(".scratch")
+            };
+            crate::scratch::require_dir_link(&link, &target);
+
+            let exec = CompositeExecutor::new(&ws, None).unwrap();
+            let err = run(&exec, "1 + 1")
+                .await
+                .expect_err("a linked scratch component must be refused");
+            assert!(
+                err.to_string().contains("refusing"),
+                "refusal must be explicit: {err}"
+            );
+            assert!(
+                std::fs::read_dir(&target).unwrap().next().is_none(),
+                "code mode must not create/write through a linked scratch component"
+            );
+        }
     }
 
     #[tokio::test]

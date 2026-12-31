@@ -739,12 +739,12 @@ pub async fn spawn_background(
     super::scanner::validate_with_context(cmd, &resolved, home, sandbox_cfg.level)
         .map_err(|e| io::Error::other(e.to_string()))?;
 
-    let scratch_tmp = crate::tools::sandbox::SandboxPolicy::workspace_only_with_config(
-        &resolved,
-        sandbox_cfg,
-    )
-    .scratch_tmp_dir();
-    let _ = std::fs::create_dir_all(&scratch_tmp);
+    let scratch_tmp = crate::scratch::safe_scratch_tmp_dir(&resolved, true).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            crate::scratch::unsafe_scratch_message(&resolved.join(".scratch").join("tmp")),
+        )
+    })?;
     let mut child_env = crate::tools::sandbox::env::scrubbed_child_env(
         sandbox_cfg,
         &scratch_tmp,
@@ -828,6 +828,47 @@ mod tests {
     fn temp_dir(name: &str) -> (std::path::PathBuf, crate::platform::TempDirGuard) {
         let guard = crate::platform::TempDirGuard::new(name);
         (guard.path().to_path_buf(), guard)
+    }
+
+    #[tokio::test]
+    async fn background_job_refuses_linked_scratch_components() {
+        for link_tmp in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let ws = tmp.path().join("ws");
+            let target = tmp.path().join("target");
+            std::fs::create_dir_all(&ws).unwrap();
+            if link_tmp {
+                std::fs::create_dir_all(ws.join(".scratch")).unwrap();
+            }
+            std::fs::create_dir_all(&target).unwrap();
+            let link = if link_tmp {
+                ws.join(".scratch").join("tmp")
+            } else {
+                ws.join(".scratch")
+            };
+            crate::scratch::require_dir_link(&link, &target);
+
+            let registry = BackgroundJobRegistry::new();
+            let err = match spawn_background(
+                &registry,
+                "echo must-not-run",
+                &ws,
+                &crate::config::SandboxConfig::default(),
+            )
+            .await
+            {
+                Ok(_) => panic!("a linked scratch component must be refused"),
+                Err(e) => e,
+            };
+            assert!(
+                err.to_string().contains("refusing"),
+                "refusal must be explicit: {err}"
+            );
+            assert!(
+                std::fs::read_dir(&target).unwrap().next().is_none(),
+                "background jobs must not create/write through a linked scratch component"
+            );
+        }
     }
 
     #[tokio::test]

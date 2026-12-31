@@ -680,10 +680,7 @@ fn ledger_summary(
         | task::registry::TaskStatus::CompletedWithSalvage => 0,
         _ => 1,
     };
-    let output = match &rec.output {
-        Some(o) if !o.is_empty() => o.clone(),
-        _ => final_text,
-    };
+    let output = crate::mcp::receipt::render_cli_output(rec, &final_text);
     let error = match &rec.status {
         task::registry::TaskStatus::Completed
         | task::registry::TaskStatus::CompletedWithSalvage => rec.reason.clone(),
@@ -2709,6 +2706,105 @@ mod tests {
             )["error"],
             serde_json::json!("connection refused")
         );
+    }
+
+    #[test]
+    #[cfg(feature = "mcp")]
+    fn ledger_summary_sanitizes_all_terminal_statuses_and_uses_receipt() {
+        let (state_dir, _guard) = clean_tmp_dir();
+        let state = state::StateDir::new(&state_dir);
+        let logger = runner::events::EventLogger::new(&state, "sess_san");
+        logger
+            .append(serde_json::json!({
+                "type": "final",
+                "status": "completed",
+                "final_text": "ledger <thinking>secret</thinking> tail"
+            }))
+            .unwrap();
+        let base = task::registry::TaskRecord {
+            id: "t_san".into(),
+            status: task::registry::TaskStatus::Completed,
+            reason: None,
+            output: Some(
+                "visible report\n<thinking>secret plans</thinking>\nstill visible".into(),
+            ),
+            prompt: "p".into(),
+            cwd: ".".into(),
+            session_id: "sess_san".into(),
+            pid: None,
+            pid_scope: None,
+            heartbeat: 0,
+            last_prompt_tokens: None,
+            queue_reason: None,
+            created_at: 0,
+            started_at: None,
+            ended_at: None,
+            #[cfg(feature = "mcp")]
+            baseline: None,
+            receipt: None,
+        };
+        for status in [
+            task::registry::TaskStatus::Completed,
+            task::registry::TaskStatus::CompletedWithSalvage,
+            task::registry::TaskStatus::Failed,
+            task::registry::TaskStatus::RejectedDecomposition,
+            task::registry::TaskStatus::Cancelled,
+        ] {
+            let rec = task::registry::TaskRecord {
+                status,
+                ..base.clone()
+            };
+            let summary = ledger_summary(&logger, &rec, "sess_san", "t_san", 1, None, None);
+            let output = summary["output"].as_str().expect("output present");
+            assert!(output.contains("visible report"), "{output}");
+            assert!(output.contains("still visible"), "{output}");
+            assert!(!output.contains("secret"), "must sanitize {status}: {output}");
+            assert!(!output.contains("<thinking>"), "{output}");
+        }
+        // A persisted receipt renders through the same shared formatter.
+        let with_receipt = task::registry::TaskRecord {
+            receipt: Some(task::registry::TaskReceipt {
+                diff: "## Workspace Diff\ncli diff".into(),
+                commands: String::new(),
+            }),
+            ..base.clone()
+        };
+        let summary = ledger_summary(
+            &logger,
+            &with_receipt,
+            "sess_san",
+            "t_san",
+            1,
+            None,
+            None,
+        );
+        assert!(
+            summary["output"]
+                .as_str()
+                .unwrap()
+                .contains("## Workspace Diff\ncli diff"),
+            "{summary}"
+        );
+        // No record output falls back to the ledger final text and is still
+        // sanitized for non-completed statuses.
+        let cancelled_no_output = task::registry::TaskRecord {
+            status: task::registry::TaskStatus::Cancelled,
+            output: None,
+            ..base
+        };
+        let summary = ledger_summary(
+            &logger,
+            &cancelled_no_output,
+            "sess_san",
+            "t_san",
+            1,
+            None,
+            None,
+        );
+        let output = summary["output"].as_str().expect("ledger fallback present");
+        assert!(output.contains("ledger"), "{output}");
+        assert!(output.contains("tail"), "{output}");
+        assert!(!output.contains("secret"), "{output}");
     }
 
     static CLEAN_TMP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);

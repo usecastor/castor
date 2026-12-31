@@ -1039,31 +1039,28 @@ fn kill_task_tree_if_local(pid: Option<u32>, scope: Option<&str>) {
 
 /// Close a cancelled task's session ledger with a terminal `final` tombstone
 /// so Trace UI and `castor stats` never see a cancelled session left open.
-/// Idempotent by construction: the tombstone is appended only when the
-/// session's ledger does not already end with a `final` event, so a worker
-/// that wrote its own terminal event first is never overwritten.
+///
+/// Creates the ledger when none exists. Idempotent per task: the tombstone is
+/// appended unless the ledger already ends with a `final` event carrying this
+/// exact `taskId` (a reused session may end with another task's `final`, which
+/// must not be mistaken for this task's terminal event).
 pub(crate) fn append_cancelled_tombstone(state: &StateDir, task_id: &str, session_id: &str) {
     let session_dir = state.sessions().join(session_id);
-    let Some(raw) = events::read_session_ledger(&session_dir) else {
-        return;
-    };
-    let last_final = raw
-        .lines()
-        .rev()
-        .filter(|line| !line.trim().is_empty())
-        .find_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .filter(|ev| ev.get("type").and_then(|t| t.as_str()) == Some("final"))
-        .is_some();
-    if last_final {
-        return;
+    if let Some(raw) = events::read_session_ledger(&session_dir) {
+        let ends_with_own_final = raw
+            .lines()
+            .rev()
+            .filter(|line| !line.trim().is_empty())
+            .find_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .is_some_and(|ev| {
+                ev.get("type").and_then(|t| t.as_str()) == Some("final")
+                    && ev.get("taskId").and_then(|t| t.as_str()) == Some(task_id)
+            });
+        if ends_with_own_final {
+            return;
+        }
     }
-    let logger = events::EventLogger::new(state, session_id);
-    let _ = logger.append(serde_json::json!({
-        "type": "final",
-        "status": "cancelled",
-        "taskId": task_id,
-        "reason": "Cancelled by request",
-    }));
+    events::append_final_event(state, session_id, task_id, "cancelled", "Cancelled by request");
 }
 
 impl ServerHandler for CastorMcpServer {
@@ -1210,17 +1207,10 @@ async fn status_text_with_slots(
     use crate::task::registry::TaskStatus;
     match rec.status {
         TaskStatus::Completed | TaskStatus::CompletedWithSalvage => {
-            // Prefer the worker's full final report (`output`) over the short
-            // reason line so a >sync-window task never truncates its answer.
-            let body = rec
-                .output
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| rec.reason.as_deref().unwrap_or("Task completed."));
-            // Single receipt-rendering path: the receipt persisted on the
-            // record at completion (never recomputed from the live workspace
-            // or ledger), matching the worker's completion receipt.
-            let text = receipt::format_record_receipt(rec, body);
+            // Single shared renderer used by worker/wait/batch: persisted
+            // receipts render verbatim (no fabricated "Task completed." when
+            // output is absent); legacy records recompute baseline/commands.
+            let text = receipt::render_task_output(state, rec).unwrap_or_default();
             let mut out = format!("{header}\n{text}");
             if let Some(slots) = slots {
                 out.push_str(&format!("\n{slots}"));
@@ -1229,13 +1219,11 @@ async fn status_text_with_slots(
         }
         TaskStatus::Failed | TaskStatus::RejectedDecomposition => {
             let mut out = format!("{header}\nReason: {}", rec.reason.as_deref().unwrap_or("Unknown failure."));
-            if let Some(output) = rec
-                .output
-                .as_deref()
+            if let Some(output) = receipt::render_task_output(state, rec)
                 .filter(|s| !s.trim().is_empty())
             {
                 out.push_str("\n\n");
-                out.push_str(&receipt::format_record_receipt(rec, output));
+                out.push_str(&output);
             }
             if let Some(slots) = slots {
                 out.push_str(&format!("\n{slots}"));
@@ -1244,6 +1232,15 @@ async fn status_text_with_slots(
         }
         TaskStatus::Cancelled => {
             let mut out = header.to_string();
+            if let Some(reason) = rec.reason.as_deref().filter(|r| !r.is_empty()) {
+                out.push_str(&format!("\nReason: {reason}"));
+            }
+            if let Some(output) = receipt::render_task_output(state, rec)
+                .filter(|s| !s.trim().is_empty())
+            {
+                out.push_str("\n\n");
+                out.push_str(&output);
+            }
             if let Some(slots) = slots {
                 out.push_str(&format!("\n{slots}"));
             }
@@ -1462,7 +1459,11 @@ mod tests {
         use crate::task::registry::TaskStatus;
         let dir = tempfile::tempdir().unwrap();
         let state = crate::state::StateDir::new(dir.path());
-        for status in [TaskStatus::Failed, TaskStatus::RejectedDecomposition] {
+        for status in [
+            TaskStatus::Failed,
+            TaskStatus::RejectedDecomposition,
+            TaskStatus::Cancelled,
+        ] {
             let rec = crate::task::registry::TaskRecord {
                 id: "task_sanitize".into(),
                 status,
@@ -2375,25 +2376,52 @@ mod tests {
             "repeat cancel must not duplicate: {finals:?}"
         );
 
-        // A session whose worker already wrote its own `final` keeps it.
+        // A session whose worker already wrote its own `final` for THIS task
+        // keeps it untouched.
         let logger2 = events::EventLogger::new(&state, "sess_done");
         logger2
-            .append(json!({"type": "final", "status": "completed"}))
+            .append(json!({"type": "final", "status": "completed", "taskId": "task_done"}))
             .unwrap();
         append_cancelled_tombstone(&state, "task_done", "sess_done");
         let events2 = logger2.read_all();
         assert_eq!(events2.len(), 1, "existing final must survive: {events2:?}");
         assert_eq!(events2[0]["status"], "completed");
 
-        // A session with no ledger at all is skipped without error.
-        append_cancelled_tombstone(&state, "task_ghost", "sess_ghost");
-        assert!(
-            !state
-                .sessions()
-                .join("sess_ghost")
-                .join("events.jsonl")
-                .exists()
+        // A reused session whose trailing `final` belongs to ANOTHER task must
+        // not be treated as this cancelled task's final: append one with this
+        // task's taskId.
+        let logger3 = events::EventLogger::new(&state, "sess_reused");
+        logger3
+            .append(json!({"type": "final", "status": "completed", "taskId": "task_other"}))
+            .unwrap();
+        append_cancelled_tombstone(&state, "task_reused", "sess_reused");
+        let events3 = logger3.read_all();
+        let finals3: Vec<_> = events3.iter().filter(|e| e["type"] == "final").collect();
+        assert_eq!(
+            finals3.len(),
+            2,
+            "reused session must get a final for the cancelled task: {events3:?}"
         );
+        assert_eq!(finals3[1]["status"], "cancelled");
+        assert_eq!(finals3[1]["taskId"], "task_reused");
+        // Repeat for the same task is now a no-op.
+        append_cancelled_tombstone(&state, "task_reused", "sess_reused");
+        assert_eq!(
+            logger3
+                .read_all()
+                .iter()
+                .filter(|e| e["type"] == "final")
+                .count(),
+            2
+        );
+
+        // A session with no ledger gets one created with the cancelled final.
+        append_cancelled_tombstone(&state, "task_ghost", "sess_ghost");
+        let ghost = events::EventLogger::new(&state, "sess_ghost").read_all();
+        assert_eq!(ghost.len(), 1, "tombstone must create the ledger: {ghost:?}");
+        assert_eq!(ghost[0]["type"], "final");
+        assert_eq!(ghost[0]["status"], "cancelled");
+        assert_eq!(ghost[0]["taskId"], "task_ghost");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

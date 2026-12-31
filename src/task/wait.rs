@@ -386,46 +386,17 @@ fn normalize_post_ids(raw: Option<Vec<String>>) -> Result<Vec<String>, String> {
     dedup_wait_ids(ids)
 }
 
-/// Render a task's output through the shared completion receipt. Completed
-/// statuses use the receipt sections persisted at terminal transition; failed
-/// and rejected statuses run through the same completion sanitizer (stripping
-/// reasoning spill), using a persisted receipt when present. Historical records
-/// are never recomputed from the mutable workspace or session ledger.
-fn receipt_output(rec: &TaskRecord, output: &str) -> String {
-    #[cfg(feature = "mcp")]
-    {
-        match rec.status {
-            TaskStatus::Completed | TaskStatus::CompletedWithSalvage => {
-                crate::mcp::receipt::format_record_receipt(rec, output)
-            }
-            TaskStatus::Failed | TaskStatus::RejectedDecomposition => {
-                if rec.receipt.is_some() {
-                    crate::mcp::receipt::format_record_receipt(rec, output)
-                } else {
-                    crate::mcp::receipt::sanitize_final_text(output)
-                }
-            }
-            _ => output.to_string(),
-        }
-    }
-    #[cfg(not(feature = "mcp"))]
-    {
-        let _ = rec;
-        output.to_string()
-    }
-}
-
 /// Concise receipt for one completed (terminal) task in a batch response:
 /// only the fields a caller needs to render a receipt, never the prompt.
-fn completed_receipt(rec: &TaskRecord) -> serde_json::Value {
+pub(crate) fn completed_receipt(state: &crate::state::StateDir, rec: &TaskRecord) -> serde_json::Value {
     let mut body = json!({
         "id": rec.id,
         "session_id": rec.session_id,
         "status": rec.status,
         "elapsed_s": elapsed_seconds(rec, now_ms()),
     });
-    if let Some(output) = &rec.output {
-        body["output"] = json!(receipt_output(rec, output));
+    if let Some(output) = crate::mcp::receipt::render_task_output(state, rec) {
+        body["output"] = json!(output);
     }
     if let Some(reason) = &rec.reason {
         body["error"] = json!(reason);
@@ -437,6 +408,7 @@ fn completed_receipt(rec: &TaskRecord) -> serde_json::Value {
 /// input order; `pending` carries non-terminal ids in input order.
 /// `next_wait_url` is set only for `mode=any` with a non-empty `pending`.
 fn batch_body(
+    state: &crate::state::StateDir,
     mode: WaitMode,
     completed: Vec<TaskRecord>,
     pending: Vec<String>,
@@ -456,7 +428,7 @@ fn batch_body(
         "mode": mode.as_str(),
         "completed": completed
             .iter()
-            .map(completed_receipt)
+            .map(|rec| completed_receipt(state, rec))
             .collect::<Vec<_>>(),
         "pending": pending,
         "slots_free": slots_free,
@@ -696,6 +668,7 @@ async fn batch_wait(
             break (
                 StatusCode::OK,
                 batch_body(
+                    &server.inner.state,
                     mode,
                     completed,
                     pending,
@@ -712,6 +685,7 @@ async fn batch_wait(
             break (
                 StatusCode::OK,
                 batch_body(
+                    &server.inner.state,
                     mode,
                     completed,
                     pending,
@@ -751,10 +725,10 @@ async fn wait_handler(
     // does not wait out the 30 s background reaper tick.
     if let Some(rec) = reg.get(&id).await {
         if rec.status.is_terminal() {
-            return task_response_with_slots(&rec, slots_free(&server.inner.state)).into_response();
+            return task_response_with_slots(&server.inner.state, &rec, slots_free(&server.inner.state)).into_response();
         }
         if let Some(rec) = reconcile_dead_worker(reg, &id).await {
-            return task_response_with_slots(&rec, slots_free(&server.inner.state)).into_response();
+            return task_response_with_slots(&server.inner.state, &rec, slots_free(&server.inner.state)).into_response();
         }
     } else {
         // Not in memory: check disk.
@@ -766,11 +740,11 @@ async fn wait_handler(
         .await;
         match disk {
             Ok(DiskRead::Ok(rec)) if rec.status.is_terminal() => {
-                return task_response_with_slots(&rec, slots_free(&server.inner.state)).into_response();
+                return task_response_with_slots(&server.inner.state, &rec, slots_free(&server.inner.state)).into_response();
             }
             Ok(DiskRead::Ok(_)) => {
                 if let Some(rec) = reconcile_dead_worker(reg, &id).await {
-                    return task_response_with_slots(&rec, slots_free(&server.inner.state)).into_response();
+                    return task_response_with_slots(&server.inner.state, &rec, slots_free(&server.inner.state)).into_response();
                 }
             }
             Ok(DiskRead::NotFound) => {
@@ -807,7 +781,7 @@ async fn wait_handler(
     if let Some(rec) = reg.get(&id).await
         && rec.status.is_terminal()
     {
-        return task_response_with_slots(&rec, slots_free(&server.inner.state)).into_response();
+        return task_response_with_slots(&server.inner.state, &rec, slots_free(&server.inner.state)).into_response();
     }
     // Also check disk (cross-instance), off the async worker threads.
     let reg = reg.clone();
@@ -816,7 +790,7 @@ async fn wait_handler(
         tokio::task::spawn_blocking(move || reg.read_disk(&id_for_disk)).await
         && rec.status.is_terminal()
     {
-        return task_response_with_slots(&rec, slots_free(&server.inner.state)).into_response();
+        return task_response_with_slots(&server.inner.state, &rec, slots_free(&server.inner.state)).into_response();
     }
 
     // Timed out.
@@ -867,7 +841,16 @@ async fn reconcile_dead_worker(reg: &TaskRegistry, id: &str) -> Option<TaskRecor
         .transition(id, TaskStatus::Failed, Some("orphaned worker died".into()))
         .await
     {
-        Ok(rec) => Some(rec),
+        Ok(rec) => {
+            crate::runner::events::append_final_event(
+                reg.state_dir(),
+                &rec.session_id,
+                &rec.id,
+                &rec.status.to_string(),
+                rec.reason.as_deref().unwrap_or("orphaned worker died"),
+            );
+            Some(rec)
+        }
         // Lost the race (worker reached a terminal state first, or another
         // reconciler won): serve whatever the record now says.
         Err(_) => match reg.read_disk(id) {
@@ -935,12 +918,12 @@ async fn status_handler(
     // Memory first.
     if let Some(rec) = reg.get(&id).await {
         if rec.status.is_terminal() {
-            return task_response(&rec).into_response();
+            return task_response(&server.inner.state, &rec).into_response();
         }
         if let Some(rec) = reconcile_dead_worker(reg, &id).await {
-            return task_response(&rec).into_response();
+            return task_response(&server.inner.state, &rec).into_response();
         }
-        return task_response(&rec).into_response();
+        return task_response(&server.inner.state, &rec).into_response();
     }
 
     // Disk fallback (off the async worker threads).
@@ -953,12 +936,12 @@ async fn status_handler(
     match disk {
         Ok(DiskRead::Ok(rec)) => {
             if rec.status.is_terminal() {
-                return task_response(&rec).into_response();
+                return task_response(&server.inner.state, &rec).into_response();
             }
             if let Some(rec) = reconcile_dead_worker(reg, &id).await {
-                return task_response(&rec).into_response();
+                return task_response(&server.inner.state, &rec).into_response();
             }
-            task_response(&rec).into_response()
+            task_response(&server.inner.state, &rec).into_response()
         }
         Ok(DiskRead::NotFound) => (
             StatusCode::NOT_FOUND,
@@ -1080,7 +1063,7 @@ async fn cancel_all_handler(
 /// `reason` and `output` appear only when set, so a completed record carries
 /// its full report exactly once (`output`) and never duplicates it as
 /// `reason`.
-fn task_body(rec: &TaskRecord) -> serde_json::Value {
+pub(crate) fn task_body(state: &crate::state::StateDir, rec: &TaskRecord) -> serde_json::Value {
     let now = now_ms();
     let elapsed_s = elapsed_seconds(rec, now);
     let mut body = json!({
@@ -1097,20 +1080,27 @@ fn task_body(rec: &TaskRecord) -> serde_json::Value {
     if let Some(reason) = &rec.reason {
         body["reason"] = json!(reason);
     }
-    if let Some(output) = &rec.output {
-        body["output"] = json!(receipt_output(rec, output));
+    if let Some(output) = crate::mcp::receipt::render_task_output(state, rec) {
+        body["output"] = json!(output);
     }
     body
 }
 
-fn task_response(rec: &TaskRecord) -> (StatusCode, String) {
-    (StatusCode::OK, task_body(rec).to_string())
+fn task_response(
+    state: &crate::state::StateDir,
+    rec: &TaskRecord,
+) -> (StatusCode, String) {
+    (StatusCode::OK, task_body(state, rec).to_string())
 }
 
 /// `task_response` plus the current `slots_free` count, for the single
 /// `/task/{id}/wait` long-poll (the status endpoint keeps the bare shape).
-fn task_response_with_slots(rec: &TaskRecord, slots_free: usize) -> (StatusCode, String) {
-    let mut body = task_body(rec);
+fn task_response_with_slots(
+    state: &crate::state::StateDir,
+    rec: &TaskRecord,
+    slots_free: usize,
+) -> (StatusCode, String) {
+    let mut body = task_body(state, rec);
     body["slots_free"] = json!(slots_free);
     (StatusCode::OK, body.to_string())
 }
@@ -1545,7 +1535,7 @@ pub async fn run_wait_cli(
     // Fast-path: check if task is already terminal on disk.
     match reg.read_disk(task_id) {
         DiskRead::Ok(rec) if rec.status.is_terminal() => {
-            let (_, body) = task_response_with_slots(&rec, slots_free(state));
+            let (_, body) = task_response_with_slots(state, &rec, slots_free(state));
             return Ok(body);
         }
         DiskRead::Corrupt(msg) => {
@@ -1612,7 +1602,7 @@ pub async fn run_wait_cli(
     loop {
         match reg.read_disk(task_id) {
             DiskRead::Ok(rec) if rec.status.is_terminal() => {
-                let (_, body) = task_response_with_slots(&rec, slots_free(state));
+                let (_, body) = task_response_with_slots(state, &rec, slots_free(state));
                 return Ok(body);
             }
             DiskRead::Ok(_) => {
@@ -1620,7 +1610,7 @@ pub async fn run_wait_cli(
                 // one transition): the CLI never waits out the background
                 // reaper tick for a task whose worker is already dead.
                 if let Some(rec) = reconcile_dead_worker(&reg, task_id).await {
-                    let (_, body) = task_response_with_slots(&rec, slots_free(state));
+                    let (_, body) = task_response_with_slots(state, &rec, slots_free(state));
                     return Ok(body);
                 }
             }
@@ -1682,6 +1672,7 @@ pub async fn run_wait_cli_multi(
             || matches!(mode, WaitMode::Any) && !completed.is_empty()
         {
             return Ok(batch_body(
+                state,
                 mode,
                 completed,
                 pending,
@@ -1745,6 +1736,7 @@ pub async fn run_wait_cli_multi(
                 || matches!(mode, WaitMode::Any) && !completed.is_empty()
             {
                 return Ok(batch_body(
+                    state,
                     mode,
                     completed,
                     pending,
@@ -1765,6 +1757,7 @@ pub async fn run_wait_cli_multi(
                 }
             }
             return Ok(batch_body(
+                state,
                 mode,
                 completed,
                 pending,
@@ -1864,6 +1857,7 @@ mod tests {
     /// a completed record's `output` survives into the JSON body verbatim.
     #[test]
     fn task_response_carries_full_output() {
+        let (state, _guard) = tmp_state();
         let rec = crate::task::registry::TaskRecord {
             id: "t1".into(),
             status: crate::task::registry::TaskStatus::Completed,
@@ -1883,7 +1877,7 @@ mod tests {
             baseline: None,
             receipt: None,
         };
-        let (_, body) = task_response(&rec);
+        let (_, body) = task_response(&state, &rec);
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(
             v["output"],
@@ -1899,6 +1893,7 @@ mod tests {
     /// wire shape never carries null-valued `reason`/`output` keys.
     #[test]
     fn task_response_omits_null_output_and_keeps_reason_on_failure() {
+        let (state, _guard) = tmp_state();
         let rec = crate::task::registry::TaskRecord {
             id: "t2".into(),
             status: crate::task::registry::TaskStatus::Failed,
@@ -1918,7 +1913,7 @@ mod tests {
             baseline: None,
             receipt: None,
         };
-        let (_, body) = task_response(&rec);
+        let (_, body) = task_response(&state, &rec);
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["reason"], serde_json::json!("engine error"));
         assert!(
@@ -1932,9 +1927,11 @@ mod tests {
     /// preserved.
     #[test]
     fn task_response_sanitizes_failed_and_rejected_output() {
+        let (state, _guard) = tmp_state();
         for status in [
             crate::task::registry::TaskStatus::Failed,
             crate::task::registry::TaskStatus::RejectedDecomposition,
+            crate::task::registry::TaskStatus::Cancelled,
         ] {
             let rec = crate::task::registry::TaskRecord {
                 id: "t_sanitize".into(),
@@ -1959,7 +1956,7 @@ mod tests {
                 baseline: None,
                 receipt: None,
             };
-            let (_, body) = task_response(&rec);
+            let (_, body) = task_response(&state, &rec);
             let v: serde_json::Value = serde_json::from_str(&body).unwrap();
             let out = v["output"].as_str().expect("output preserved");
             assert!(out.contains("visible report"), "{body}");
@@ -1968,7 +1965,7 @@ mod tests {
             assert!(!out.contains("hidden"), "{body}");
             assert!(!out.contains("<thinking>"), "{body}");
             // The batch receipt uses the same sanitizer path.
-            let batch = completed_receipt(&rec);
+            let batch = completed_receipt(&state, &rec);
             let batch_out = batch["output"].as_str().expect("batch output preserved");
             assert!(batch_out.contains("visible report"), "{batch}");
             assert!(!batch_out.contains("secret plans"), "{batch}");
@@ -1983,6 +1980,7 @@ mod tests {
     fn wait_and_batch_use_persisted_receipt_without_recompute() {
         use crate::task::registry::{TaskReceipt, TaskStatus};
         let tmp = tempfile::tempdir().unwrap();
+        let (state, _guard) = tmp_state();
         let rec = crate::task::registry::TaskRecord {
             id: "t_receipt".into(),
             status: TaskStatus::Completed,
@@ -2008,14 +2006,14 @@ mod tests {
         let expected = crate::mcp::receipt::format_record_receipt(&rec, "final answer");
         assert!(expected.contains("original diff"));
         assert!(expected.contains("cargo test"));
-        let (_, body) = task_response(&rec);
+        let (_, body) = task_response(&state, &rec);
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["output"], serde_json::json!(expected));
-        let batch = completed_receipt(&rec);
+        let batch = completed_receipt(&state, &rec);
         assert_eq!(batch["output"], serde_json::json!(expected));
 
         std::fs::write(tmp.path().join("later.txt"), "later change").unwrap();
-        let (_, body2) = task_response(&rec);
+        let (_, body2) = task_response(&state, &rec);
         let v2: serde_json::Value = serde_json::from_str(&body2).unwrap();
         assert_eq!(v2["output"], serde_json::json!(expected));
     }
@@ -3161,6 +3159,15 @@ mod tests {
         assert_eq!(
             v["status"], "failed",
             "wait must reconcile a dead-pid record immediately: {body}"
+        );
+        let events =
+            crate::runner::events::EventLogger::new(&state, "sdw").read_all();
+        assert!(
+            events.iter().any(|e| e["type"] == "final"
+                && e["taskId"] == id_dead
+                && e["status"] == "failed"
+                && e["reason"] == "orphaned worker died"),
+            "wait reconciliation must append a taskId final event: {events:?}"
         );
     }
 

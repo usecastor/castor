@@ -22,6 +22,7 @@ pub mod engine;
 pub mod mcp;
 pub mod platform;
 pub mod runner;
+pub mod scratch;
 pub mod skills;
 pub mod state;
 pub mod task;

@@ -367,6 +367,30 @@ impl EventLogger {
     }
 }
 
+/// Build a terminal `final` event carrying the dispatching task id.
+pub fn final_event(task_id: &str, status: &str, reason: &str) -> Value {
+    json!({
+        "type": "final",
+        "taskId": task_id,
+        "status": status,
+        "reason": reason,
+    })
+}
+
+/// Best-effort append of a `taskId`-bearing `final` event for `task_id` in
+/// `session_id`'s ledger. Used by reaper/reconciliation terminal transitions
+/// and cancellation tombstones.
+pub fn append_final_event(
+    state: &StateDir,
+    session_id: &str,
+    task_id: &str,
+    status: &str,
+    reason: &str,
+) {
+    let logger = EventLogger::new(state, session_id);
+    let _ = logger.append(final_event(task_id, status, reason));
+}
+
 /// Current time as a standards-compliant ISO-8601 / RFC-3339 UTC string
 /// (`YYYY-MM-DDTHH:MM:SS.mmmZ`), reusing the crate's single civil-date
 /// formatter (see [`crate::telemetry::iso_from_ms`]).

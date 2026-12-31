@@ -539,12 +539,7 @@ impl Drop for TerminalTransitionGuard {
 
 /// Build a `final` ledger event carrying the dispatching task id.
 fn final_event(task_id: &str, status: &str, reason: &str) -> serde_json::Value {
-    json!({
-        "type": "final",
-        "taskId": task_id,
-        "status": status,
-        "reason": reason,
-    })
+    crate::runner::events::final_event(task_id, status, reason)
 }
 
 /// Transition a non-terminal task to `failed` and append a `taskId`-bearing
@@ -1395,13 +1390,14 @@ pub async fn run_job_with_engine_core(
             let terminal_status = if session_res.status == "completed" {
                 TaskStatus::Completed
             } else if session_res.status == "reasoning_budget_exhausted" {
-                let ws_salvage_path = workspace_root
-                    .join(".scratch")
-                    .join(format!("salvage_{}.md", spec.session_id));
-                let has_salvage = ws_salvage_path.exists()
-                    && std::fs::metadata(&ws_salvage_path)
-                        .map(|m| m.len() > 0)
-                        .unwrap_or(false);
+                let ws_salvage_path = crate::scratch::safe_scratch_dir(&workspace_root, false)
+                    .map(|scratch| scratch.join(format!("salvage_{}.md", spec.session_id)));
+                let has_salvage = ws_salvage_path.is_some_and(|p| {
+                    p.exists()
+                        && std::fs::metadata(&p)
+                            .map(|m| m.len() > 0)
+                            .unwrap_or(false)
+                });
                 if has_salvage {
                     TaskStatus::CompletedWithSalvage
                 } else {
@@ -1439,11 +1435,6 @@ pub async fn run_job_with_engine_core(
                 .await
                 .unwrap_or_default()
             };
-            let receipt_text = receipt::format_completion(
-                &session_res.final_text,
-                &task_receipt.diff,
-                &task_receipt.commands,
-            );
             // Persist the worker's full final report alongside the short
             // reason line and the rendered receipt sections: async
             // `wait`/`status` readers get the complete response even when the
@@ -1453,7 +1444,8 @@ pub async fn run_job_with_engine_core(
             } else {
                 Some(session_res.final_text.clone())
             };
-            let _ = registry
+            let fallback_receipt = task_receipt.clone();
+            let receipt_text = match registry
                 .transition_with_output_and_receipt(
                     &spec.task_id,
                     terminal_status,
@@ -1461,7 +1453,15 @@ pub async fn run_job_with_engine_core(
                     output,
                     Some(task_receipt),
                 )
-                .await;
+                .await
+            {
+                Ok(rec) => receipt::render_task_output(state, &rec).unwrap_or_default(),
+                Err(_) => receipt::format_completion(
+                    &session_res.final_text,
+                    &fallback_receipt.diff,
+                    &fallback_receipt.commands,
+                ),
+            };
             // AIMD completion hook: clean completions may additively
             // increase `cwnd` when KV pressure is low (cached ratio is not
             // available at this layer, so only pressure-driven decrease
@@ -1857,6 +1857,153 @@ mod tests {
         std::fs::write(workspace.path().join("later.txt"), "later file\n").unwrap();
         assert_eq!(receipt::format_record_receipt(&rec, output), res);
         assert!(!res.contains("later file"));
+    }
+
+    /// Worker, status, single wait, and batch render byte-identical output for
+    /// completed records with and without final text - an empty final text is
+    /// never replaced with a fabricated "Task completed." when a receipt exists.
+    #[tokio::test]
+    async fn worker_status_wait_batch_output_parity_including_empty_final_text() {
+        for final_text in ["final answer", ""] {
+            let (state, dir, _guard) = tmp_state();
+            let registry = TaskRegistry::new(&state);
+            let workspace = tempfile::tempdir().unwrap();
+            let git = |args: &[&str]| {
+                let out = std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(workspace.path())
+                    .args(args)
+                    .output()
+                    .expect("git available");
+                assert!(
+                    out.status.success(),
+                    "git {args:?}: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            };
+            git(&["init", "-q"]);
+            git(&["config", "user.email", "t@t"]);
+            git(&["config", "user.name", "t"]);
+            std::fs::write(workspace.path().join("base.txt"), "base\n").unwrap();
+            git(&["add", "base.txt"]);
+            git(&["commit", "-qm", "init"]);
+            let baseline = receipt::Baseline::capture(workspace.path());
+            std::fs::write(workspace.path().join("base.txt"), "task edit\n").unwrap();
+
+            let task_id = registry
+                .create("parity task", workspace.path().to_str().unwrap(), "sess_parity")
+                .await
+                .unwrap();
+            let spec = JobSpec {
+                task_id: task_id.clone(),
+                prompt: "parity task".into(),
+                cwd: workspace.path().to_string_lossy().into_owned(),
+                session_id: "sess_parity".into(),
+                reasoning_effort: None,
+                extensions: None,
+                skills: None,
+                test_command: None,
+                timeout_ms: None,
+                overrides: Default::default(),
+            };
+            let engine = ScriptedEngine {
+                responses: tokio::sync::Mutex::new(VecDeque::from(vec![finish_completion(
+                    final_text,
+                )])),
+            };
+            let config = hermetic_non_dgi_config(&dir);
+            let res = run_job_with_engine(
+                &spec,
+                &state,
+                &config,
+                &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>),
+                None,
+                &baseline,
+            )
+            .await
+            .unwrap();
+            assert!(res.contains("## Workspace Diff"), "{res}");
+            assert!(res.contains("+task edit"), "{res}");
+            if final_text.is_empty() {
+                assert!(
+                    !res.contains("Task completed."),
+                    "empty final text must not be fabricated: {res}"
+                );
+                assert!(res.starts_with("## Workspace Diff"), "{res}");
+            } else {
+                assert!(res.starts_with(final_text), "{res}");
+            }
+
+            let rec = registry.get(&task_id).await.unwrap();
+            assert_eq!(rec.status, TaskStatus::Completed);
+            assert!(rec.receipt.is_some(), "receipt must be persisted");
+            assert_eq!(
+                rec.output.as_deref(),
+                (!final_text.is_empty()).then_some(final_text)
+            );
+
+            let status = crate::mcp::status_text_with_slots(&state, 18021, &rec, None).await;
+            let status_body = status.split_once('\n').map(|(_, b)| b).unwrap_or("");
+            assert_eq!(status_body, res, "status must match worker byte-for-byte");
+            let wait = crate::task::wait::task_body(&state, &rec);
+            assert_eq!(
+                wait["output"],
+                serde_json::json!(res),
+                "single wait must match worker byte-for-byte"
+            );
+            let batch = crate::task::wait::completed_receipt(&state, &rec);
+            assert_eq!(
+                batch["output"],
+                serde_json::json!(res),
+                "batch wait must match worker byte-for-byte"
+            );
+        }
+
+        // Salvaged status too: status/wait/batch all render the shared
+        // renderer identically for both output-present and empty-final cases.
+        let (state, dir, _guard) = tmp_state();
+        let base = crate::task::registry::TaskRecord {
+            id: "t_salvage_parity".into(),
+            status: TaskStatus::CompletedWithSalvage,
+            reason: None,
+            output: Some("salvaged report".into()),
+            prompt: "p".into(),
+            cwd: dir.to_string_lossy().into_owned(),
+            session_id: "sess_salvage_parity".into(),
+            pid: None,
+            pid_scope: None,
+            heartbeat: 0,
+            last_prompt_tokens: None,
+            queue_reason: None,
+            created_at: 0,
+            started_at: None,
+            ended_at: None,
+            baseline: None,
+            receipt: Some(crate::task::registry::TaskReceipt {
+                diff: "## Workspace Diff\nsaved diff".into(),
+                commands: "## Commands Executed\nsaved commands".into(),
+            }),
+        };
+        for output in [Some("salvaged report"), None] {
+            let mut rec = base.clone();
+            rec.output = output.map(str::to_string);
+            let expected = receipt::render_task_output(&state, &rec).unwrap();
+            assert!(expected.contains("saved diff"), "{expected}");
+            assert!(!expected.contains("Task completed."), "{expected}");
+            let status = crate::mcp::status_text_with_slots(&state, 18021, &rec, None).await;
+            let status_body = status.split_once('\n').map(|(_, b)| b).unwrap_or("");
+            assert_eq!(status_body, expected, "salvage status parity");
+            assert_eq!(
+                crate::task::wait::task_body(&state, &rec)["output"],
+                serde_json::json!(expected),
+                "salvage wait parity"
+            );
+            assert_eq!(
+                crate::task::wait::completed_receipt(&state, &rec)["output"],
+                serde_json::json!(expected),
+                "salvage batch parity"
+            );
+        }
     }
 
     /// Config-load failure in `run_job` still writes a `taskId`-bearing final
