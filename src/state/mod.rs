@@ -1182,10 +1182,18 @@ mod tests {
 
     #[test]
     fn transient_windows_error_codes_are_recognised() {
+        #[cfg(windows)]
         for code in [5, 32, 33] {
             assert!(
                 is_transient_lock_error(&io::Error::from_raw_os_error(code)),
                 "Windows error {code} must be transient"
+            );
+        }
+        #[cfg(not(windows))]
+        for code in [5, 32, 33] {
+            assert!(
+                !is_transient_lock_error(&io::Error::from_raw_os_error(code)),
+                "Non-Windows raw OS error {code} must not be treated as Windows-transient"
             );
         }
         for code in [1, 2, 13, 22] {
