@@ -85,6 +85,67 @@ pub fn pid_alive(_pid: u32) -> bool {
     false
 }
 
+/// Best-effort executable basename of `pid` (with extension, as the OS reports
+/// it). Used only as a protection target for the managed engine process.
+#[cfg(windows)]
+pub fn process_image_name(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    };
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let mut buf = vec![0u16; 32_768];
+        let mut size = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut size);
+        CloseHandle(handle);
+        if ok == 0 {
+            return None;
+        }
+        let path = String::from_utf16_lossy(&buf[..size as usize]);
+        let base = path.rsplit(['\\', '/']).next()?.trim();
+        if base.is_empty() {
+            None
+        } else {
+            Some(base.to_string())
+        }
+    }
+}
+
+#[cfg(unix)]
+pub fn process_image_name(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(exe) = std::fs::read_link(format!("/proc/{pid}/exe"))
+            && let Some(name) = exe.file_name().and_then(|n| n.to_str())
+            && !name.is_empty()
+        {
+            return Some(name.to_string());
+        }
+    }
+    let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
+    let name = comm.trim();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
+
+#[cfg(all(not(unix), not(windows)))]
+pub fn process_image_name(_pid: u32) -> Option<String> {
+    None
+}
+
 /// Identity of the OS process-ID namespace this process's pids belong to.
 ///
 /// A pid is only meaningful inside the namespace that minted it, and Castor

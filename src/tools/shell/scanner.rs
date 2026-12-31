@@ -54,6 +54,14 @@ pub enum ShellPolicyError {
     )]
     DetachedProcess(String),
     #[error(
+        "CommandSecurityError: Execution blocked. Command targets the Castor-managed serving engine process ({0}). \
+         The command was not run. This is a binding security decision, not a transient failure. \
+         Do NOT bypass it with privilege escalation, backgrounding, or shell wrappers. \
+         Use the `server` lifecycle actions (or the configured stop_command) to manage the engine; \
+         if this target is not the engine, stop and report the constraint to the caller or operator."
+    )]
+    EngineProcessKill(String),
+    #[error(
         "CommandSecurityError: Execution blocked. Command references '{0}', which the {1} sandbox policy protects from writes. \
          The command was not run. This is a binding security decision, not a transient failure. \
          Do NOT bypass it with privilege escalation, backgrounding, or shell wrappers. \
@@ -1343,6 +1351,7 @@ fn analyze_group(
     home: &str,
     depth: usize,
     level: SandboxLevel,
+    engine: Option<&EngineProcessTarget>,
 ) -> Result<(), ShellPolicyError> {
     if depth >= MAX_GROUP_DEPTH {
         return Err(ShellPolicyError::ProhibitedPattern(
@@ -1404,14 +1413,14 @@ fn analyze_group(
     let suffix = &cmd[c + 1..];
 
     if !prefix.trim().is_empty() {
-        analyze_command(prefix, cwd, home, depth + 1, level)?;
+        analyze_command(prefix, cwd, home, depth + 1, level, engine)?;
     }
     let inner = body.trim().trim_matches(';').trim();
     if !inner.is_empty() {
-        analyze_command(inner, cwd, home, depth + 1, level)?;
+        analyze_command(inner, cwd, home, depth + 1, level, engine)?;
     }
     if !suffix.trim().is_empty() {
-        analyze_command(suffix, cwd, home, depth + 1, level)?;
+        analyze_command(suffix, cwd, home, depth + 1, level, engine)?;
     }
     Ok(())
 }
@@ -1422,6 +1431,7 @@ fn analyze_case(
     home: &str,
     depth: usize,
     level: SandboxLevel,
+    engine: Option<&EngineProcessTarget>,
 ) -> Result<(), ShellPolicyError> {
     if depth >= MAX_GROUP_DEPTH {
         return Err(ShellPolicyError::ProhibitedPattern(
@@ -1471,7 +1481,7 @@ fn analyze_case(
     let flush_body = |s: usize, e: usize| -> Result<(), ShellPolicyError> {
         let body = &region[s..e];
         if !body.trim().is_empty() {
-            analyze_command(body, cwd, home, depth + 1, level)
+            analyze_command(body, cwd, home, depth + 1, level, engine)
         } else {
             Ok(())
         }
@@ -1513,7 +1523,7 @@ fn analyze_case(
     if let Some(s) = body_start {
         let body = &region[s..];
         if !body.trim().is_empty() {
-            analyze_command(body, cwd, home, depth + 1, level)?;
+            analyze_command(body, cwd, home, depth + 1, level, engine)?;
         }
     }
     Ok(())
@@ -1525,6 +1535,7 @@ fn analyze_substitutions(
     home: &str,
     depth: usize,
     level: SandboxLevel,
+    engine: Option<&EngineProcessTarget>,
 ) -> Result<(), ShellPolicyError> {
     if depth >= MAX_GROUP_DEPTH {
         return Err(ShellPolicyError::ProhibitedPattern(
@@ -1558,7 +1569,7 @@ fn analyze_substitutions(
                 if paren == 0 && j <= span.len() {
                     let body = &span[i + 2..j - 1];
                     if !body.trim().is_empty() {
-                        analyze_command(body, cwd, home, depth + 1, level)?;
+                        analyze_command(body, cwd, home, depth + 1, level, engine)?;
                     }
                     i = j;
                     continue;
@@ -1577,7 +1588,7 @@ fn analyze_substitutions(
                 if j < span.len() {
                     let body = &span[i + 1..j];
                     if !body.trim().is_empty() {
-                        analyze_command(body, cwd, home, depth + 1, level)?;
+                        analyze_command(body, cwd, home, depth + 1, level, engine)?;
                     }
                     i = j + 1;
                     continue;
@@ -1608,15 +1619,16 @@ fn analyze_segment(
     home: &str,
     depth: usize,
     level: SandboxLevel,
+    engine: Option<&EngineProcessTarget>,
 ) -> Result<(), ShellPolicyError> {
     let tokens = tokenize(cmd);
     if tokens.is_empty() {
         return Ok(());
     }
 
-    analyze_group(cmd, cwd, home, depth, level)?;
-    analyze_case(cmd, cwd, home, depth, level)?;
-    analyze_substitutions(cmd, cwd, home, depth, level)?;
+    analyze_group(cmd, cwd, home, depth, level, engine)?;
+    analyze_case(cmd, cwd, home, depth, level, engine)?;
+    analyze_substitutions(cmd, cwd, home, depth, level, engine)?;
 
     let mut i = 0;
     while i < tokens.len() {
@@ -1702,6 +1714,7 @@ fn analyze_segment(
     }
 
     let name = command_name(&tokens[i]);
+    check_engine_process_kill(&name, &tokens[i..], engine)?;
 
     if shell_wrapper(&name) {
         // Unwrap the shell wrapper's `-c` / `/c` payload and scan it, but do
@@ -1716,7 +1729,7 @@ fn analyze_segment(
         } {
             WrapperUnwrap::Inner(start, end) => {
                 let inner_cmd = tokens[start..end].join(" ");
-                analyze_command(&inner_cmd, cwd, home, depth + 1, level)?;
+                analyze_command(&inner_cmd, cwd, home, depth + 1, level, engine)?;
             }
             WrapperUnwrap::NoExec => {
                 // `bash -n` / `sh -n` syntax check: the interpreter only
@@ -1811,7 +1824,7 @@ fn analyze_segment(
                     .unwrap_or(tokens.len());
                 let payload = tokens[k + 1..payload_end].join(" ");
                 if !payload.trim().is_empty() {
-                    analyze_command(&payload, cwd, home, depth + 1, level)?;
+                    analyze_command(&payload, cwd, home, depth + 1, level, engine)?;
                 }
             }
         }
@@ -1873,6 +1886,7 @@ fn analyze_command(
     home: &str,
     depth: usize,
     level: SandboxLevel,
+    engine: Option<&EngineProcessTarget>,
 ) -> Result<(), ShellPolicyError> {
     // Pattern-level blocks fire on scanner-visible text only: a quoted
     // literal or quoted-heredoc body is data, never a command.
@@ -1884,7 +1898,452 @@ fn analyze_command(
         }
     }
     for seg in split_segments(cmd) {
-        analyze_segment(&seg, cwd, home, depth, level)?;
+        analyze_segment(&seg, cwd, home, depth, level, engine)?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Engine process kill protection
+// ---------------------------------------------------------------------------
+
+/// Environment variable carrying the managed engine's recorded pid when an
+/// out-of-process caller constructs the validator directly.
+pub const ENGINE_PID_ENV: &str = "CASTOR_ENGINE_PID";
+/// Environment variable carrying the managed engine's executable name(s),
+/// comma/semicolon separated.
+pub const ENGINE_EXE_ENV: &str = "CASTOR_ENGINE_EXE";
+
+/// Identity of the Castor-managed serving engine process for the shell policy:
+/// its pid and/or executable basename(s), derived from `<state>/engine.pid`,
+/// the configured launch command, or the explicit `CASTOR_ENGINE_PID` /
+/// `CASTOR_ENGINE_EXE` environment overrides. No engine or executable name is
+/// hardcoded.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EngineProcessTarget {
+    pub pid: Option<u32>,
+    pub exe_names: Vec<String>,
+}
+
+impl EngineProcessTarget {
+    pub fn new<I, S>(pid: Option<u32>, exe_names: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let mut names: Vec<String> = Vec::new();
+        for raw in exe_names {
+            for part in raw.into().split([',', ';']) {
+                if let Some(name) = normalize_engine_exe_name(part)
+                    && !names.contains(&name)
+                {
+                    names.push(name);
+                }
+            }
+        }
+        Self {
+            pid: pid.filter(|p| *p > 0),
+            exe_names: names,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.pid.is_none() && self.exe_names.is_empty()
+    }
+
+    /// Read the explicit env overrides (never carries commands or secrets).
+    pub fn from_env() -> Self {
+        let pid = std::env::var(ENGINE_PID_ENV)
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok());
+        let names = std::env::var(ENGINE_EXE_ENV).unwrap_or_default();
+        Self::new(pid, names.split([',', ';']).map(str::to_string))
+    }
+
+    /// Derive the target from the state dir's `engine.pid` record and the
+    /// configured launch command, merged with the env overrides. Reads only
+    /// the pid and executable basename(s): no launch-command text or secrets
+    /// are copied into the environment or target.
+    pub fn from_config_and_state(
+        config: &crate::config::Config,
+        state: &crate::state::StateDir,
+    ) -> Self {
+        let file_pid = read_engine_pid(state);
+        let mut pids: Vec<u32> = Vec::new();
+        if let Some(pid) = file_pid {
+            pids.push(pid);
+        }
+        pids.extend(crate::engine::lifecycle::engine_listener_pids(config));
+        pids.sort_unstable();
+        pids.dedup();
+        let mut names: Vec<String> = Vec::new();
+        for pid in pids {
+            if let Some(image) = crate::platform::process_image_name(pid) {
+                let normalized = normalize_engine_exe_name(&image);
+                let is_generic_shell = matches!(
+                    normalized.as_deref(),
+                    Some("cmd" | "powershell" | "pwsh" | "bash" | "sh" | "zsh" | "dash")
+                );
+                if !is_generic_shell {
+                    names.push(image);
+                }
+            }
+        }
+        if let Some(cmd) = config.effective_launch_command()
+            && let Some(exe) = extract_launch_executable(cmd)
+        {
+            names.push(exe);
+        }
+        let env = Self::from_env();
+        Self::new(
+            file_pid.or(env.pid),
+            names.into_iter().chain(env.exe_names),
+        )
+    }
+}
+
+fn read_engine_pid(state: &crate::state::StateDir) -> Option<u32> {
+    let raw = std::fs::read_to_string(state.root().join("engine.pid")).ok()?;
+    let value: serde_json::Value = serde_json::from_str(raw.trim()).ok()?;
+    let pid = value.get("pid")?.as_u64()?;
+    if pid == 0 || pid > u64::from(u32::MAX) {
+        return None;
+    }
+    let scope = value.get("scope").and_then(|v| v.as_str());
+    if !crate::platform::pid_scope_is_local(scope) {
+        return None;
+    }
+    Some(pid as u32)
+}
+
+fn normalize_engine_exe_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches(|c| matches!(c, '"' | '\'' | '`'));
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = trimmed.replace('\\', "/");
+    let base = path.rsplit('/').next().unwrap_or("").trim();
+    if base.is_empty() {
+        return None;
+    }
+    let lower = base.to_ascii_lowercase();
+    let name = lower.strip_suffix(".exe").unwrap_or(&lower);
+    if name.is_empty() || name == "." || name == ".." {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
+
+fn is_script_name(name: &str) -> bool {
+    matches!(
+        name.rsplit('.').next().unwrap_or(""),
+        "bat" | "cmd" | "sh" | "ps1" | "py" | "js" | "mjs" | "vbs"
+    )
+}
+
+/// Extract the final executable basename from a launch command, unwrapping
+/// common shell wrappers (`cmd /c`, `bash -c`, `powershell -Command`, `env`).
+/// Script launchers and bare shells yield `None`; shell wrappers and scripts
+/// are never mistaken for the engine executable.
+fn extract_launch_executable(command: &str) -> Option<String> {
+    let mut text = command.replace('\\', "/");
+    for _ in 0..6 {
+        let tokens = shlex::split(&text)
+            .unwrap_or_else(|| text.split_whitespace().map(str::to_string).collect());
+        let mut idx = 0;
+        while idx < tokens.len() {
+            let lower = tokens[idx].to_ascii_lowercase();
+            if is_env_assignment(&tokens[idx])
+                || matches!(
+                    lower.as_str(),
+                    "sudo" | "doas" | "nohup" | "setsid" | "time" | "exec"
+                )
+            {
+                idx += 1;
+                continue;
+            }
+            break;
+        }
+        if idx >= tokens.len() {
+            return None;
+        }
+        let head = command_name(&tokens[idx]);
+        match head.as_str() {
+            "cmd" => {
+                let rest = &tokens[idx + 1..];
+                let pos = rest.iter().position(|t| {
+                    matches!(
+                        t.to_ascii_lowercase().as_str(),
+                        "/c" | "//c" | "/k" | "//k"
+                    )
+                })?;
+                text = rest[pos + 1..].join(" ");
+            }
+            "bash" | "sh" | "dash" | "zsh" => {
+                let rest = &tokens[idx + 1..];
+                let pos = rest.iter().position(|t| matches!(t.as_str(), "-c" | "-lc"))?;
+                text = rest[pos + 1..].join(" ");
+            }
+            "powershell" | "pwsh" => {
+                let rest = &tokens[idx + 1..];
+                let pos = rest.iter().position(|t| {
+                    matches!(t.to_ascii_lowercase().as_str(), "-command" | "-c")
+                })?;
+                text = rest[pos + 1..].join(" ");
+            }
+            "env" => {
+                text = tokens[idx + 1..].join(" ");
+            }
+            _ => {
+                let name = normalize_engine_exe_name(&tokens[idx])?;
+                if is_script_name(&name)
+                    || matches!(
+                        name.as_str(),
+                        "cmd" | "powershell" | "pwsh" | "bash" | "sh" | "zsh" | "dash"
+                    )
+                {
+                    return None;
+                }
+                return Some(name);
+            }
+        }
+    }
+    None
+}
+
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star: Option<usize> = None;
+    let mut star_ti = 0usize;
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(s) = star {
+            pi = s + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn candidate_matches_exe_name(candidate: &str, exe_names: &[String]) -> bool {
+    if exe_names.is_empty() {
+        return false;
+    }
+    if let Some(cand) = normalize_engine_exe_name(candidate)
+        && exe_names
+            .iter()
+            .any(|name| name == &cand || glob_match(&cand, name))
+    {
+        return true;
+    }
+    let normalized = candidate.replace('\\', "/").to_ascii_lowercase();
+    normalized.split_whitespace().any(|word| {
+        let word = word.trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '(' | ')'));
+        normalize_engine_exe_name(word).is_some_and(|word| {
+            exe_names
+                .iter()
+                .any(|name| word == *name || glob_match(&word, name))
+        })
+    })
+}
+
+fn parse_pid_token(token: &str) -> Option<u32> {
+    token
+        .trim()
+        .trim_matches(|c| matches!(c, '"' | '\'' | '`'))
+        .trim_start_matches(['+', '-'])
+        .parse::<u32>()
+        .ok()
+}
+
+fn split_process_flag(token: &str) -> (String, Option<String>) {
+    let lower = token.to_ascii_lowercase();
+    for sep in [':', '='] {
+        if let Some((head, value)) = lower.split_once(sep) {
+            let flag = head.trim_start_matches(['/', '-']).to_string();
+            if matches!(flag.as_str(), "im" | "pid" | "id" | "name") {
+                return (flag, Some(value.to_string()));
+            }
+        }
+    }
+    (lower.trim_start_matches(['/', '-']).to_string(), None)
+}
+
+fn next_flag_value(
+    tokens: &[String],
+    i: &mut usize,
+    inline: Option<String>,
+) -> Option<String> {
+    if let Some(v) = inline {
+        return Some(v);
+    }
+    *i += 1;
+    tokens.get(*i).cloned()
+}
+
+/// Refuse commands that terminate the managed engine process, matching
+/// Windows `taskkill` / `Stop-Process` and POSIX `kill` / `pkill` /
+/// `killall` against the derived pid or executable name(s).
+fn check_engine_process_kill(
+    name: &str,
+    tokens: &[String],
+    target: Option<&EngineProcessTarget>,
+) -> Result<(), ShellPolicyError> {
+    let Some(target) = target else {
+        return Ok(());
+    };
+    if target.is_empty() {
+        return Ok(());
+    }
+    let mut hit: Option<String> = None;
+    match name {
+        "taskkill" => {
+            let mut i = 1;
+            while i < tokens.len() {
+                let (flag, inline) = split_process_flag(&tokens[i]);
+                match flag.as_str() {
+                    "im" => {
+                        if let Some(value) = next_flag_value(tokens, &mut i, inline)
+                            && candidate_matches_exe_name(&value, &target.exe_names)
+                        {
+                            hit = Some(format!("executable '{value}'"));
+                            break;
+                        }
+                    }
+                    "pid" => {
+                        if let Some(value) = next_flag_value(tokens, &mut i, inline)
+                            && let Some(pid) = parse_pid_token(&value)
+                            && target.pid == Some(pid)
+                        {
+                            hit = Some(format!("pid {pid}"));
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+        }
+        "stop-process" | "spps" => {
+            let mut i = 1;
+            while i < tokens.len() {
+                let tok = &tokens[i];
+                let (flag, inline) = split_process_flag(tok);
+                if tokens[i].starts_with('-') || tokens[i].starts_with('/') {
+                    match flag.as_str() {
+                        "id" => {
+                            if let Some(value) = next_flag_value(tokens, &mut i, inline)
+                                && let Some(pid) = parse_pid_token(&value)
+                                && target.pid == Some(pid)
+                            {
+                                hit = Some(format!("pid {pid}"));
+                                break;
+                            }
+                        }
+                        "name" => {
+                            if let Some(value) = next_flag_value(tokens, &mut i, inline)
+                                && candidate_matches_exe_name(&value, &target.exe_names)
+                            {
+                                hit = Some(format!("executable '{value}'"));
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                } else if let Some(pid) = parse_pid_token(tok) {
+                    if target.pid == Some(pid) {
+                        hit = Some(format!("pid {pid}"));
+                        break;
+                    }
+                } else if candidate_matches_exe_name(tok, &target.exe_names) {
+                    hit = Some(format!("executable '{tok}'"));
+                    break;
+                }
+                i += 1;
+            }
+        }
+        "kill" => {
+            let mut consumed_sig = false;
+            let mut after_double_dash = false;
+            for tok in &tokens[1..] {
+                let t = tok.trim();
+                if !after_double_dash {
+                    if t == "--" {
+                        after_double_dash = true;
+                        continue;
+                    }
+                    if matches!(
+                        t.to_ascii_lowercase().as_str(),
+                        "-s" | "-n" | "--signal"
+                    ) {
+                        consumed_sig = true;
+                        continue;
+                    }
+                    if consumed_sig {
+                        consumed_sig = false;
+                        continue;
+                    }
+                    if let Some(digits) = t.strip_prefix('-') {
+                        if digits.chars().all(|c| c.is_ascii_digit()) {
+                            if digits.len() <= 2 {
+                                continue;
+                            }
+                        } else if !digits.is_empty() {
+                            continue;
+                        }
+                    }
+                }
+                if let Some(pid) = parse_pid_token(t)
+                    && target.pid == Some(pid)
+                {
+                    hit = Some(format!("pid {pid}"));
+                    break;
+                }
+            }
+        }
+        "pkill" | "killall" => {
+            let mut i = 1;
+            while i < tokens.len() {
+                let tok = &tokens[i];
+                let lower = tok.to_ascii_lowercase();
+                if lower.starts_with('-') && lower != "-" {
+                    let consumes_value = matches!(
+                        lower.as_str(),
+                        "-g" | "-G" | "-P" | "-s" | "-t" | "-u" | "-U" | "--signal"
+                            | "--ns" | "--nslist" | "-F" | "--user" | "--group"
+                    );
+                    if consumes_value {
+                        i += 1;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if candidate_matches_exe_name(tok, &target.exe_names) {
+                    hit = Some(format!("executable '{tok}'"));
+                    break;
+                }
+                i += 1;
+            }
+        }
+        _ => {}
+    }
+    if let Some(target_desc) = hit {
+        return Err(ShellPolicyError::EngineProcessKill(target_desc));
     }
     Ok(())
 }
@@ -1916,12 +2375,30 @@ pub fn resolve_home() -> Option<String> {
 }
 
 /// Validates a command against the shell security policy using the actual
-/// working directory, user home, and sandbox level.
+/// working directory, user home, and sandbox level, including the engine
+/// process target from the environment (`CASTOR_ENGINE_PID` /
+/// `CASTOR_ENGINE_EXE`) when present.
 pub fn validate_with_context(
     cmd: &str,
     cwd: &Path,
     home: &Path,
     level: SandboxLevel,
+) -> Result<(), ShellPolicyError> {
+    let env_target = EngineProcessTarget::from_env();
+    let target = (!env_target.is_empty()).then_some(&env_target);
+    validate_with_context_for_engine(cmd, cwd, home, level, target)
+}
+
+/// Validates a command against the shell security policy with an explicit
+/// managed-engine process target. The target identity is used only to refuse
+/// process-termination commands aimed at that engine; unrelated commands and
+/// unrelated process kills are untouched.
+pub fn validate_with_context_for_engine(
+    cmd: &str,
+    cwd: &Path,
+    home: &Path,
+    level: SandboxLevel,
+    engine: Option<&EngineProcessTarget>,
 ) -> Result<(), ShellPolicyError> {
     if cmd.trim().is_empty() {
         return Err(ShellPolicyError::InvalidCommand);
@@ -1937,8 +2414,8 @@ pub fn validate_with_context(
         Some(home.to_string_lossy().into_owned())
     };
     match &home_owned {
-        None => analyze_command(cmd, cwd_str, DEFAULT_HOME, 0, level),
-        Some(h) => analyze_command(cmd, cwd_str, h.as_str(), 0, level),
+        None => analyze_command(cmd, cwd_str, DEFAULT_HOME, 0, level, engine),
+        Some(h) => analyze_command(cmd, cwd_str, h.as_str(), 0, level, engine),
     }
 }
 
@@ -1947,7 +2424,7 @@ mod tests {
     use super::*;
 
     fn check(cmd: &str, level: SandboxLevel) -> Result<(), ShellPolicyError> {
-        analyze_command(cmd, DEFAULT_CWD, DEFAULT_HOME, 0, level)
+        analyze_command(cmd, DEFAULT_CWD, DEFAULT_HOME, 0, level, None)
     }
 
     // -- Redirect targets stop at token/separator boundaries -----------------
@@ -2175,5 +2652,107 @@ mod tests {
         assert!(has_unexpanded_ref("$(cmd)"));
         assert!(has_unexpanded_ref("`cmd`"));
         assert!(has_unexpanded_ref("$TMP/`cmd`"));
+    }
+
+    // -- Managed engine kill protection -------------------------------------
+
+    fn check_target(cmd: &str, target: &EngineProcessTarget) -> Result<(), ShellPolicyError> {
+        validate_with_context_for_engine(
+            cmd,
+            Path::new(DEFAULT_CWD),
+            Path::new(DEFAULT_HOME),
+            SandboxLevel::Standard,
+            Some(target),
+        )
+    }
+
+    #[test]
+    fn engine_kill_commands_are_refused_for_pid_and_exe_name() {
+        let target = EngineProcessTarget::new(Some(4242), ["TestEngine"]);
+        for cmd in [
+            "taskkill /F /PID 4242",
+            "taskkill /F /IM testengine.exe",
+            "taskkill /IM TestEngine",
+            "taskkill /F /T /PID 4242 /IM testengine.exe",
+            "Stop-Process -Id 4242 -Force",
+            "Stop-Process -Name testengine -Force",
+            "powershell -NoProfile -Command \"Stop-Process -Name TestEngine\"",
+            "kill 4242",
+            "kill -9 4242",
+            "kill -TERM 4242",
+            "kill -- -4242",
+            "pkill testengine",
+            "pkill -f testengine",
+            "killall -9 TestEngine.exe",
+            "bash -c 'kill -9 4242'",
+            "cmd /c taskkill /F /IM testengine.exe",
+        ] {
+            let err = check_target(cmd, &target)
+                .expect_err(&format!("engine kill must be refused: {cmd}"));
+            assert!(
+                matches!(err, ShellPolicyError::EngineProcessKill(_)),
+                "{cmd}: {err:?}"
+            );
+            let msg = err.to_string();
+            assert!(msg.contains("Castor-managed serving engine"), "{msg}");
+            assert!(msg.contains("binding security decision"), "{msg}");
+        }
+    }
+
+    #[test]
+    fn unrelated_process_kills_and_commands_stay_allowed() {
+        let target = EngineProcessTarget::new(Some(4242), ["TestEngine"]);
+        for cmd in [
+            "taskkill /F /PID 9999",
+            "taskkill /F /IM notepad.exe",
+            "Stop-Process -Id 9999",
+            "Stop-Process -Name otherproc",
+            "kill 9999",
+            "kill -9 9999",
+            "pkill otherproc",
+            "killall otherproc",
+            "echo taskkill /F /IM testengine.exe",
+            "cargo test",
+            "git status",
+        ] {
+            assert!(
+                check_target(cmd, &target).is_ok(),
+                "unrelated command must stay allowed: {cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn engine_target_is_derived_from_config_and_state_without_hardcoded_names() {
+        let loaded = crate::config::load_isolated_defaults().expect("isolated config");
+        let mut config = loaded.config.clone();
+        config.launch_command = Some(r"C:\engines\MyEngine.exe --port 1234".to_string());
+        let state = crate::state::StateDir::from_config(&config);
+        state.ensure().unwrap();
+        std::fs::write(
+            state.root().join("engine.pid"),
+            serde_json::json!({
+                "pid": 999_999,
+                "scope": crate::platform::host_scope(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let target = EngineProcessTarget::from_config_and_state(&config, &state);
+        assert_eq!(target.pid, Some(999_999));
+        assert!(
+            target.exe_names.contains(&"myengine".to_string()),
+            "{:?}",
+            target.exe_names
+        );
+        // Wrapper scripts never contribute the wrapper shell name.
+        config.launch_command = Some(r"cmd /c D:\scripts\start.bat".to_string());
+        let target = EngineProcessTarget::from_config_and_state(&config, &state);
+        assert!(
+            !target.exe_names.contains(&"cmd".to_string()),
+            "{:?}",
+            target.exe_names
+        );
+        crate::config::remove_isolated_cfg_dir(state.root());
     }
 }

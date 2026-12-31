@@ -631,6 +631,8 @@ async fn build_run_spec(args: &RunArgs) -> Result<(state::StateDir, mcp::worker:
     if prompt.trim().is_empty() {
         return Err("the prompt is empty".to_string());
     }
+    crate::task::preflight::lint_verification_contract(&prompt, None)
+        .map_err(|e| format!("prompt preflight: {e}"))?;
     let cwd = match &args.cwd {
         Some(c) => crate::platform::to_host_path(c),
         None => std::env::current_dir().map_err(|e| format!("current dir: {e}"))?,

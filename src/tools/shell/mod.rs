@@ -22,7 +22,10 @@ use std::time::Duration;
 use crate::config::SandboxConfig;
 
 pub use process::{ShellError, ShellOutput};
-pub use scanner::{CANARY_DISASTER_FUSE_TOKEN, ShellPolicyError, validate_with_context};
+pub use scanner::{
+    CANARY_DISASTER_FUSE_TOKEN, ENGINE_EXE_ENV, ENGINE_PID_ENV, EngineProcessTarget,
+    ShellPolicyError, validate_with_context, validate_with_context_for_engine,
+};
 
 /// Executes a shell command asynchronously with layered safety:
 ///
@@ -43,10 +46,36 @@ pub async fn run_async(
     jobs: &jobs::BackgroundJobRegistry,
     sandbox_cfg: &SandboxConfig,
 ) -> Result<ShellOutput, ShellError> {
+    let env_target = scanner::EngineProcessTarget::from_env();
+    let target = (!env_target.is_empty()).then_some(&env_target);
+    run_async_with_engine_target(
+        cmd,
+        cwd,
+        timeout,
+        promote_on_timeout,
+        jobs,
+        sandbox_cfg,
+        target,
+    )
+    .await
+}
+
+/// Like [`run_async`] with an explicit managed-engine process target for the
+/// shell policy's engine-kill protection.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_async_with_engine_target(
+    cmd: &str,
+    cwd: &Path,
+    timeout: Duration,
+    promote_on_timeout: bool,
+    jobs: &jobs::BackgroundJobRegistry,
+    sandbox_cfg: &SandboxConfig,
+    engine_target: Option<&scanner::EngineProcessTarget>,
+) -> Result<ShellOutput, ShellError> {
     let cwd = crate::tools::sandbox::resolve_workspace_root(cwd)?;
     let home_str = scanner::resolve_home().unwrap_or_else(|| scanner::DEFAULT_HOME.to_string());
     let home = std::path::Path::new(&home_str);
-    validate_with_context(cmd, &cwd, home, sandbox_cfg.level)?;
+    validate_with_context_for_engine(cmd, &cwd, home, sandbox_cfg.level, engine_target)?;
     process::execute(cmd, &cwd, timeout, promote_on_timeout, jobs, sandbox_cfg).await
 }
 
