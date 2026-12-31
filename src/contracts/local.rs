@@ -681,6 +681,27 @@ mod tests {
     }
 
     #[test]
+    fn worker_prompt_names_only_cloud_model_or_caller_as_spawner() {
+        let prompt = build_system_prompt(std::path::Path::new("."), false, "", "");
+        assert!(
+            prompt.contains("spawned by a cloud model or caller (MCP client)"),
+            "worker prompt must identify the caller generically"
+        );
+        let lower = prompt.to_ascii_lowercase();
+        for banned in [
+            "future cloud",
+            "future agent",
+            "cloud agent",
+            "upstream agent",
+        ] {
+            assert!(
+                !lower.contains(banned),
+                "worker prompt must not mention '{banned}'"
+            );
+        }
+    }
+
+    #[test]
     fn delegate_contract_pins_depth_bound_and_full_tool_tester() {
         assert_eq!(
             crate::tools::delegate::MAX_DELEGATION_DEPTH,

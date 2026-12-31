@@ -45,6 +45,12 @@ terminal; do not poll status in a loop. \
 State goal, scope, and verification command in each prompt; do not restate \
 repo standing rules (`AGENTS.md`/`CONTEXT.md`) or micromanage. Match \
 `reasoning_effort` (`low`|`medium`|`high`|`xhigh`) to task complexity. \
+For verification-heavy changes, spawn an implementer agent and an \
+independent tester agent in distinct sessions on the same `cwd`: pass the \
+implementer task id, changed files, and exact verification command to the \
+tester, whose prompt asks it to design and run adversarial tests that could \
+fail the change; on failure dispatch a fix and re-test. The tester is \
+full-tool; keep both prompts generic. \
 Manage the engine generically with castor_server (status, start, stop, \
 restart, profiles, switch_profile, set_concurrency). Require verification \
 before closing, and write plain present-state docs — no changelogs, \
@@ -115,6 +121,18 @@ Operating contract for the cloud client and the local peer engineer
    switching repositories or phases, or as `last_prompt_tokens` on
    `castor_task` shows the session approaching compaction — judge the
    window from live signals, not fixed token counts.
+7. **Verification pairing:** for verification-heavy changes, spawn an
+   implementer agent and an independent tester agent in distinct sessions
+   on the same `cwd` — give them distinct `session_id`s and do not reuse
+   the implementer's session for the tester. After the implementer
+   completes, pass its task id, the changed files, and the exact verification command
+   to the tester. The tester's prompt asks it to
+   design and run adversarial tests that could fail the change, rather
+   than merely re-running the implementer's checks; the tester is
+   full-tool. On failure, dispatch a fix and re-test until the change
+   survives independent adversarial verification. Keep both prompts
+   generic (goal + scope + verification command), without baking
+   workflow- or domain-specific rules into the local worker.
 
 ## 3. Waiting (HTTP-Only)
 
@@ -635,6 +653,40 @@ mod tests {
         assert!(COWORKER_TOOL_CONTRACT.contains("10,000"));
         assert!(COWORKER_TOOL_CONTRACT.contains("3,600,000"));
         assert!(COWORKER_TOOL_CONTRACT.contains("1..=8"));
+    }
+
+    /// Verification pairing: both dispatch-facing surfaces tell the cloud
+    /// orchestrator how to pair an implementer with an independent,
+    /// full-tool tester in a distinct session on the same cwd.
+    #[test]
+    fn dispatch_surfaces_pin_verification_pairing() {
+        for (name, body) in [
+            ("SERVER_INSTRUCTIONS", SERVER_INSTRUCTIONS),
+            ("LEAD_ARCHITECT_PROTOCOL", LEAD_ARCHITECT_PROTOCOL),
+        ] {
+            for needle in [
+                "implementer",
+                "independent tester",
+                "distinct sessions",
+                "same `cwd`",
+                "task id",
+                "changed files",
+                "exact verification command",
+                "adversarial tests",
+                "full-tool",
+                "fix",
+                "re-test",
+            ] {
+                assert!(
+                    body.contains(needle),
+                    "{name} missing verification-pairing guidance '{needle}'"
+                );
+            }
+            assert!(
+                !body.contains("read_only") && !body.contains("read-only"),
+                "{name} must not mention read_only"
+            );
+        }
     }
 
     #[test]
