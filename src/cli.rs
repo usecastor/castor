@@ -715,7 +715,13 @@ fn ledger_summary(
     let mut tool_errors = 0u64;
     let mut final_status: Option<String> = None;
     let mut final_text = String::new();
-    for event in logger.read_all() {
+    let events = logger.read_all();
+    let evidence = if rec.evidence.is_empty() {
+        crate::task::verification::derive_verification_from_events(&events, None)
+    } else {
+        rec.evidence.clone()
+    };
+    for event in &events {
         match event.get("type").and_then(serde_json::Value::as_str) {
             Some("dispatch") => {
                 turns += 1;
@@ -781,7 +787,7 @@ fn ledger_summary(
                 .unwrap_or_else(|| format!("task ended with status {}", rec.status)),
         ),
     };
-    serde_json::json!({
+    let mut summary = serde_json::json!({
         "session_id": session_id,
         "task_id": task_id,
         "status": rec.status.to_string(),
@@ -799,7 +805,9 @@ fn ledger_summary(
         "tool_errors": tool_errors,
         "exit_code": exit_code,
         "final_status": final_status,
-    })
+    });
+    evidence.insert_into(&mut summary);
+    summary
 }
 
 /// Capture the pre-dispatch workspace baseline for a CLI run. Never fails:
@@ -2792,6 +2800,7 @@ mod tests {
             .append(serde_json::json!({"type": "final", "status": "completed", "final_text": "the answer"}))
             .unwrap();
         let rec = task::registry::TaskRecord {
+            evidence: Default::default(),
             serving_context: None,
             id: "t1".into(),
             status: task::registry::TaskStatus::Completed,
@@ -2834,6 +2843,7 @@ mod tests {
         assert_eq!(summary["exit_code"], serde_json::json!(0));
         // A failed record exits non-zero.
         let failed = task::registry::TaskRecord {
+            evidence: Default::default(),
             serving_context: None,
             status: task::registry::TaskStatus::Failed,
             output: None,
@@ -2856,6 +2866,7 @@ mod tests {
         );
         // The task record's terminal reason is surfaced verbatim.
         let failed_with_reason = task::registry::TaskRecord {
+            evidence: Default::default(),
             serving_context: None,
             reason: Some("connection refused".into()),
             ..failed.clone()
@@ -2888,6 +2899,7 @@ mod tests {
             }))
             .unwrap();
         let base = task::registry::TaskRecord {
+            evidence: Default::default(),
             serving_context: None,
             id: "t_san".into(),
             status: task::registry::TaskStatus::Completed,
@@ -2922,6 +2934,7 @@ mod tests {
             task::registry::TaskStatus::Cancelled,
         ] {
             let rec = task::registry::TaskRecord {
+                evidence: Default::default(),
                 serving_context: None,
                 status,
                 ..base.clone()
@@ -2935,6 +2948,7 @@ mod tests {
         }
         // A persisted receipt renders through the same shared formatter.
         let with_receipt = task::registry::TaskRecord {
+            evidence: Default::default(),
             serving_context: None,
             receipt: Some(task::registry::TaskReceipt {
                 diff: "## Workspace Diff\ncli diff".into(),
@@ -2961,6 +2975,7 @@ mod tests {
         // No record output falls back to the ledger final text and is still
         // sanitized for non-completed statuses.
         let cancelled_no_output = task::registry::TaskRecord {
+            evidence: Default::default(),
             serving_context: None,
             status: task::registry::TaskStatus::Cancelled,
             output: None,
@@ -3550,6 +3565,7 @@ mod tests {
         state.ensure().unwrap();
         let now = crate::platform::now_epoch_ms();
         let rec = task::registry::TaskRecord {
+            evidence: Default::default(),
             serving_context: None,
             id: "task_wait_done".into(),
             status: task::registry::TaskStatus::Completed,
@@ -3959,6 +3975,7 @@ mod tests {
         state.ensure().unwrap();
         let now = crate::platform::now_epoch_ms();
         let rec = task::registry::TaskRecord {
+            evidence: Default::default(),
             serving_context: None,
             id: "task_wait_default".into(),
             status: task::registry::TaskStatus::Completed,

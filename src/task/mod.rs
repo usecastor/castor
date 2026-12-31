@@ -16,4 +16,5 @@ pub mod registry;
 pub mod semaphore;
 pub mod session_lease;
 pub mod trace;
+pub mod verification;
 pub mod wait;

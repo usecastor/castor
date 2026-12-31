@@ -2481,6 +2481,15 @@ impasse, state your findings and ask for alignment rather than continuing to re-
     if let Some(task_id) = options.and_then(|o| o.task_id.as_deref()) {
         final_event["taskId"] = serde_json::json!(task_id);
     }
+    {
+        let test_command = options.and_then(|o| o.test_command.as_deref());
+        let events = logger.read_all();
+        let evidence =
+            crate::task::verification::derive_verification_from_events(&events, test_command);
+        if !evidence.is_empty() {
+            evidence.insert_into(&mut final_event);
+        }
+    }
     logger
         .append(final_event)
         .map_err(RunnerError::Io)?;

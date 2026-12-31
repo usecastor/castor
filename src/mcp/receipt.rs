@@ -1124,6 +1124,7 @@ mod tests {
         );
 
         let rec = TaskRecord {
+            evidence: Default::default(),
             serving_context: None,
             id: "task_receipt".into(),
             status: TaskStatus::Completed,

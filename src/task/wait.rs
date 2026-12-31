@@ -430,6 +430,7 @@ pub(crate) fn completed_receipt(state: &crate::state::StateDir, rec: &TaskRecord
     if let Some(context) = &rec.serving_context {
         body["serving_context"] = context.clone();
     }
+    crate::task::verification::evidence_for_record(state, rec).insert_into(&mut body);
     body
 }
 
@@ -1115,6 +1116,7 @@ pub(crate) fn task_body(state: &crate::state::StateDir, rec: &TaskRecord) -> ser
     if let Some(context) = &rec.serving_context {
         body["serving_context"] = context.clone();
     }
+    crate::task::verification::evidence_for_record(state, rec).insert_into(&mut body);
     body
 }
 
@@ -1891,6 +1893,7 @@ mod tests {
     fn task_response_carries_full_output() {
         let (state, _guard) = tmp_state();
         let rec = crate::task::registry::TaskRecord {
+            evidence: Default::default(),
             serving_context: None,
             id: "t1".into(),
             status: crate::task::registry::TaskStatus::Completed,
@@ -1933,6 +1936,7 @@ mod tests {
     fn task_response_omits_null_output_and_keeps_reason_on_failure() {
         let (state, _guard) = tmp_state();
         let rec = crate::task::registry::TaskRecord {
+            evidence: Default::default(),
             serving_context: None,
             id: "t2".into(),
             status: crate::task::registry::TaskStatus::Failed,
@@ -1978,6 +1982,7 @@ mod tests {
             crate::task::registry::TaskStatus::Cancelled,
         ] {
             let rec = crate::task::registry::TaskRecord {
+                evidence: Default::default(),
                 serving_context: None,
                 id: "t_sanitize".into(),
                 status,
@@ -2033,6 +2038,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (state, _guard) = tmp_state();
         let rec = crate::task::registry::TaskRecord {
+            evidence: Default::default(),
             serving_context: None,
             id: "t_receipt".into(),
             status: TaskStatus::Completed,
@@ -2072,6 +2078,68 @@ mod tests {
         let (_, body2) = task_response(&state, &rec);
         let v2: serde_json::Value = serde_json::from_str(&body2).unwrap();
         assert_eq!(v2["output"], serde_json::json!(expected));
+    }
+
+    #[test]
+    fn status_wait_and_batch_json_include_structured_verification_evidence() {
+        use crate::task::registry::{TaskReceipt, TaskStatus};
+        let (state, _guard) = tmp_state();
+        let rec = crate::task::registry::TaskRecord {
+            evidence: crate::task::verification::derive_verification_from_events(
+                &[
+                    serde_json::json!({"type":"session_start","test_command":"cargo test"}),
+                    serde_json::json!({"type":"dispatch","tool_calls":[
+                        {"id":"w1","name":"edit_file","arguments":"{\"path\":\"src/lib.rs\"}"},
+                        {"id":"b1","name":"bash","arguments":"{\"command\":\"cargo test\"}"}
+                    ]}),
+                    serde_json::json!({"type":"tool_result","tool_call_id":"w1","name":"edit_file","is_error":false,"output":"ok"}),
+                    serde_json::json!({"type":"tool_result","tool_call_id":"b1","name":"bash","is_error":false,"duration_ms":17,"output":"test result: ok. 4 passed"}),
+                ],
+                None,
+            ),
+            serving_context: None,
+            id: "t_evidence".into(),
+            status: TaskStatus::Completed,
+            reason: None,
+            output: Some("done".into()),
+            prompt: "p".into(),
+            cwd: "/tmp".into(),
+            session_id: "s_evidence".into(),
+            parent_task_id: None,
+            lineage: Vec::new(),
+            depth: 0,
+            role: None,
+            pid: None,
+            pid_scope: None,
+            heartbeat: 0,
+            last_prompt_tokens: None,
+            queue_reason: None,
+            created_at: 0,
+            started_at: None,
+            ended_at: None,
+            #[cfg(feature = "mcp")]
+            baseline: None,
+            receipt: Some(TaskReceipt {
+                diff: "## Workspace Diff\nD".into(),
+                commands: "## Commands Executed\nC".into(),
+            }),
+        };
+        let (_, status_body) = task_response(&state, &rec);
+        let status: serde_json::Value = serde_json::from_str(&status_body).unwrap();
+        let batch = completed_receipt(&state, &rec);
+        for body in [&status, &batch] {
+            assert_eq!(body["edited_paths"], serde_json::json!(["src/lib.rs"]));
+            assert_eq!(body["commands_run"][0]["command"], "cargo test");
+            assert_eq!(body["commands_run"][0]["exit_code"], 0);
+            assert_eq!(body["commands_run"][0]["is_error"], false);
+            assert_eq!(body["commands_run"][0]["duration_ms"], 17);
+            assert_eq!(body["test_command"], "cargo test");
+            assert_eq!(body["test_summary"], "passed");
+            assert_eq!(body["verification"], "verified");
+            // Receipt text is preserved and not duplicated into evidence.
+            assert!(body["output"].as_str().unwrap().contains("done"));
+        }
+        assert_eq!(status["output"], batch["output"]);
     }
 
     /// End-to-end contract over HTTP: a completed `/task/:id/wait` JSON
