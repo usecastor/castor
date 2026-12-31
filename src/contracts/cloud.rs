@@ -316,7 +316,12 @@ flips to RejectedDecomposition, and the client receives:
 model decomposition gatekeeper ... Decompose into a single-concern slice
 (one subsystem, one verification gate) and re-dispatch.` A probe
 failure fails the task as Failed with the unadulterated DgiProbeError
-(fail-closed unless config `dgi_fail_open`). Missing per-model calibration
+(fail-closed unless config `dgi_fail_open`). An ambiguous one-sided probe
+(only one choice present in top_logprobs, so no sound log-odds margin
+exists) is never a calibrated reject/admit: it emits an AMBIGUOUS ledger
+event (`source: ambiguous_one_sided`, `margin: null`) and follows
+`dgi_require_calibration` (default fail-open ADMIT with a loud warning;
+explicit strict fails closed with DgiAmbiguousError). Missing per-model calibration
 follows `dgi_require_calibration` (default fail-open with a loud
 CALIBRATION_MISSING ledger event; explicit strict fails closed with
 DgiCalibrationError; a malformed registry always fails closed). Warm sessions with a

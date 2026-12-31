@@ -44,9 +44,10 @@ const SWEEP: &[f64] = &[
 /// allowed; prevents vacuous/NaN metrics from selecting a threshold.
 const MIN_SAMPLES_PER_LABEL: usize = 5;
 
-/// A very low probe margin makes the production decode retain one-sided
-/// log-odds lower/upper bounds instead of clamping them to the active
-/// threshold, so one probe yields a threshold-independent margin.
+/// A very low probe margin makes the production decode report the raw
+/// two-sided log-odds margin (`delta_z`) rather than only the verdict, so one
+/// probe yields a threshold-independent margin. One-sided top-K probes are
+/// recorded as ambiguous (no margin) and excluded from confusion statistics.
 const PROBE_MARGIN: f64 = -1_000_000.0;
 
 const GOLDEN_SET_PATH: &str = "evals/dgi/golden_set.json";
@@ -61,9 +62,18 @@ struct ProbeRecord {
     category: String,
     source: String,
     ground_truth: String,
-    margin: f64,
+    /// `None` when the production decode returned `DgiVerdict::Ambiguous`
+    /// (one choice side absent from top_logprobs). Ambiguous records are
+    /// excluded from every confusion statistic and tracked separately.
+    margin: Option<f64>,
     source_kind: String,
     latency_ms: u64,
+}
+
+impl ProbeRecord {
+    fn is_ambiguous(&self) -> bool {
+        self.margin.is_none()
+    }
 }
 
 /// A golden-set example as loaded from disk.
@@ -170,21 +180,24 @@ async fn discover_target() -> (castor::config::Config, String, String) {
     (cfg, model, base_url)
 }
 
-fn verdict_at(margin: f64, threshold: f64) -> &'static str {
-    if margin > threshold {
-        "REJECT"
-    } else {
-        "ADMIT"
+fn verdict_at(margin: Option<f64>, threshold: f64) -> &'static str {
+    match margin {
+        Some(margin) if margin > threshold => "REJECT",
+        Some(_) => "ADMIT",
+        None => "AMBIGUOUS",
     }
 }
 
 /// One split's confusion matrix at a threshold. Positive class = OVERLOADED.
+/// Ambiguous records are never folded into TP/FP/TN/FN; they are counted in
+/// `ambiguous` and excluded from every rate.
 #[derive(Debug, Clone, Copy)]
 struct Confusion {
     tp: usize,
     fp: usize,
     tn: usize,
     fn_: usize,
+    ambiguous: usize,
 }
 
 fn confusion(records: &[&ProbeRecord], threshold: f64) -> Confusion {
@@ -193,9 +206,14 @@ fn confusion(records: &[&ProbeRecord], threshold: f64) -> Confusion {
         fp: 0,
         tn: 0,
         fn_: 0,
+        ambiguous: 0,
     };
     for r in records {
-        let predicted_reject = verdict_at(r.margin, threshold) == "REJECT";
+        let Some(margin) = r.margin else {
+            c.ambiguous += 1;
+            continue;
+        };
+        let predicted_reject = verdict_at(Some(margin), threshold) == "REJECT";
         match (r.ground_truth == "OVERLOADED", predicted_reject) {
             (true, true) => c.tp += 1,
             (true, false) => c.fn_ += 1,
@@ -293,15 +311,21 @@ fn is_better_valid(candidate: &Selection, incumbent: &Selection) -> bool {
 /// per label or when no threshold satisfies the false-reject constraint; it
 /// never falls back to an invalid threshold.
 fn select_margin_on_calibration(records: &[&ProbeRecord]) -> Result<Selection, String> {
-    let admit = records
+    let ambiguous = records.iter().filter(|r| r.is_ambiguous()).count();
+    let scored: Vec<&ProbeRecord> = records
+        .iter()
+        .copied()
+        .filter(|r| !r.is_ambiguous())
+        .collect();
+    let admit = scored
         .iter()
         .filter(|r| r.ground_truth == "ADMIT")
         .count();
-    let overloaded = records
+    let overloaded = scored
         .iter()
         .filter(|r| r.ground_truth == "OVERLOADED")
         .count();
-    let unknown = records.len() - admit - overloaded;
+    let unknown = scored.len() - admit - overloaded;
     if unknown != 0 {
         return Err(format!(
             "calibration split has {unknown} examples with an unknown label"
@@ -309,8 +333,8 @@ fn select_margin_on_calibration(records: &[&ProbeRecord]) -> Result<Selection, S
     }
     if admit < MIN_SAMPLES_PER_LABEL || overloaded < MIN_SAMPLES_PER_LABEL {
         return Err(format!(
-            "calibration split has {admit} ADMIT and {overloaded} OVERLOADED examples; \
-             need at least {MIN_SAMPLES_PER_LABEL} of each"
+            "calibration split has {admit} ADMIT and {overloaded} OVERLOADED scored examples \
+             ({ambiguous} ambiguous excluded); need at least {MIN_SAMPLES_PER_LABEL} of each"
         ));
     }
     let mut valid: Option<Selection> = None;
@@ -365,7 +389,11 @@ fn validate_selection(selection: &Selection) -> Result<(), String> {
 }
 
 fn print_sweep_table(name: &str, records: &[&ProbeRecord]) {
-    println!("\n=== margin sweep: {name} (n={}) ===", records.len());
+    let ambiguous = records.iter().filter(|r| r.is_ambiguous()).count();
+    println!(
+        "\n=== margin sweep: {name} (n={}, ambiguous excluded={ambiguous}) ===",
+        records.len()
+    );
     println!(
         "{:>8} | {:>3} {:>3} {:>3} {:>3} | {:>6} {:>6} {:>6} {:>7}",
         "margin", "TP", "FP", "TN", "FN", "prec", "rec", "f1", "frr"
@@ -396,6 +424,7 @@ fn sweep_rows(name: &str, records: &[&ProbeRecord]) -> Vec<Value> {
                 "split": name,
                 "margin": t,
                 "tp": c.tp, "fp": c.fp, "tn": c.tn, "fn": c.fn_,
+                "ambiguous": c.ambiguous,
                 "precision": precision(&c),
                 "recall": recall(&c),
                 "f1": f1(&c),
@@ -413,6 +442,7 @@ fn confusion_row(name: &str, s: &Selection) -> Value {
         "fp": s.confusion.fp,
         "tn": s.confusion.tn,
         "fn": s.confusion.fn_,
+        "ambiguous": s.confusion.ambiguous,
         "precision": s.precision,
         "recall": s.recall,
         "f1": s.f1,
@@ -441,19 +471,32 @@ async fn probe_all(
         .await
         .unwrap_or_else(|e| panic!("probe {} ({}) failed: {e}", ex.id, ex.split));
         let latency_ms = started.elapsed().as_millis() as u64;
-        let Some(margin) = eval.margin else {
-            panic!(
-                "probe {} ({}) returned no log-odds margin (source={}); \
-                 the serving engine must return token-0 logprobs for calibration",
-                ex.id, ex.split, eval.source
-            );
-        };
-        if !margin.is_finite() {
-            panic!(
-                "probe {} ({}) returned a non-finite margin ({margin})",
+        let margin = if eval.verdict.is_ambiguous() {
+            // One-sided top_logprobs: no sound delta_z exists. Keep the
+            // record with margin None so it is excluded from confusion
+            // statistics and counted separately as ambiguous.
+            assert_eq!(
+                eval.margin, None,
+                "probe {} ({}) ambiguous outcome must not carry a margin",
                 ex.id, ex.split
             );
-        }
+            None
+        } else {
+            let Some(margin) = eval.margin else {
+                panic!(
+                    "probe {} ({}) returned no log-odds margin (source={}); \
+                     the serving engine must return token-0 logprobs for calibration",
+                    ex.id, ex.split, eval.source
+                );
+            };
+            if !margin.is_finite() {
+                panic!(
+                    "probe {} ({}) returned a non-finite margin ({margin})",
+                    ex.id, ex.split
+                );
+            }
+            Some(margin)
+        };
         out.push(ProbeRecord {
             id: ex.id.clone(),
             split: ex.split.clone(),
@@ -609,8 +652,21 @@ fn make_probe(id: &str, label: &str, margin: f64) -> ProbeRecord {
         category: String::new(),
         source: String::new(),
         ground_truth: label.to_string(),
-        margin,
+        margin: Some(margin),
         source_kind: "probe".to_string(),
+        latency_ms: 0,
+    }
+}
+
+fn make_ambiguous_probe(id: &str, label: &str) -> ProbeRecord {
+    ProbeRecord {
+        id: id.to_string(),
+        split: CALIBRATION_FIT_SPLIT.to_string(),
+        category: String::new(),
+        source: String::new(),
+        ground_truth: label.to_string(),
+        margin: None,
+        source_kind: "ambiguous_one_sided".to_string(),
         latency_ms: 0,
     }
 }
@@ -677,6 +733,60 @@ fn selection_uses_calibration_false_reject_constraint_not_raw_f1() {
     );
     assert_eq!(selected.margin, 0.5);
     assert_eq!(selected.confusion.fp, 0);
+}
+
+#[test]
+fn selection_excludes_ambiguous_examples_transparently() {
+    let mut records = Vec::new();
+    for i in 0..9 {
+        records.push(make_probe(&format!("a{i}"), "ADMIT", -1.0));
+    }
+    records.push(make_probe("a9", "ADMIT", 0.4));
+    for i in 0..5 {
+        records.push(make_probe(
+            &format!("o{i}"),
+            "OVERLOADED",
+            0.45 + i as f64 * 0.01,
+        ));
+    }
+    // Ambiguous examples must not enter the confusion matrix or flip the
+    // selected threshold; they are tracked in `ambiguous`.
+    records.push(make_ambiguous_probe("amb_a", "ADMIT"));
+    records.push(make_ambiguous_probe("amb_o", "OVERLOADED"));
+
+    let refs: Vec<&ProbeRecord> = records.iter().collect();
+    let selected = select_margin_on_calibration(&refs)
+        .expect("ambiguous examples are excluded, valid threshold remains");
+    assert_eq!(selected.margin, 0.5);
+    assert_eq!(selected.confusion.tp, 0);
+    assert_eq!(selected.confusion.fp, 0);
+    assert_eq!(selected.confusion.tn, 10);
+    assert_eq!(selected.confusion.fn_, 5);
+    assert_eq!(selected.confusion.ambiguous, 2);
+
+    // Ambiguous examples never count toward the per-label sample minimum.
+    let mut too_few = Vec::new();
+    for i in 0..4 {
+        too_few.push(make_probe(&format!("a{i}"), "ADMIT", -1.0));
+    }
+    for i in 0..5 {
+        too_few.push(make_probe(&format!("o{i}"), "OVERLOADED", 1.0));
+    }
+    too_few.push(make_ambiguous_probe("amb_a", "ADMIT"));
+    let refs: Vec<&ProbeRecord> = too_few.iter().collect();
+    let err = select_margin_on_calibration(&refs)
+        .expect_err("ambiguous examples must not satisfy MIN_SAMPLES_PER_LABEL");
+    assert!(err.contains("ambiguous excluded"), "unexpected error: {err}");
+
+    // Records preserve the distinction (verdict AMBIGUOUS, margin null).
+    let amb = &records[15];
+    let rec = record_json(amb, 0.5);
+    assert_eq!(rec["verdict"], json!("AMBIGUOUS"));
+    assert_eq!(rec["margin"], json!(null));
+    assert_eq!(rec["probe_source"], json!("ambiguous_one_sided"));
+    let scored = record_json(&records[0], 0.5);
+    assert_eq!(scored["verdict"], json!("ADMIT"));
+    assert_eq!(scored["margin"], json!(-1.0));
 }
 
 #[test]
@@ -1362,6 +1472,7 @@ async fn live_dgi_calibration_sweep() {
                 "sweep": sweep_rows(CALIBRATION_EVAL_SPLIT, &holdout_refs),
             },
         },
+        "ambiguous_examples": records.iter().filter(|r| r.is_ambiguous()).count(),
         "latency_ms": {"p50": p50_ms, "p95": p95_ms, "min": min_ms, "n": records.len()},
         "date": chrono::Utc::now().to_rfc3339(),
         "dgi_reasoning_effort": cfg.dgi_reasoning_effort,

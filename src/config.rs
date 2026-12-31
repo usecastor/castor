@@ -298,11 +298,15 @@ pub struct Config {
     pub dgi_fail_open: bool,
     /// When `true`, a missing DGI calibration record for the effective model
     /// (including an unresolvable serving model) is a hard
-    /// `DgiCalibrationError` (explicit strict/fail-closed mode). Default
+    /// `DgiCalibrationError`, and an ambiguous one-sided probe outcome
+    /// (`DgiVerdict::Ambiguous`, `margin: None`) is a hard
+    /// `DgiAmbiguousError` (explicit strict/fail-closed mode). Default
     /// `false`: missing calibration admits the dispatch (with a loud warning
-    /// and a `CALIBRATION_MISSING` ledger event) until live-calibrated records
-    /// ship. A malformed/invalid registry always fails closed regardless of
-    /// this flag. Env: `CASTOR_DGI_REQUIRE_CALIBRATION`.
+    /// and a `CALIBRATION_MISSING` ledger event) and ambiguous probe outcomes
+    /// admit with a loud warning plus a distinct `AMBIGUOUS` ledger event
+    /// (never counted as calibrated ADMIT evidence). A malformed/invalid
+    /// registry always fails closed regardless of this flag. Env:
+    /// `CASTOR_DGI_REQUIRE_CALIBRATION`.
     pub dgi_require_calibration: bool,
     /// Reasoning open tag the runner strips from assistant content and
     /// sanitizes in tool results. Defaulting to `concat!("<th","ink>")` keeps

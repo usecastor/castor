@@ -79,6 +79,22 @@ selected-margin row and the sweep rows), latency, timestamp, and per-example
 probe results. Selection is computed ONLY on `calibration`; `holdout` is
 reported only.
 
+Scoring (`src/mcp/dgi.rs`): `delta_z = logsumexp(OVER*) - logsumexp(AD*)`
+is computed only when BOTH choice sides have at least one recognized token
+in token-0 `top_logprobs`. When exactly one side is absent, the probe
+returns `DgiVerdict::Ambiguous` with `margin: null` and `source:
+"ambiguous_one_sided"` (no heuristic upper/lower bound is emitted, because
+the accepted spellings of the missing choice are open-ended). Ambiguous
+outcomes are never counted as calibrated ADMIT/REJECT evidence. Default
+policy (`dgi_require_calibration: false`) fails open: the dispatch is
+admitted with a loud warning and a distinct `AMBIGUOUS` ledger event
+(`policy: "fail_open"`, `outcome: "ADMIT"`). Explicit strict mode
+(`dgi_require_calibration: true`) fails closed with `DgiAmbiguousError`. In
+the calibration sweep, ambiguous probes are recorded with `margin: null` /
+`verdict: "AMBIGUOUS"` and excluded from TP/FP/TN/FN and the per-label
+minimum sample count; each confusion row reports them separately in
+`ambiguous`, and the record carries a top-level `ambiguous_examples` count.
+
 Runtime selection (`src/mcp/dgi.rs`): an explicit
 `CASTOR_DGI_REJECT_MARGIN` / `config.json` `dgi_reject_margin` is an
 override; otherwise the registry is validated (schema + policy) and a

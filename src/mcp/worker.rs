@@ -942,7 +942,7 @@ pub async fn run_job_with_engine_core(
                                     tracing::info!(
                                         session_id = %spec.session_id,
                                         model = %model,
-                                        verdict = if eval.verdict.is_reject() { "REJECT" } else { "ADMIT" },
+                                        verdict = eval.verdict.code(),
                                         margin = ?eval.margin,
                                         reject_margin = calibration.margin,
                                         calibration = %calibration.identity(),
@@ -1034,6 +1034,44 @@ pub async fn run_job_with_engine_core(
                 }
             }
         };
+
+        if let crate::mcp::dgi::DgiVerdict::Ambiguous(reason) = &dgi.verdict {
+            let strict = config.dgi_require_calibration;
+            let _ = logger.append(json!({
+                "type": "dgi",
+                "verdict": "AMBIGUOUS",
+                "policy": if strict { "fail_closed" } else { "fail_open" },
+                "outcome": if strict { "REJECT" } else { "ADMIT" },
+                "margin": serde_json::Value::Null,
+                "reject_margin": dgi_calibration.as_ref().map(|c| c.margin),
+                "source": dgi.source,
+                "reason": reason,
+                "calibration": dgi_calibration.as_ref().map(|c| c.identity_json()),
+            }));
+            if strict {
+                let ambiguous_msg = format!(
+                    "DgiAmbiguousError: DGI probe was inconclusive (one choice side absent from top_logprobs): {reason}"
+                );
+                tracing::warn!(
+                    session_id = %spec.session_id,
+                    reason = %reason,
+                    "[dgi] AMBIGUOUS probe outcome; rejecting dispatch \
+                     (dgi_require_calibration=true strict fail-closed mode)"
+                );
+                let _ = registry
+                    .transition(&spec.task_id, TaskStatus::Failed, Some(ambiguous_msg.clone()))
+                    .await;
+                terminal_guard.write();
+                return Err(ambiguous_msg);
+            }
+            tracing::warn!(
+                session_id = %spec.session_id,
+                reason = %reason,
+                "[dgi] AMBIGUOUS probe outcome (only one choice side present in top_logprobs); \
+                 admitting dispatch under default fail-open policy and NOT counting this as a \
+                 calibrated ADMIT. Set dgi_require_calibration=true for strict fail-closed."
+            );
+        }
 
         if let crate::mcp::dgi::DgiVerdict::Reject(sigs) = &dgi.verdict {
             let body = sigs
@@ -1232,14 +1270,18 @@ pub async fn run_job_with_engine_core(
     }
     let _ = logger.append(session_start);
     if let Some(ref dgi) = dgi_telemetry {
-        let _ = logger.append(json!({
-            "type": "dgi",
-            "verdict": if dgi.verdict.is_reject() { "REJECT" } else { "ADMIT" },
-            "margin": dgi.margin,
-            "reject_margin": dgi_calibration.as_ref().map(|c| c.margin),
-            "source": dgi.source,
-            "calibration": dgi_calibration.as_ref().map(|c| c.identity_json()),
-        }));
+        // Ambiguous outcomes already logged their policy-resolved event above;
+        // never relabel them as an ordinary ADMIT/REJECT statistic.
+        if !dgi.verdict.is_ambiguous() {
+            let _ = logger.append(json!({
+                "type": "dgi",
+                "verdict": dgi.verdict.code(),
+                "margin": dgi.margin,
+                "reject_margin": dgi_calibration.as_ref().map(|c| c.margin),
+                "source": dgi.source,
+                "calibration": dgi_calibration.as_ref().map(|c| c.identity_json()),
+            }));
+        }
     }
 
     // 6. Initialize optional extensions and composite tool executor. A spawn
@@ -2731,6 +2773,199 @@ mod tests {
             dgi_events[0]
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One-sided top_logprobs (ADMIT only, OVERLOADED absent) is an
+    /// ambiguous probe outcome. Default policy fails open: the dispatch runs,
+    /// the ledger carries a distinct AMBIGUOUS event with null margin, and it
+    /// is never recorded as a calibrated ADMIT statistic.
+    #[tokio::test]
+    async fn dgi_ambiguous_probe_fails_open_by_default() {
+        let (state, dir, _guard) = tmp_state();
+        let registry = TaskRegistry::new(&state);
+        let task_id = registry
+            .create("dgi ambiguous fail open", dir.to_str().unwrap(), "sess_dgi_amb_fo")
+            .await
+            .unwrap();
+        let spec = JobSpec {
+            task_id: task_id.clone(),
+            prompt: "fix something".to_string(),
+            cwd: dir.to_str().unwrap().to_string(),
+            session_id: "sess_dgi_amb_fo".to_string(),
+            reasoning_effort: None,
+            extensions: None,
+            skills: None,
+            test_command: None,
+            timeout_ms: None,
+            read_only: false,
+            overrides: Default::default(),
+        };
+
+        use axum::Json;
+        use axum::Router;
+        use axum::routing::post;
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                Json(serde_json::json!({
+                    "choices": [{
+                        "finish_reason": "length",
+                        "message": {"content": "AD"},
+                        "logprobs": {"content": [{
+                            "token": "AD", "logprob": -0.1,
+                            "top_logprobs": [
+                                {"token": "AD", "logprob": -0.1},
+                                {"token": "The", "logprob": -4.0}
+                            ]
+                        }]}
+                    }]
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let mut config = hermetic_non_dgi_config(&dir);
+        config.base_url = Some(format!("http://{addr}/v1"));
+        config.model = Some("test-model".to_string());
+        config.dgi_enabled = true;
+        config.dgi_reject_margin_explicit = true;
+        config.dgi_reject_margin = -1.5;
+        config.dgi_require_calibration = false;
+
+        let engine = ScriptedEngine {
+            responses: tokio::sync::Mutex::new(VecDeque::from(vec![finish_completion(
+                "admitted despite ambiguous probe",
+            )])),
+        };
+        let res = run_job_with_engine(
+            &spec,
+            &state,
+            &config,
+            &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>),
+            None,
+            &receipt::Baseline::default(),
+        )
+        .await
+        .expect("default policy must admit an ambiguous probe");
+        assert_eq!(res, "admitted despite ambiguous probe");
+        let rec = registry.get(&task_id).await.unwrap();
+        assert_eq!(rec.status, TaskStatus::Completed);
+        let raw = std::fs::read_to_string(
+            state
+                .sessions()
+                .join("sess_dgi_amb_fo")
+                .join("events.jsonl"),
+        )
+        .expect("ledger must exist");
+        assert!(
+            raw.contains("\"verdict\":\"AMBIGUOUS\"")
+                && raw.contains("\"source\":\"ambiguous_one_sided\"")
+                && raw.contains("\"policy\":\"fail_open\"")
+                && raw.contains("\"outcome\":\"ADMIT\"")
+                && raw.contains("\"margin\":null"),
+            "ambiguous fail-open must log a distinct AMBIGUOUS event, ledger was: {raw}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Explicit strict mode (`dgi_require_calibration = true`) fails closed
+    /// on an ambiguous probe with `DgiAmbiguousError` and a distinct ledger
+    /// event.
+    #[tokio::test]
+    async fn dgi_ambiguous_probe_fails_closed_in_strict_mode() {
+        let (state, dir, _guard) = tmp_state();
+        let registry = TaskRegistry::new(&state);
+        let task_id = registry
+            .create("dgi ambiguous fail closed", dir.to_str().unwrap(), "sess_dgi_amb_fc")
+            .await
+            .unwrap();
+        let spec = JobSpec {
+            task_id: task_id.clone(),
+            prompt: "fix something".to_string(),
+            cwd: dir.to_str().unwrap().to_string(),
+            session_id: "sess_dgi_amb_fc".to_string(),
+            reasoning_effort: None,
+            extensions: None,
+            skills: None,
+            test_command: None,
+            timeout_ms: None,
+            read_only: false,
+            overrides: Default::default(),
+        };
+
+        use axum::Json;
+        use axum::Router;
+        use axum::routing::post;
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                Json(serde_json::json!({
+                    "choices": [{
+                        "finish_reason": "length",
+                        "message": {"content": "OVER"},
+                        "logprobs": {"content": [{
+                            "token": "OVER", "logprob": -0.1,
+                            "top_logprobs": [
+                                {"token": "OVER", "logprob": -0.1},
+                                {"token": "The", "logprob": -4.0}
+                            ]
+                        }]}
+                    }]
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let mut config = hermetic_non_dgi_config(&dir);
+        config.base_url = Some(format!("http://{addr}/v1"));
+        config.model = Some("test-model".to_string());
+        config.dgi_enabled = true;
+        config.dgi_reject_margin_explicit = true;
+        config.dgi_reject_margin = -1.5;
+        config.dgi_require_calibration = true;
+
+        let engine = ScriptedEngine {
+            responses: tokio::sync::Mutex::new(VecDeque::new()),
+        };
+        let err = run_job_with_engine(
+            &spec,
+            &state,
+            &config,
+            &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>),
+            None,
+            &receipt::Baseline::default(),
+        )
+        .await
+        .expect_err("strict mode must fail closed on an ambiguous probe");
+        assert!(
+            err.starts_with("DgiAmbiguousError:"),
+            "expected DgiAmbiguousError, got: {err}"
+        );
+        let rec = registry.get(&task_id).await.unwrap();
+        assert_eq!(rec.status, TaskStatus::Failed);
+        let raw = std::fs::read_to_string(
+            state
+                .sessions()
+                .join("sess_dgi_amb_fc")
+                .join("events.jsonl"),
+        )
+        .expect("ledger must exist");
+        assert!(
+            raw.contains("\"verdict\":\"AMBIGUOUS\"")
+                && raw.contains("\"source\":\"ambiguous_one_sided\"")
+                && raw.contains("\"policy\":\"fail_closed\"")
+                && raw.contains("\"outcome\":\"REJECT\""),
+            "ambiguous strict mode must log a fail_closed AMBIGUOUS event, ledger was: {raw}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

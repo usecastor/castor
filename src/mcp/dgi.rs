@@ -25,15 +25,19 @@
 //!
 //! Scoring reads token 0 (`logprobs.content[0].top_logprobs`) directly:
 //! `delta_z = logsumexp(OVER*) - logsumexp(AD*)` over the choice-prefix
-//! BPE fragments, rejecting iff `delta_z > reject_margin`. When a choice
-//! falls outside top-K, one-sided bounds are used with the same strict rule:
-//! ADMIT-only gives an upper bound `ub` (admit iff `ub <= reject_margin`,
-//! otherwise reject), OVERLOADED-only gives a lower bound `lb` (reject iff
-//! `lb > reject_margin`, otherwise admit), valid for zero and negative
-//! thresholds alike. A missing side's logsumexp is bounded by
-//! `floor_lp + ln(potential_fragment_count)` (the sum of every possible
-//! fragment for that choice, each bounded by the top-K floor), never by a
-//! single fragment. The effective reject margin comes from the per-model
+//! BPE fragments, rejecting iff `delta_z > reject_margin`. `delta_z` is
+//! computed ONLY when BOTH sides have at least one recognized token in the
+//! returned top_logprobs. When exactly one side is absent, no sound bound can
+//! be derived from the top-K floor (the set of accepted spellings of the
+//! missing choice is open-ended), so the probe returns
+//! `DgiVerdict::Ambiguous` with `margin: None` and
+//! `source: "ambiguous_one_sided"` and never emits a fabricated margin or
+//! verdict. Ambiguous outcomes are never counted as calibrated reject/admit
+//! evidence. Policy for ambiguous outcomes: by default
+//! (`dgi_require_calibration == false`) fail open (admit the dispatch) with a
+//! loud warning and an `AMBIGUOUS` ledger event; explicit strict mode
+//! (`dgi_require_calibration == true`) fails closed with `DgiAmbiguousError`.
+//! The effective reject margin comes from the per-model
 //! calibration record for the effective serving model (keyed by model id,
 //! rubric hash, probe-shape hash -- over post-strip `extra_body`,
 //! reasoning effort and decode contract -- and golden split hashes), or from
@@ -850,20 +854,37 @@ pub struct DgiEvaluation {
     pub source: &'static str,
 }
 
-/// Verdict of the DGI Gatekeeper for a dispatch prompt. Strictly binary: the
-/// gate either admits a bounded single-concern spec or fails fast on a
-/// monolithic multi-subsystem dispatch.
+/// Verdict of the DGI Gatekeeper for a dispatch prompt: admits a bounded
+/// single-concern spec, fails fast on a monolithic multi-subsystem dispatch,
+/// or reports an inconclusive probe that must never be counted as a
+/// calibrated admit/reject.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DgiVerdict {
     /// Bounded single-concern spec: proceed without commentary.
     Admit,
     /// The model classified an overloaded dispatch: fail fast.
     Reject(Vec<String>),
+    /// Inconclusive: `top_logprobs` contained only one choice side, so
+    /// `delta_z` has no sound bound. Carries the human-readable reason.
+    Ambiguous(String),
 }
 
 impl DgiVerdict {
     pub fn is_reject(&self) -> bool {
         matches!(self, Self::Reject(_))
+    }
+
+    pub fn is_ambiguous(&self) -> bool {
+        matches!(self, Self::Ambiguous(_))
+    }
+
+    /// Stable verdict code for telemetry/ledger/calibration records.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Admit => "ADMIT",
+            Self::Reject(_) => "REJECT",
+            Self::Ambiguous(_) => "AMBIGUOUS",
+        }
     }
 }
 
@@ -925,49 +946,25 @@ fn choice_side(tok: &str) -> Option<bool> {
     None
 }
 
-/// Every distinct canonical BPE prefix that [`choice_side`] classifies as an
-/// ADMIT fragment (`A`, `AD`, `ADM`, `ADMI`, `ADMIT`).
-const ADMIT_POTENTIAL_FRAGMENTS: &[&str] = &["A", "AD", "ADM", "ADMI", "ADMIT"];
-
-/// Every distinct canonical BPE prefix that [`choice_side`] classifies as an
-/// OVERLOADED fragment (`O` through `OVERLOADED`).
-const OVERLOADED_POTENTIAL_FRAGMENTS: &[&str] = &[
-    "O",
-    "OV",
-    "OVE",
-    "OVER",
-    "OVERL",
-    "OVERLO",
-    "OVERLOA",
-    "OVERLOAD",
-    "OVERLOADE",
-    "OVERLOADED",
-];
-
-/// Upper bound on the logsumexp of a missing choice side. Every token outside
-/// top-K has logprob <= `floor_lp`, and there may be up to one distinct token
-/// per potential fragment of that choice, so the sum is bounded by
-/// `potential_fragment_count * exp(floor_lp)`:
-/// `logsumexp(missing_side) <= floor_lp + ln(potential_fragment_count)`.
-fn missing_side_logsumexp_upper_bound(floor_lp: f64, is_admit_side: bool) -> f64 {
-    let count = if is_admit_side {
-        ADMIT_POTENTIAL_FRAGMENTS.len()
-    } else {
-        OVERLOADED_POTENTIAL_FRAGMENTS.len()
-    };
-    floor_lp + (count as f64).ln()
-}
+/// Source code for a probe scored with both choice sides present.
+pub const PROBE_SOURCE: &str = "probe";
+/// Source code for an inconclusive one-sided token-0 `top_logprobs` result.
+pub const AMBIGUOUS_ONE_SIDED_SOURCE: &str = "ambiguous_one_sided";
 
 /// Binary log-odds decision rule: `delta_z = logsumexp(OVER*) -
 /// logsumexp(AD*)` measured on the verdict token's `top_logprobs`. Reject
 /// when `delta_z > reject_margin`; otherwise admit. Supports multi-token BPE
-/// prefixes (`AD`/`OVER`) via `logsumexp`, and handles one-sided top-K
-/// truncation with a valid multi-fragment floor bound:
-/// `logsumexp(missing_side) <= floor_lp + ln(potential_fragments)`.
+/// prefixes (`AD`/`OVER`) via `logsumexp`.
+///
+/// `delta_z` is computed ONLY when both sides have at least one recognized
+/// token. When exactly one side is absent, no sound bound exists from the
+/// top-K floor (the accepted spellings of the missing choice are open-ended),
+/// so the result is `DgiVerdict::Ambiguous` with `margin: None` and
+/// `source: "ambiguous_one_sided"` -- never a fabricated bound or verdict.
 fn verdict_and_margin_from_top_logprobs(
     top_logprobs: &serde_json::Value,
     reject_margin: f64,
-) -> Result<(DgiVerdict, f64), String> {
+) -> Result<DgiEvaluation, String> {
     let Some(arr) = top_logprobs.as_array() else {
         return Err("top_logprobs empty or unrecognized format".to_string());
     };
@@ -985,10 +982,8 @@ fn verdict_and_margin_from_top_logprobs(
 
     let mut p_admit: Option<f64> = None;
     let mut p_over: Option<f64> = None;
-    let mut floor_lp = f64::INFINITY;
 
     for (tok, lp) in &pairs {
-        floor_lp = floor_lp.min(*lp);
         if let Some(is_admit) = choice_side(tok) {
             if is_admit {
                 p_admit = Some(logsumexp(p_admit, *lp));
@@ -1002,53 +997,35 @@ fn verdict_and_margin_from_top_logprobs(
         (Some(a), Some(o)) => {
             let delta_z = o - a;
             if delta_z > reject_margin {
-                Ok((
-                    DgiVerdict::Reject(vec![format!(
+                Ok(DgiEvaluation {
+                    verdict: DgiVerdict::Reject(vec![format!(
                         "Model-classified monolithic multi-subsystem dispatch (OVERLOADED, log-odds margin {delta_z:.3} > {reject_margin})"
                     )]),
-                    delta_z,
-                ))
+                    margin: Some(delta_z),
+                    source: PROBE_SOURCE,
+                })
             } else {
-                Ok((DgiVerdict::Admit, delta_z))
+                Ok(DgiEvaluation {
+                    verdict: DgiVerdict::Admit,
+                    margin: Some(delta_z),
+                    source: PROBE_SOURCE,
+                })
             }
         }
-        // Only ADMIT appeared in top-K: OVERLOADED logsumexp is bounded above
-        // by the missing-side fragment bound; the observed ADMIT sum is a
-        // lower bound on the true ADMIT sum, so
-        // delta_z <= over_ub - a = ub. Apply the same strict decision rule
-        // (reject iff ub > reject_margin); valid for any sign of the margin.
-        (Some(a), None) => {
-            let over_ub = missing_side_logsumexp_upper_bound(floor_lp, false);
-            let ub = over_ub - a;
-            if ub > reject_margin {
-                Ok((
-                    DgiVerdict::Reject(vec![format!(
-                        "Model-classified monolithic multi-subsystem dispatch (OVERLOADED, upper-bound margin {ub:.3} > {reject_margin})"
-                    )]),
-                    ub,
-                ))
-            } else {
-                Ok((DgiVerdict::Admit, ub))
-            }
-        }
-        // Only OVERLOADED appeared in top-K: the observed OVERLOADED sum is a
-        // lower bound and ADMIT logsumexp is bounded above by the missing-side
-        // fragment bound, so delta_z >= o - admit_ub = lb. Reject only when
-        // that lower bound proves delta_z > reject_margin; otherwise admit.
-        (None, Some(o)) => {
-            let admit_ub = missing_side_logsumexp_upper_bound(floor_lp, true);
-            let lb = o - admit_ub;
-            if lb > reject_margin {
-                Ok((
-                    DgiVerdict::Reject(vec![format!(
-                        "Model-classified monolithic multi-subsystem dispatch (OVERLOADED, lower-bound margin {lb:.3} > {reject_margin})"
-                    )]),
-                    lb,
-                ))
-            } else {
-                Ok((DgiVerdict::Admit, lb))
-            }
-        }
+        (Some(_), None) => Ok(DgiEvaluation {
+            verdict: DgiVerdict::Ambiguous(
+                "top_logprobs contained ADMIT-recognized tokens only; OVERLOADED side absent so delta_z has no sound bound".to_string(),
+            ),
+            margin: None,
+            source: AMBIGUOUS_ONE_SIDED_SOURCE,
+        }),
+        (None, Some(_)) => Ok(DgiEvaluation {
+            verdict: DgiVerdict::Ambiguous(
+                "top_logprobs contained OVERLOADED-recognized tokens only; ADMIT side absent so delta_z has no sound bound".to_string(),
+            ),
+            margin: None,
+            source: AMBIGUOUS_ONE_SIDED_SOURCE,
+        }),
         (None, None) => Err("top_logprobs missing probe choices".into()),
     }
 }
@@ -1058,15 +1035,15 @@ fn verdict_from_logprobs(
     top_logprobs: &serde_json::Value,
     reject_margin: f64,
 ) -> Result<DgiVerdict, String> {
-    verdict_and_margin_from_top_logprobs(top_logprobs, reject_margin).map(|(v, _)| v)
+    verdict_and_margin_from_top_logprobs(top_logprobs, reject_margin).map(|e| e.verdict)
 }
 
 /// Score token 0 directly: `choices[0].logprobs.content[0].top_logprobs` is
 /// the single-forward-pass verdict logit for the 1-token classifier.
-fn token0_verdict_and_margin(
+fn token0_evaluation(
     choice: &serde_json::Value,
     reject_margin: f64,
-) -> Option<(DgiVerdict, f64)> {
+) -> Option<DgiEvaluation> {
     let step = choice.get("logprobs")?.get("content")?.get(0)?;
     let top = step.get("top_logprobs")?.as_array()?;
     verdict_and_margin_from_top_logprobs(&serde_json::Value::Array(top.clone()), reject_margin).ok()
@@ -1223,12 +1200,8 @@ fn decode_probe_response_with_margin(
             ));
         }
     }
-    if let Some((verdict, margin)) = token0_verdict_and_margin(choice, reject_margin) {
-        return Ok(DgiEvaluation {
-            verdict,
-            margin: Some(margin),
-            source: "probe",
-        });
+    if let Some(eval) = token0_evaluation(choice, reject_margin) {
+        return Ok(eval);
     }
     // Logprobs-less backend: discrete token-0 / content prefix verdict.
     let content = choice["message"]["content"]
@@ -1483,21 +1456,48 @@ mod tests {
     }
 
     #[test]
-    fn one_sided_top_logprobs_bounds_missing_choice() {
-        // Only AD appeared in top-20; floor is -7.13 -> margin <= -7.12 < -1.5 -> Admit.
-        let top = json!([
+    fn one_sided_top_logprobs_is_ambiguous_without_fake_margin() {
+        // Both counterexample directions: many spellings of the missing side
+        // are accepted by choice_side (case/space/quote/punctuation variants),
+        // so floor_lp + ln(count) is not an upper bound. Never emit a margin
+        // or reject/admit verdict for one-sided top-K.
+        let admit_only = json!([
+            {"token": "AD", "logprob": -0.1},
+            {"token": "The", "logprob": -4.0},
+            {"token": "short", "logprob": -4.0}
+        ]);
+        let eval = verdict_and_margin_from_top_logprobs(&admit_only, -1.5).unwrap();
+        assert!(eval.verdict.is_ambiguous(), "{eval:?}");
+        assert_eq!(eval.verdict.code(), "AMBIGUOUS");
+        assert_eq!(eval.margin, None);
+        assert_eq!(eval.source, AMBIGUOUS_ONE_SIDED_SOURCE);
+
+        let over_only = json!([
+            {"token": "OVER", "logprob": -0.1},
+            {"token": "The", "logprob": -4.0},
+            {"token": "short", "logprob": -4.0}
+        ]);
+        let eval = verdict_and_margin_from_top_logprobs(&over_only, -1.5).unwrap();
+        assert!(eval.verdict.is_ambiguous(), "{eval:?}");
+        assert_eq!(eval.verdict.code(), "AMBIGUOUS");
+        assert_eq!(eval.margin, None);
+        assert_eq!(eval.source, AMBIGUOUS_ONE_SIDED_SOURCE);
+        // Also ambiguous even with a strong floor where the old heuristic
+        // would have claimed a confident ADMIT/REJECT.
+        let strong_admit_only = json!([
             {"token": "AD", "logprob": -0.0075},
-            {"token": "ADM", "logprob": -5.88},
             {"token": "The", "logprob": -7.13}
         ]);
-        assert_eq!(verdict_from_logprobs(&top, 1.5).unwrap(), DgiVerdict::Admit);
-
-        // Only OVER appeared in top-20; floor is -6.0 -> margin >= 5.9 > 1.5 -> Reject.
-        let top_over = json!([
+        let eval = verdict_and_margin_from_top_logprobs(&strong_admit_only, 1.5).unwrap();
+        assert!(eval.verdict.is_ambiguous());
+        assert_eq!(eval.margin, None);
+        let strong_over_only = json!([
             {"token": "OVER", "logprob": -0.1},
             {"token": "The", "logprob": -6.0}
         ]);
-        assert!(verdict_from_logprobs(&top_over, 1.5).unwrap().is_reject());
+        let eval = verdict_and_margin_from_top_logprobs(&strong_over_only, 1.5).unwrap();
+        assert!(eval.verdict.is_ambiguous());
+        assert_eq!(eval.margin, None);
     }
 
     #[test]
@@ -1789,6 +1789,7 @@ mod tests {
 
     #[tokio::test]
     async fn model_probe_rejects_on_overloaded() {
+        let _guard = CACHE_TEST_LOCK.lock().await;
         let (cfg, http) = probe_config_with_server(json!({
             "choices": [{
                 "finish_reason": "length",
@@ -1812,6 +1813,7 @@ mod tests {
 
     #[tokio::test]
     async fn model_probe_admits_on_admissible() {
+        let _guard = CACHE_TEST_LOCK.lock().await;
         let (cfg, http) = probe_config_with_server(json!({
             "choices": [{
                 "finish_reason": "length",
@@ -1837,8 +1839,8 @@ mod tests {
 
     #[tokio::test]
     async fn model_probe_requests_logprobs_and_decodes_margin() {
-        // A one-sided top-20 (AD only, strong floor) is a confident admit;
-        // the margin is the one-sided floor bound, always finite.
+        let _guard = CACHE_TEST_LOCK.lock().await;
+        // Both choice sides present in top-20: delta_z = -6.0 - (-0.01).
         let (cfg, http) = probe_config_with_server(json!({
             "choices": [{
                 "finish_reason": "length",
@@ -1847,6 +1849,7 @@ mod tests {
                     "token": "AD", "logprob": -0.01,
                     "top_logprobs": [
                         {"token": "AD", "logprob": -0.01},
+                        {"token": "OVER", "logprob": -6.0},
                         {"token": "The", "logprob": -7.13}
                     ]
                 }]}
@@ -1857,11 +1860,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(eval.verdict, DgiVerdict::Admit);
-        assert!(
-            eval.margin.is_some(),
-            "margin must be scored from token-0 logprobs"
-        );
-        assert!(eval.margin.unwrap() < 0.0);
+        assert_eq!(eval.margin, Some(-5.99));
+        assert_eq!(eval.source, PROBE_SOURCE);
     }
 
     #[test]
@@ -2060,118 +2060,58 @@ mod tests {
     }
 
     #[test]
-    fn one_sided_bounds_account_for_multiple_missing_fragments() {
-        // Two ADMIT fragments are present; the missing OVERLOADED side can
-        // contribute every OVERLOADED fragment, not just one.
-        let top = json!([
-            {"token": "AD", "logprob": -0.1},
-            {"token": "ADM", "logprob": -4.0},
-            {"token": "The", "logprob": -4.3}
+    fn both_sides_present_boundaries_at_margin_zero_and_negative_two() {
+        // margin 0: delta_z == 0 admits (reject iff >), delta_z > 0 rejects.
+        let tie = json!([
+            {"token": "AD", "logprob": -1.0},
+            {"token": "OVER", "logprob": -1.0}
         ]);
-        let a = logsumexp(Some(-0.1), -4.0);
-        let over_ub = missing_side_logsumexp_upper_bound(-4.3, false);
-        let expected_ub = over_ub - a;
-        // A single-missing-fragment bound would be -4.3 - a ~= -4.21 and
-        // wrongly admit at margin -2.0; the multi-fragment bound is > -2.0.
-        assert!(expected_ub > -2.0, "expected ub {expected_ub}");
-        let (verdict, margin) = verdict_and_margin_from_top_logprobs(&top, -2.0).unwrap();
-        assert!(verdict.is_reject());
-        assert!((margin - expected_ub).abs() < 1e-12);
-
-        // Even with a single ADMIT fragment, the missing OVERLOADED side may
-        // contribute two (or more) fragments; the old single-fragment bound
-        // (-4.2) would wrongly admit at margin -2.0, the multi-fragment bound
-        // rejects.
-        let top_single = json!([
-            {"token": "AD", "logprob": -0.1},
-            {"token": "The", "logprob": -4.3}
+        let eval = verdict_and_margin_from_top_logprobs(&tie, 0.0).unwrap();
+        assert_eq!(eval.verdict, DgiVerdict::Admit);
+        assert_eq!(eval.margin, Some(0.0));
+        assert_eq!(eval.source, PROBE_SOURCE);
+        let eval = verdict_and_margin_from_top_logprobs(&tie, -1e-9).unwrap();
+        assert!(eval.verdict.is_reject());
+        let just_over = json!([
+            {"token": "AD", "logprob": -1.0},
+            {"token": "OVER", "logprob": -0.5}
         ]);
-        let single_expected = missing_side_logsumexp_upper_bound(-4.3, false) - (-0.1);
-        assert!(single_expected > -2.0, "expected {single_expected}");
-        let (verdict, margin) =
-            verdict_and_margin_from_top_logprobs(&top_single, -2.0).unwrap();
-        assert!(verdict.is_reject());
-        assert!((margin - single_expected).abs() < 1e-12);
+        let eval = verdict_and_margin_from_top_logprobs(&just_over, 0.0).unwrap();
+        assert!(eval.verdict.is_reject());
+        assert_eq!(eval.margin, Some(0.5));
 
-        // Two OVERLOADED fragments are present; the missing ADMIT side sums
-        // over every ADMIT fragment. The old single-fragment lower bound
-        // (~2.41) would reject at margin 1.5; the valid bound (~0.80) admits.
-        let top_over = json!([
-            {"token": "OVER", "logprob": -0.1},
-            {"token": "OVERL", "logprob": -2.0},
-            {"token": "The", "logprob": -2.5}
+        // margin -2: delta_z == -2 admits (reject iff >), delta_z > -2 rejects.
+        let at_neg_two = json!([
+            {"token": "AD", "logprob": -1.0},
+            {"token": "OVER", "logprob": -3.0}
         ]);
-        let o = logsumexp(Some(-0.1), -2.0);
-        let admit_ub = missing_side_logsumexp_upper_bound(-2.5, true);
-        let expected_lb = o - admit_ub;
-        assert!(expected_lb < 1.5, "expected lb {expected_lb}");
-        let (verdict, margin) = verdict_and_margin_from_top_logprobs(&top_over, 1.5).unwrap();
-        assert_eq!(verdict, DgiVerdict::Admit);
-        assert!((margin - expected_lb).abs() < 1e-12);
-        // The same valid lower bound still proves rejection at margin -2.0.
-        let (verdict, margin) = verdict_and_margin_from_top_logprobs(&top_over, -2.0).unwrap();
-        assert!(verdict.is_reject());
-        assert!((margin - expected_lb).abs() < 1e-12);
-
-        // The potential-fragment counts are the full canonical prefix sets.
-        assert_eq!(ADMIT_POTENTIAL_FRAGMENTS.len(), 5);
-        assert_eq!(OVERLOADED_POTENTIAL_FRAGMENTS.len(), 10);
-    }
-
-    #[test]
-    fn one_sided_bounds_handle_zero_and_negative_two_boundaries() {
-        // ADMIT-only with ub = -2.0 exactly: floor + ln(10) - a = -2.0.
-        let floor = -2.0 - 0.1 - (OVERLOADED_POTENTIAL_FRAGMENTS.len() as f64).ln();
-        let admit_only_ub_neg20 = json!([
-            {"token": "AD", "logprob": -0.1},
-            {"token": "The", "logprob": floor}
+        let eval = verdict_and_margin_from_top_logprobs(&at_neg_two, -2.0).unwrap();
+        assert_eq!(eval.verdict, DgiVerdict::Admit);
+        assert_eq!(eval.margin, Some(-2.0));
+        let eval = verdict_and_margin_from_top_logprobs(&at_neg_two, -2.0 - 1e-9).unwrap();
+        assert!(eval.verdict.is_reject());
+        let above_neg_two = json!([
+            {"token": "AD", "logprob": -1.0},
+            {"token": "OVER", "logprob": -2.5}
         ]);
-        let (v, m) =
-            verdict_and_margin_from_top_logprobs(&admit_only_ub_neg20, -2.0).unwrap();
-        assert_eq!(v, DgiVerdict::Admit, "ub == margin admits (reject iff >)");
-        assert!((m - -2.0).abs() < 1e-12);
-        let (v, m) =
-            verdict_and_margin_from_top_logprobs(&admit_only_ub_neg20, -2.0 - 1e-9).unwrap();
-        assert!(v.is_reject(), "ub just above margin rejects");
-        assert!((m - -2.0).abs() < 1e-12);
+        let eval = verdict_and_margin_from_top_logprobs(&above_neg_two, -2.0).unwrap();
+        assert!(eval.verdict.is_reject());
+        assert_eq!(eval.margin, Some(-1.5));
 
-        // OVERLOADED-only with lb = 0.0 exactly: floor = o - ln(5), so the
-        // missing-ADMIT upper bound equals o. Floating rounding can leave lb a
-        // hair above 0, so probe the strict boundary against the computed
-        // bound: threshold == lb admits (reject iff >), threshold just below
-        // rejects, and margin -2.0 rejects.
-        let floor = -0.1 - (ADMIT_POTENTIAL_FRAGMENTS.len() as f64).ln();
-        let over_only_lb_00 = json!([
-            {"token": "OVER", "logprob": -0.1},
-            {"token": "The", "logprob": floor}
+        // Multi-fragment sums on both sides still score exactly.
+        let multi = json!([
+            {"token": "AD", "logprob": -1.0},
+            {"token": "ADM", "logprob": -3.0},
+            {"token": "OVER", "logprob": -0.5},
+            {"token": "OVERL", "logprob": -2.5}
         ]);
-        let (_, lb) = verdict_and_margin_from_top_logprobs(&over_only_lb_00, -2.0).unwrap();
-        assert!(lb.abs() < 1e-12, "expected lb ~= 0, got {lb}");
-        let (v, m) = verdict_and_margin_from_top_logprobs(&over_only_lb_00, lb).unwrap();
-        assert_eq!(v, DgiVerdict::Admit, "lb == margin admits (reject iff >)");
-        assert!((m - lb).abs() < 1e-12);
-        let (v, _) =
-            verdict_and_margin_from_top_logprobs(&over_only_lb_00, lb - 1e-9).unwrap();
-        assert!(v.is_reject(), "lb just above margin rejects");
-        let (v, m) = verdict_and_margin_from_top_logprobs(&over_only_lb_00, -2.0).unwrap();
-        assert!(v.is_reject());
-        assert!(m.abs() < 1e-12);
-
-        // OVERLOADED-only worst-case lower bound is -ln(5) (~-1.609), which
-        // is always > -2.0: margin -2.0 rejects even when the observed OVER
-        // logprob equals the top-K floor.
-        let over_at_floor = json!([
-            {"token": "OVER", "logprob": -1.0},
-            {"token": "The", "logprob": -1.0}
-        ]);
-        let expected_lb = -(ADMIT_POTENTIAL_FRAGMENTS.len() as f64).ln();
-        let (v, m) = verdict_and_margin_from_top_logprobs(&over_at_floor, -2.0).unwrap();
-        assert!(v.is_reject());
-        assert!((m - expected_lb).abs() < 1e-12);
-        assert!(
-            m > -2.0,
-            "worst-case lower bound must still exceed -2.0 for 5 ADMIT fragments"
-        );
+        let expected = logsumexp(Some(-0.5), -2.5) - logsumexp(Some(-1.0), -3.0);
+        assert!((expected - 0.5).abs() < 1e-12);
+        let eval = verdict_and_margin_from_top_logprobs(&multi, 0.5).unwrap();
+        assert_eq!(eval.margin, Some(expected));
+        assert_eq!(eval.verdict, DgiVerdict::Admit);
+        let eval = verdict_and_margin_from_top_logprobs(&multi, 0.0).unwrap();
+        assert!(eval.verdict.is_reject());
     }
 
     #[test]
@@ -2286,6 +2226,7 @@ mod tests {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
+        let _guard = CACHE_TEST_LOCK.lock().await;
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_ref = calls.clone();
         let app = Router::new().route(
@@ -2415,12 +2356,13 @@ mod tests {
                 .unwrap();
         assert_eq!(discrete, DgiVerdict::Admit);
         assert_eq!(source, "probe");
-        // Token-0 logit margin: ADMIT dominates (top token `AD` at -0.00014
-        // vs alternatives >= -10.4), so the one-sided bound admits confidently.
-        let (verdict, margin) = token0_verdict_and_margin(choice, 0.75)
+        // Token-0 logit margin: both sides are present, ADMIT dominates
+        // (top token `AD` at -0.00014 vs `OVER` at -10.501926).
+        let eval = token0_evaluation(choice, 0.75)
             .expect("live fixture token-0 logprobs must decode");
-        assert_eq!(verdict, DgiVerdict::Admit);
-        assert!(margin.is_finite(), "margin must be a finite score");
+        assert_eq!(eval.verdict, DgiVerdict::Admit);
+        let margin = eval.margin.expect("margin must be a finite score");
+        assert!(margin.is_finite());
         assert!(margin < 0.0);
         // Full response decode end-to-end.
         let eval = decode_probe_response_with_margin(&val, 0.75, false).unwrap();
@@ -2428,27 +2370,27 @@ mod tests {
         assert_eq!(eval.source, "probe");
     }
 
-    /// One-sided ADMIT-only top-K (OVERLOADED absent) is a confident ADMIT,
-    /// never a hard error — even when the floor bound is weaker than the
-    /// margin (the decision stays admit).
+    /// One-sided top-K (either side absent) is an explicit ambiguous outcome,
+    /// never a hard error and never a fabricated calibrated verdict.
     #[test]
-    fn one_sided_admit_topk_is_confident_admit_not_error() {
-        // Strong floor: OVERLOADED bounded below -7 -> confident admit.
-        let top = json!([
+    fn one_sided_topk_is_ambiguous_not_calibrated_verdict() {
+        let admit_only = json!([
             {"token": "AD", "logprob": -0.0075},
             {"token": "The", "logprob": -7.13}
         ]);
-        let (verdict, margin) = verdict_and_margin_from_top_logprobs(&top, 0.75).unwrap();
-        assert_eq!(verdict, DgiVerdict::Admit);
-        assert!(margin < 0.0);
+        let eval = verdict_and_margin_from_top_logprobs(&admit_only, 0.75).unwrap();
+        assert!(eval.verdict.is_ambiguous());
+        assert_eq!(eval.margin, None);
+        assert_eq!(eval.source, AMBIGUOUS_ONE_SIDED_SOURCE);
 
-        // Weak floor (everything else near -0.5): still no hard error.
-        let weak = json!([
-            {"token": "AD", "logprob": -0.01},
-            {"token": "OV", "logprob": -0.5}
+        let over_only = json!([
+            {"token": "OV", "logprob": -0.5},
+            {"token": "The", "logprob": -0.6}
         ]);
-        let (verdict, _) = verdict_and_margin_from_top_logprobs(&weak, 0.75).unwrap();
-        assert_eq!(verdict, DgiVerdict::Admit);
+        let eval = verdict_and_margin_from_top_logprobs(&over_only, 0.75).unwrap();
+        assert!(eval.verdict.is_ambiguous());
+        assert_eq!(eval.margin, None);
+        assert_eq!(eval.source, AMBIGUOUS_ONE_SIDED_SOURCE);
     }
 
     #[test]
@@ -2592,9 +2534,8 @@ mod tests {
         cfg
     }
 
-    /// A stub server response that always decodes to a confident ADMIT
-    /// (one-sided token-0 top-K: AD at -0.01, floor bound far past any
-    /// margin).
+    /// A stub server response that always decodes to a scored ADMIT
+    /// (both choice sides present: AD at -0.01, OVER at -7.13).
     fn admit_response() -> serde_json::Value {
         json!({
             "choices": [{
@@ -2604,7 +2545,7 @@ mod tests {
                     "token": "AD", "logprob": -0.01,
                     "top_logprobs": [
                         {"token": "AD", "logprob": -0.01},
-                        {"token": "The", "logprob": -7.13}
+                        {"token": "OVER", "logprob": -7.13}
                     ]
                 }]}
             }]
