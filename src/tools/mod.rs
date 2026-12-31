@@ -27,6 +27,7 @@ pub mod fs;
 pub mod graph;
 pub mod sandbox;
 pub mod shell;
+mod validate;
 pub mod web;
 
 use std::path::PathBuf;
@@ -59,6 +60,82 @@ const MAX_WEB_SEARCH_NUM_RESULTS: u64 = 50;
 /// [`BASH_TIMEOUT_MS_MAX`]].
 pub fn clamp_bash_timeout_ms(ms: u64) -> u64 {
     ms.clamp(BASH_TIMEOUT_MS_MIN, BASH_TIMEOUT_MS_MAX)
+}
+
+/// Strong failure markers in shell output. Used only by the masked-failure
+/// safety net (see [`detect_masked_failure`]) so ordinary output that merely
+/// mentions a word like "error" is never misclassified.
+const MASKED_FAILURE_MARKERS: &[&str] = &[
+    "test result: FAILED",
+    "error[E",
+    "could not compile",
+    "Traceback (most recent call last)",
+    "FAILED (",
+];
+
+/// Remove quoted spans and escapes from a shell command line so operator
+/// detection only sees actually-shell-parsed syntax. A `|` inside
+/// `grep "a|b"` is data, not a pipe.
+fn shell_unquoted_text(cmd: &str) -> String {
+    let mut out = String::with_capacity(cmd.len());
+    let mut chars = cmd.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                for q in chars.by_ref() {
+                    if q == '\'' {
+                        break;
+                    }
+                }
+                out.push(' ');
+            }
+            '"' => {
+                while let Some(q) = chars.next() {
+                    if q == '\\' {
+                        let _ = chars.next();
+                    } else if q == '"' {
+                        break;
+                    }
+                }
+                out.push(' ');
+            }
+            '\\' => {
+                let _ = chars.next();
+                out.push(' ');
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// True when `cmd` uses a shell construct that can make the shell exit 0 even
+/// though an earlier stage failed: a pipe (`|` / `||`, including the common
+/// `... | tail` and `... || true` idioms), `; true`, or `; exit 0`.
+fn command_can_mask_failure(cmd: &str) -> bool {
+    let unquoted = shell_unquoted_text(cmd);
+    unquoted.contains('|') || unquoted.contains("; true") || unquoted.contains("; exit 0")
+}
+
+/// Masked-failure rule: only when the shell reported exit code 0, the command
+/// line contains a masking construct (a pipe/masking suffix outside quotes),
+/// AND the captured output contains a strong failure marker. This keeps
+/// ordinary `grep "test result: FAILED" file` output (no pipe) from being
+/// misclassified while catching `cargo test 2>&1 | tail` and similar.
+fn detect_masked_failure(
+    cmd: &str,
+    exit_code: i32,
+    stdout: &str,
+    stderr: &str,
+) -> Option<&'static str> {
+    if exit_code != 0 || !command_can_mask_failure(cmd) {
+        return None;
+    }
+    let combined = format!("{stdout}\n{stderr}");
+    MASKED_FAILURE_MARKERS
+        .iter()
+        .copied()
+        .find(|marker| combined.contains(marker))
 }
 
 /// Canonicalize a dot-prefixed builtin tool name: when the name contains `.`
@@ -343,9 +420,13 @@ impl CompositeExecutor {
             .map(|n| n as usize)
             .unwrap_or(80);
 
+        let exit_code = job.exit_code();
         let mut text = String::new();
-        match job.exit_code() {
-            Some(code) => text.push_str(&format!("job {job_id}: exited with code {code}\n")),
+        match exit_code {
+            Some(0) => text.push_str(&format!("job {job_id}: exited with code 0\n")),
+            Some(code) => text.push_str(&format!(
+                "job {job_id}: exited with code {code} (non-zero exit: command failed)\n"
+            )),
             None => text.push_str(&format!("job {job_id}: running\n")),
         }
         for (label, stream) in [
@@ -374,7 +455,13 @@ impl CompositeExecutor {
         if job.truncated() {
             text.push_str("[output truncated: a stream exceeded its capture cap]\n");
         }
-        Ok(ToolOutcome::ok(text))
+        // Reading a finished job with a non-zero exit is a failed tool
+        // outcome; a running job or a clean exit stays a successful read.
+        if exit_code.is_some_and(|code| code != 0) {
+            Ok(ToolOutcome::error(text))
+        } else {
+            Ok(ToolOutcome::ok(text))
+        }
     }
 
     /// `job_kill`: terminate a background job's whole process tree.
@@ -763,6 +850,17 @@ impl ToolExecutor for CompositeExecutor {
             message: format!("invalid JSON args: {e}"),
         })?;
 
+        // Validate built-in arguments against the tool's advertised JSON
+        // schema BEFORE dispatch, so malformed or wrong-typed arguments can
+        // never reach a handler and cause side effects. Extension tools and
+        // unknown names have no built-in schema and are left untouched.
+        if let Some(schema) = validate::builtin_validation_schema(name) {
+            validate::validate_tool_args(&schema, &args).map_err(|message| ToolError::Execute {
+                name: name.to_string(),
+                message,
+            })?;
+        }
+
         match name {
             // Filesystem tools
             "read_file" | "write_file" | "edit_file" | "list_dir" | "search_code" => {
@@ -861,7 +959,23 @@ impl ToolExecutor for CompositeExecutor {
                         if out.truncated {
                             text.push_str("\n[output truncated]");
                         }
-                        Ok(ToolOutcome::ok(text))
+                        // A non-zero shell exit is an execution error while
+                        // preserving the full captured output above.
+                        let mut is_error = out.exit_code != 0;
+                        // Safety net for exit 0 despite a piped/masked failure
+                        // whose output still carries a strong failure marker.
+                        if let Some(marker) =
+                            detect_masked_failure(cmd, out.exit_code, &out.stdout, &out.stderr)
+                        {
+                            use std::fmt::Write;
+                            let _ = write!(
+                                text,
+                                "\n[masked failure: exit code 0 from a command with a pipe/masking operator, but output contains '{}'; treating this command as failed]",
+                                marker
+                            );
+                            is_error = true;
+                        }
+                        Ok(ToolOutcome { text, is_error })
                     }
                     Err(e) => Err(ToolError::Execute {
                         name: name.to_string(),
@@ -2301,5 +2415,311 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("backend exploded"), "{err}");
+    }
+
+    // -- Audit P0 tool-truth regressions -----------------------------------
+
+    #[tokio::test]
+    async fn bash_nonzero_exit_is_error_and_preserves_output() {
+        let (ws, _guard) = temp_workspace();
+        let executor = CompositeExecutor::new(&ws, None).expect("failed to create executor");
+
+        let failed = executor
+            .execute(
+                "bash",
+                r#"{"command":"echo BEFORE_FAIL; echo ERR_LINE >&2; exit 7"}"#,
+            )
+            .await
+            .expect("non-zero bash exits are still Ok(ToolOutcome)");
+        assert!(
+            failed.is_error,
+            "non-zero bash must set is_error: {failed:?}"
+        );
+        assert!(failed.text.contains("(exit code 7)"), "{}", failed.text);
+        assert!(failed.text.contains("BEFORE_FAIL"), "{}", failed.text);
+        assert!(failed.text.contains("ERR_LINE"), "{}", failed.text);
+
+        let clean = executor
+            .execute("bash", r#"{"command":"echo SIMPLE_OK"}"#)
+            .await
+            .unwrap();
+        assert!(!clean.is_error, "exit 0 must stay success: {clean:?}");
+        assert!(clean.text.contains("SIMPLE_OK"), "{}", clean.text);
+    }
+
+    #[tokio::test]
+    async fn bash_pipefail_turns_failing_pipeline_into_error() {
+        let (ws, _guard) = temp_workspace();
+        let executor = CompositeExecutor::new(&ws, None).expect("failed to create executor");
+
+        let out = executor
+            .execute("bash", r#"{"command":"false | cat"}"#)
+            .await
+            .unwrap();
+        assert!(
+            out.is_error,
+            "pipefail must surface false|cat as error: {out:?}"
+        );
+        assert!(out.text.contains("(exit code 1)"), "{}", out.text);
+    }
+
+    #[tokio::test]
+    async fn bash_piped_failure_marker_is_detected_as_masked_failure() {
+        let (ws, _guard) = temp_workspace();
+        let executor = CompositeExecutor::new(&ws, None).expect("failed to create executor");
+
+        for (command, marker) in [
+            (
+                "echo 'test result: FAILED. 0 passed; 1 failed' | tail -1",
+                "test result: FAILED",
+            ),
+            (
+                "printf 'error[E0425]: cannot find value\\n' | cat",
+                "error[E",
+            ),
+            (
+                "echo 'Traceback (most recent call last):' | cat",
+                "Traceback (most recent call last)",
+            ),
+        ] {
+            let out = executor
+                .execute("bash", &json!({ "command": command }).to_string())
+                .await
+                .unwrap();
+            assert!(
+                out.is_error,
+                "piped failure marker '{marker}' must set is_error: {out:?}"
+            );
+            assert!(
+                out.text.contains(marker),
+                "output must be preserved: {}",
+                out.text
+            );
+            assert!(
+                out.text.contains("masked failure"),
+                "clear masked-failure note required: {}",
+                out.text
+            );
+        }
+
+        // Non-piped output that merely contains a marker is not reclassified:
+        // the masked-failure rule is gated on a pipe/masking operator.
+        let quiet = executor
+            .execute("bash", r#"{"command":"echo 'test result: FAILED'"}"#)
+            .await
+            .unwrap();
+        assert!(!quiet.is_error, "non-piped grep-like output: {quiet:?}");
+        assert!(quiet.text.contains("test result: FAILED"), "{}", quiet.text);
+    }
+
+    #[tokio::test]
+    async fn invalid_tool_args_are_rejected_before_side_effects() {
+        let (ws, _guard) = temp_workspace();
+        let existing = ws.join("existing.txt");
+        std::fs::write(&existing, "original content\n").unwrap();
+        let executor = CompositeExecutor::new(&ws, None).expect("failed to create executor");
+
+        let cases: Vec<(&str, &str, &[&str])> = vec![
+            ("search_code", "{}", &["query", "required"]),
+            (
+                "read_file",
+                r#"{"path":"existing.txt","start_line":"1"}"#,
+                &["start_line", "integer"],
+            ),
+            ("read_file", r#"{"path":123}"#, &["path", "string"]),
+            ("bash", "{}", &["command", "required"]),
+            ("bash", r#"{"command":["ls"]}"#, &["command", "string"]),
+            (
+                "list_dir",
+                r#"{"max_depth":"2"}"#,
+                &["max_depth", "integer"],
+            ),
+            (
+                "write_file",
+                r#"{"path":"side_effect.txt","content":42}"#,
+                &["content", "string"],
+            ),
+            (
+                "write_file",
+                r#"{"path":"side_effect.txt","content":"ok","overwrite":"yes"}"#,
+                &["overwrite", "boolean"],
+            ),
+            (
+                "edit_file",
+                r#"{"path":"existing.txt","old_string":1,"new_string":"new"}"#,
+                &["old_string", "string"],
+            ),
+            ("web", r#"{"query":123}"#, &["query", "string"]),
+            ("job", r#"{"kill":"yes"}"#, &["kill", "boolean"]),
+            ("execute", r#"{"code":["1+1"]}"#, &["code", "string"]),
+            ("finish", "{}", &["summary", "required"]),
+            (
+                "finish",
+                r#"{"summary":"done","extra":1}"#,
+                &["unknown parameter", "extra"],
+            ),
+            ("delegate", r#"{"prompt":123}"#, &["prompt", "string"]),
+        ];
+
+        for (tool, args, needles) in cases {
+            let err = executor
+                .execute(tool, args)
+                .await
+                .expect_err(&format!("{tool} {args} must be rejected before dispatch"));
+            let ToolError::Execute { ref message, .. } = err;
+            assert!(message.contains(tool), "error names tool: {message}");
+            for needle in needles {
+                assert!(
+                    message.contains(needle),
+                    "{tool} {args}: error missing '{needle}': {message}"
+                );
+            }
+        }
+
+        assert!(
+            !ws.join("side_effect.txt").exists(),
+            "invalid write_file must not create a file"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&existing).unwrap(),
+            "original content\n",
+            "invalid edit_file must not modify the file"
+        );
+
+        // Valid args still pass validation and reach the handlers.
+        let read = executor
+            .execute(
+                "read_file",
+                r#"{"path":"existing.txt","start_line":1,"end_line":1}"#,
+            )
+            .await
+            .expect("valid read_file args");
+        assert!(read.text.contains("original content"), "{}", read.text);
+        let write = executor
+            .execute("write_file", r#"{"path":"valid.txt","content":"valid"}"#)
+            .await
+            .expect("valid write_file args");
+        assert!(write.text.contains("valid.txt"), "{}", write.text);
+        assert_eq!(
+            std::fs::read_to_string(ws.join("valid.txt")).unwrap(),
+            "valid"
+        );
+    }
+
+    #[cfg(feature = "ast")]
+    #[tokio::test]
+    async fn ast_tool_args_are_validated_before_dispatch() {
+        let (ws, _guard) = temp_workspace();
+        std::fs::write(ws.join("a.rs"), "fn f() {}\n").unwrap();
+        let executor = CompositeExecutor::new(&ws, None).expect("failed to create executor");
+
+        let err = executor
+            .execute("ast_search", r#"{"pattern":"fn f() { $$$BODY }"}"#)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("lang"), "{err}");
+
+        let err = executor
+            .execute("ast_replace", r#"{"pattern":"fn f() { $$$BODY }","lang":"rs"}"#)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("replacement"), "{err}");
+
+        let out = executor
+            .execute(
+                "ast_search",
+                r#"{"pattern":"fn f() { $$$BODY }","lang":"rs"}"#,
+            )
+            .await
+            .expect("valid ast_search args");
+        assert!(out.text.contains("fn f()"), "{}", out.text);
+    }
+
+    #[tokio::test]
+    async fn background_job_nonzero_exit_is_reported_as_error() {
+        let (ws, _guard) = temp_workspace();
+        let executor = CompositeExecutor::new(&ws, None).expect("failed to create executor");
+
+        let started = executor
+            .execute(
+                "bash",
+                r#"{"command":"echo JOB_FAIL_OUT; exit 9","run_in_background":true}"#,
+            )
+            .await
+            .unwrap();
+        assert!(
+            !started.is_error,
+            "spawning a background job succeeds: {started:?}"
+        );
+        let job_id = started
+            .text
+            .split("job ")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .unwrap_or_default()
+            .to_string();
+        assert!(!job_id.is_empty(), "{}", started.text);
+
+        let observed = executor
+            .execute(
+                "job",
+                &json!({"job_id": job_id, "wait_ms": 5000}).to_string(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            observed.is_error,
+            "reading a finished non-zero job is an error: {observed:?}"
+        );
+        assert!(
+            observed.text.contains("exited with code 9"),
+            "{}",
+            observed.text
+        );
+        assert!(
+            observed.text.contains("non-zero exit: command failed"),
+            "{}",
+            observed.text
+        );
+        assert!(observed.text.contains("JOB_FAIL_OUT"), "{}", observed.text);
+    }
+
+    #[tokio::test]
+    async fn background_job_pipefail_reports_nonzero_exit() {
+        let (ws, _guard) = temp_workspace();
+        let executor = CompositeExecutor::new(&ws, None).expect("failed to create executor");
+
+        let started = executor
+            .execute(
+                "bash",
+                r#"{"command":"false | cat","run_in_background":true}"#,
+            )
+            .await
+            .unwrap();
+        let job_id = started
+            .text
+            .split("job ")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .unwrap_or_default()
+            .to_string();
+        assert!(!job_id.is_empty(), "{}", started.text);
+
+        let observed = executor
+            .execute(
+                "job",
+                &json!({"job_id": job_id, "wait_ms": 5000}).to_string(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            observed.is_error,
+            "background pipeline must report pipefail failure: {observed:?}"
+        );
+        assert!(
+            observed.text.contains("exited with code 1"),
+            "{}",
+            observed.text
+        );
     }
 }

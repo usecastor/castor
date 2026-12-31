@@ -936,13 +936,20 @@ async fn run_request(
                 let call_id = parsed.get("id").and_then(Value::as_u64).unwrap_or(0);
                 let outcome = inner.execute(tool, args_json).await;
                 reply = Some(match outcome {
-                    Ok(o) => json!({ "id": call_id, "ok": true, "result": o.text }),
+                    // A nested tool whose executor reported is_error (e.g. a
+                    // non-zero bash exit) is a failed call too: raise in the
+                    // worker and propagate the failure to the outer outcome.
+                    Ok(o) if !o.is_error => {
+                        json!({ "id": call_id, "ok": true, "result": o.text })
+                    }
+                    Ok(o) => json!({ "id": call_id, "ok": false, "error": o.text }),
                     Err(e) => json!({ "id": call_id, "ok": false, "error": e.to_string() }),
                 });
                 continue; // deliver the tool result to the worker, read again
             }
             let text = render_response(&parsed);
-            return Ok(ToolOutcome::ok(text));
+            let is_error = parsed.get("ok").and_then(Value::as_bool) == Some(false);
+            return Ok(ToolOutcome { text, is_error });
         }
     })
     .await
@@ -1533,6 +1540,38 @@ mod tests {
         // The cut window is entries 6..=15; "5. write_file" is a substring of
         // "15. write_file", so assert on the line-initial form.
         assert!(!report.contains("\n5. write_file"), "oldest cut: {report}");
+    }
+
+    #[tokio::test]
+    async fn nested_bash_nonzero_propagates_is_error() {
+        let (ws, _guard) = temp_workspace();
+        let exec = CompositeExecutor::new(&ws, None).unwrap();
+        let outcome = exec
+            .execute(
+                "execute",
+                &json!({
+                    "code": "tools.bash(command='echo NESTED_BASH_FAIL; exit 5')"
+                })
+                .to_string(),
+            )
+            .await
+            .expect("nested failure returns Ok(ToolOutcome) with is_error");
+        assert!(
+            outcome.is_error,
+            "nested nonzero bash must propagate is_error: {outcome:?}"
+        );
+        assert!(
+            outcome.text.contains("exit code 5"),
+            "nested bash output must be preserved: {}",
+            outcome.text
+        );
+        assert!(
+            outcome.text.contains("NESTED_BASH_FAIL"),
+            "nested bash stdout must be preserved: {}",
+            outcome.text
+        );
+        // The worker survives the nested failure and answers the next turn.
+        assert_eq!(run(&exec, "1 + 1").await.unwrap(), "2");
     }
 
     #[tokio::test]

@@ -460,6 +460,8 @@ pub async fn execute(
                     .arg(posix)
                     .arg("--")
                     .arg("bash")
+                    .arg("-o")
+                    .arg("pipefail")
                     .arg("-lc")
                     .arg(cmd);
                 spawn_spec = (
@@ -471,6 +473,8 @@ pub async fn execute(
                         posix.as_str().into(),
                         "--".into(),
                         "bash".into(),
+                        "-o".into(),
+                        "pipefail".into(),
                         "-lc".into(),
                         cmd.into(),
                     ],
@@ -492,10 +496,14 @@ pub async fn execute(
             }
             (None, None) => {
                 let mut c = tokio::process::Command::new(crate::platform::bash_path());
-                c.arg("-c").arg(cmd).current_dir(cwd);
+                c.arg("-o")
+                    .arg("pipefail")
+                    .arg("-c")
+                    .arg(cmd)
+                    .current_dir(cwd);
                 spawn_spec = (
                     crate::platform::bash_path().into_os_string(),
-                    vec!["-c".into(), cmd.into()],
+                    vec!["-o".into(), "pipefail".into(), "-c".into(), cmd.into()],
                     Some(cwd.to_path_buf()),
                 );
                 c
@@ -512,7 +520,11 @@ pub async fn execute(
             }
             None => {
                 let mut c = tokio::process::Command::new(crate::platform::bash_path());
-                c.arg("-c").arg(cmd).current_dir(cwd);
+                c.arg("-o")
+                    .arg("pipefail")
+                    .arg("-c")
+                    .arg(cmd)
+                    .current_dir(cwd);
                 c
             }
         };

@@ -1214,6 +1214,46 @@ mod run_tests {
     }
 
     #[test]
+    fn pipefail_reports_upstream_failure_and_simple_commands_unaffected() {
+        let (dir, _guard) = tmp_dir("pipefail");
+        // Upstream `false` fails, downstream `cat` succeeds: with `-o
+        // pipefail` the pipeline's exit status is the upstream failure.
+        let failed = run(
+            "false | cat",
+            &dir,
+            Duration::from_secs(10),
+            &crate::config::SandboxConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            failed.exit_code, 1,
+            "pipefail must surface the upstream failure: {failed:?}"
+        );
+
+        // A succeeding pipeline and a direct simple command both stay 0.
+        let ok_pipe = run(
+            "printf 'ok\\n' | cat",
+            &dir,
+            Duration::from_secs(10),
+            &crate::config::SandboxConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(ok_pipe.exit_code, 0, "{ok_pipe:?}");
+        assert_eq!(ok_pipe.stdout.trim(), "ok");
+
+        let simple = run(
+            "echo simple_ok",
+            &dir,
+            Duration::from_secs(10),
+            &crate::config::SandboxConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(simple.exit_code, 0, "{simple:?}");
+        assert_eq!(simple.stdout.trim(), "simple_ok");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     #[cfg(target_os = "linux")]
     fn landlock_confinement_blocks_unauthorized_paths() {
         let (dir, _guard) = tmp_dir("landlock");

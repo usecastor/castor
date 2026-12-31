@@ -763,6 +763,8 @@ pub async fn spawn_background(
 
     let mut command = tokio::process::Command::new(crate::platform::bash_path());
     command
+        .arg("-o")
+        .arg("pipefail")
         .arg("-c")
         .arg(cmd)
         .current_dir(&resolved)
