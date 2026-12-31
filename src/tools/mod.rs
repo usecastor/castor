@@ -138,27 +138,71 @@ fn detect_masked_failure(
         .find(|marker| combined.contains(marker))
 }
 
-/// Canonicalize a dot-prefixed builtin tool name: when the name contains `.`
-/// and its last segment is a known builtin, return the bare builtin name
-/// (e.g. `bash.bash` / `ns.bash` -> `bash`, `read_file.read_file` ->
-/// `read_file`). Unknown or MCP-extension names (last segment not a builtin)
+/// Canonicalize a dot-prefixed builtin tool name. A name is recognized as a
+/// builtin when its last segment is a builtin (`ns.bash`, `read_file.read_file`),
+/// or when a leading segment is a builtin followed only by duplicate/variant
+/// segments rooted at it (`bash.bash`, `bash.bash_command`, `tools.bash.run`).
+/// Unknown / MCP-extension names (`ns.custom_tool`, `mcp.other.bash_alias`)
 /// and bare names pass through untouched.
 pub fn canonicalize_tool_name(name: &str) -> String {
-    if !name.contains('.') {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
         return name.to_string();
     }
-    let Some(last) = name.rsplit('.').next() else {
-        return name.to_string();
+    fn builtin(segment: &str) -> Option<&'static str> {
+        match segment.to_ascii_lowercase().as_str() {
+            "read_file" => Some("read_file"),
+            "write_file" => Some("write_file"),
+            "edit_file" => Some("edit_file"),
+            "list_dir" => Some("list_dir"),
+            "search_code" => Some("search_code"),
+            "bash" => Some("bash"),
+            "job" => Some("job"),
+            "job_output" => Some("job_output"),
+            "job_list" => Some("job_list"),
+            "job_kill" => Some("job_kill"),
+            "web" => Some("web"),
+            "web_search" => Some("web_search"),
+            "web_fetch" => Some("web_fetch"),
+            "execute" => Some("execute"),
+            "finish" => Some("finish"),
+            "delegate" => Some("delegate"),
+            "ast_search" => Some("ast_search"),
+            "ast_replace" => Some("ast_replace"),
+            _ => None,
+        }
+    }
+    if !trimmed.contains('.') {
+        return builtin(trimmed)
+            .map(str::to_string)
+            .unwrap_or_else(|| trimmed.to_string());
+    }
+    let parts: Vec<&str> = trimmed.split('.').filter(|p| !p.is_empty()).collect();
+    let Some(last) = parts.last() else {
+        return trimmed.to_string();
     };
-    if matches!(
-        last,
-        "read_file" | "write_file" | "edit_file" | "list_dir" | "search_code" | "bash"
-            | "job" | "web" | "execute" | "finish" | "delegate"
-    ) {
-        last.to_string()
-    } else {
-        name.to_string()
+    if let Some(canonical) = builtin(last) {
+        return canonical.to_string();
     }
+    // A builtin prefix with duplicate/variant trailing segments:
+    // `bash.bash_command`, `tools.bash.run`, `bash.bash.bash_command`.
+    for (i, part) in parts.iter().enumerate() {
+        if let Some(canonical) = builtin(part) {
+            let suffix = &parts[i + 1..];
+            if suffix.iter().all(|seg| {
+                let lower = seg.to_ascii_lowercase();
+                lower == canonical
+                    || lower.starts_with(&format!("{canonical}_"))
+                    || lower.starts_with(&format!("{canonical}-"))
+            }) {
+                return canonical.to_string();
+            }
+            if i == 0 {
+                return canonical.to_string();
+            }
+        }
+    }
+    trimmed.to_string()
 }
 
 /// The explicit termination tool name.
@@ -202,6 +246,10 @@ pub struct CompositeExecutor {
     /// The sandbox knobs every child spawn (shell, codemode) scrubs its
     /// environment with (config `sandbox_*` keys).
     sandbox_cfg: SandboxConfig,
+    /// Identity (pid / executable basename) of the Castor-managed serving
+    /// engine, passed to the shell policy so model-initiated termination of
+    /// the engine is refused. Derived from config + state; never hardcoded.
+    engine_target: shell::EngineProcessTarget,
     /// Optional bounded recursive-delegation boundary. When installed, the
     /// `delegate` tool schema is advertised and dispatched; when absent the
     /// tool is neither advertised nor callable.
@@ -234,6 +282,15 @@ impl CompositeExecutor {
         let sandbox_cfg = loaded
             .as_ref()
             .map(|l| SandboxConfig::from_config(&l.config))
+            .unwrap_or_default();
+        let engine_target = loaded
+            .as_ref()
+            .map(|l| {
+                shell::EngineProcessTarget::from_config_and_state(
+                    &l.config,
+                    &crate::state::StateDir::from_config(&l.config),
+                )
+            })
             .unwrap_or_default();
         let policy = sandbox::SandboxPolicy::for_workspace_with_config(
             &root,
@@ -271,6 +328,7 @@ impl CompositeExecutor {
             bash_timeout_ms,
             bash_bg_promote_on_timeout,
             sandbox_cfg,
+            engine_target,
             delegator: None,
         })
     }
@@ -280,6 +338,16 @@ impl CompositeExecutor {
     /// [`ToolExecutor::execute`] only when this is configured.
     pub fn with_delegator(mut self, delegator: Arc<dyn delegate::Delegator>) -> Self {
         self.delegator = Some(delegator);
+        self
+    }
+
+    /// Override the managed-engine process target used by the shell policy's
+    /// engine-kill protection.
+    pub fn with_engine_process_target(
+        mut self,
+        target: shell::EngineProcessTarget,
+    ) -> Self {
+        self.engine_target = target;
         self
     }
 
@@ -911,13 +979,18 @@ impl ToolExecutor for CompositeExecutor {
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false)
                 {
-                    let job =
-                        shell::jobs::spawn_background(&self.jobs, cmd, cwd, &self.sandbox_cfg)
-                            .await
-                            .map_err(|e| ToolError::Execute {
-                                name: name.to_string(),
-                                message: e.to_string(),
-                            })?;
+                    let job = shell::jobs::spawn_background_with_engine_target(
+                        &self.jobs,
+                        cmd,
+                        cwd,
+                        &self.sandbox_cfg,
+                        Some(&self.engine_target),
+                    )
+                    .await
+                    .map_err(|e| ToolError::Execute {
+                        name: name.to_string(),
+                        message: e.to_string(),
+                    })?;
                     return Ok(ToolOutcome::ok(format!(
                         "Started background job {} (pid {}). Use job(job_id={}) to inspect its output, or job(job_id={}, kill=true) to stop it.",
                         job.id(),
@@ -927,13 +1000,14 @@ impl ToolExecutor for CompositeExecutor {
                     )));
                 }
 
-                match shell::run_async(
+                match shell::run_async_with_engine_target(
                     cmd,
                     cwd,
                     timeout,
                     self.bash_bg_promote_on_timeout,
                     &self.jobs,
                     &self.sandbox_cfg,
+                    Some(&self.engine_target),
                 )
                 .await
                 {
@@ -1218,6 +1292,10 @@ mod tests {
     #[test]
     fn canonicalize_tool_name_maps_dotted_builtins_only() {
         assert_eq!(canonicalize_tool_name("bash.bash"), "bash");
+        assert_eq!(canonicalize_tool_name("bash.bash_command"), "bash");
+        assert_eq!(canonicalize_tool_name("tools.bash.bash_command"), "bash");
+        assert_eq!(canonicalize_tool_name("bash.run"), "bash");
+        assert_eq!(canonicalize_tool_name("BASH.Bash_Command"), "bash");
         assert_eq!(canonicalize_tool_name("read_file.read_file"), "read_file");
         assert_eq!(canonicalize_tool_name("ns.bash"), "bash");
         assert_eq!(canonicalize_tool_name("tools.bash"), "bash");
@@ -1225,6 +1303,7 @@ mod tests {
         assert_eq!(canonicalize_tool_name("delegate.delegate"), "delegate");
         assert_eq!(canonicalize_tool_name("tools.delegate"), "delegate");
         assert_eq!(canonicalize_tool_name("bash"), "bash");
+        assert_eq!(canonicalize_tool_name("  bash  "), "bash");
         // Unknown / MCP-extension names pass through untouched.
         assert_eq!(canonicalize_tool_name("ns.custom_tool"), "ns.custom_tool");
         assert_eq!(canonicalize_tool_name("mcp.other.bash_alias"), "mcp.other.bash_alias");
@@ -1248,6 +1327,35 @@ mod tests {
             .await
             .unwrap();
         assert!(out.text.contains("dotted-bash"), "{}", out.text);
+        let out = exec
+            .execute(
+                "bash.bash_command",
+                &json!({"command": "echo dotted-bash-command"}).to_string(),
+            )
+            .await
+            .unwrap();
+        assert!(out.text.contains("dotted-bash-command"), "{}", out.text);
+    }
+
+    #[tokio::test]
+    async fn executor_passes_engine_target_to_shell_policy() {
+        let (ws, _guard) = temp_workspace();
+        let exec = CompositeExecutor::new(&ws, None)
+            .unwrap()
+            .with_engine_process_target(shell::EngineProcessTarget::new(
+                Some(4242),
+                ["fake-engine"],
+            ));
+        for command in ["taskkill /F /PID 4242", "kill -9 4242", "pkill fake-engine"] {
+            let err = exec
+                .execute("bash", &json!({"command": command}).to_string())
+                .await
+                .expect_err("engine kill must be refused before spawn");
+            assert!(
+                err.to_string().contains("Castor-managed serving engine"),
+                "{command}: {err}"
+            );
+        }
     }
 
     #[tokio::test]

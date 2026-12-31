@@ -731,13 +731,39 @@ pub async fn spawn_background(
     cwd: &std::path::Path,
     sandbox_cfg: &crate::config::SandboxConfig,
 ) -> io::Result<BackgroundJob> {
+    spawn_background_with_engine_target(registry, cmd, cwd, sandbox_cfg, None).await
+}
+
+/// Like [`spawn_background`] with an explicit managed-engine process target
+/// for the shell policy's engine-kill protection.
+pub async fn spawn_background_with_engine_target(
+    registry: &BackgroundJobRegistry,
+    cmd: &str,
+    cwd: &std::path::Path,
+    sandbox_cfg: &crate::config::SandboxConfig,
+    engine_target: Option<&super::scanner::EngineProcessTarget>,
+) -> io::Result<BackgroundJob> {
     let resolved = crate::tools::sandbox::resolve_workspace_root(cwd)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
     let home_str =
         super::scanner::resolve_home().unwrap_or_else(|| super::scanner::DEFAULT_HOME.to_string());
     let home = std::path::Path::new(&home_str);
-    super::scanner::validate_with_context(cmd, &resolved, home, sandbox_cfg.level)
-        .map_err(|e| io::Error::other(e.to_string()))?;
+    let env_target;
+    let target = match engine_target {
+        Some(t) => Some(t),
+        None => {
+            env_target = super::scanner::EngineProcessTarget::from_env();
+            (!env_target.is_empty()).then_some(&env_target)
+        }
+    };
+    super::scanner::validate_with_context_for_engine(
+        cmd,
+        &resolved,
+        home,
+        sandbox_cfg.level,
+        target,
+    )
+    .map_err(|e| io::Error::other(e.to_string()))?;
 
     let scratch_tmp = crate::scratch::safe_scratch_tmp_dir(&resolved, true).ok_or_else(|| {
         io::Error::new(

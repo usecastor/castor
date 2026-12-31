@@ -204,6 +204,20 @@ impl TaskGate {
             .is_some_and(|rec| rec.status.is_terminal())
     }
 
+    /// Whether `task_id` names an existing, non-terminal task record. A
+    /// missing/unparseable record is not active, so orphaned slots whose task
+    /// was never persisted or already vanished stay reclaimable.
+    fn task_is_active(&self, task_id: &str) -> bool {
+        if task_id.trim().is_empty() {
+            return false;
+        }
+        let path = self.inner.state.tasks().join(format!("{task_id}.json"));
+        fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<crate::task::registry::TaskRecord>(&raw).ok())
+            .is_some_and(|rec| !rec.status.is_terminal())
+    }
+
     /// Try to claim slot `i` in one step: reclaim if stale, then O_EXCL create
     /// and publish. Returns `None` when the slot is held by a live tenant.
     fn try_claim(&self, i: usize, task_id: &str) -> Option<SlotGuard> {
@@ -253,6 +267,9 @@ impl TaskGate {
             // worker is never double-booked onto the same GPU.
             Some(s) if !crate::platform::pid_scope_is_local(s.pid_scope.as_deref()) => return None,
             Some(s) if pid_alive(s.tenant) => return None,
+            // Never steal a slot bound to a still-active task, even if the
+            // recorded pid cannot be probed as alive.
+            Some(s) if self.task_is_active(&s.task_id) => return None,
             _ => {
                 let _ = fs::remove_file(&path);
             }
@@ -313,6 +330,7 @@ impl TaskGate {
             if let Some(slot) = read_slot(&path) {
                 if crate::platform::pid_scope_is_local(slot.pid_scope.as_deref())
                     && !pid_alive(slot.tenant)
+                    && !self.task_is_active(&slot.task_id)
                     && fs::remove_file(&path).is_ok()
                 {
                     reaped += 1;
@@ -799,6 +817,60 @@ mod tests {
         assert_eq!(guard.task_id(), "live");
         assert_eq!(gate.reap_slots(), 0, "live slot must not be reaped");
         guard.release();
+        let _ = fs::remove_dir_all(state.root());
+    }
+
+    /// The slot reaper checks the slot's bound task_id against the task
+    /// record: a dead-owner slot bound to a still-active task is kept, while
+    /// terminal or missing task records let the stale slot be reclaimed.
+    #[tokio::test]
+    async fn reap_slots_preserves_active_task_slot_and_reclaims_terminal_or_orphan() {
+        let (state, _guard) = tmp_state("reap_active");
+        let gate = TaskGate::new(&state, 4);
+        let dead = spawn_and_wait_dead_pid();
+        let write_task = |id: &str, status: &str| {
+            let rec = serde_json::json!({
+                "id": id, "status": status, "prompt": "p", "cwd": "/tmp",
+                "session_id": "s", "heartbeat": now_ms(), "created_at": now_ms(),
+                "last_prompt_tokens": null,
+            });
+            fs::write(state.tasks().join(format!("{id}.json")), rec.to_string()).unwrap();
+        };
+        write_task("active_task", "executing");
+        write_task("terminal_task", "cancelled");
+        for (idx, task_id) in ["active_task", "terminal_task", "missing_task"]
+            .into_iter()
+            .enumerate()
+        {
+            fs::write(
+                gate.slot_path(idx),
+                serde_json::to_string(&Slot {
+                    tenant: dead,
+                    pid_scope: None,
+                    task_id: task_id.into(),
+                    at: now_ms(),
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            gate.reap_slots(),
+            2,
+            "terminal and missing-task slots are stale; the active task's slot must be preserved"
+        );
+        assert!(
+            gate.slot_path(0).exists(),
+            "active task's slot must not be reclaimed"
+        );
+        assert!(!gate.slot_path(1).exists());
+        assert!(!gate.slot_path(2).exists());
+
+        // A claimant must not steal the active task's slot either.
+        assert!(
+            gate.try_claim(0, "other_task").is_none(),
+            "try_claim must not steal an active task's slot"
+        );
         let _ = fs::remove_dir_all(state.root());
     }
 

@@ -109,11 +109,11 @@ impl ConfigOverrides {
 }
 
 /// Per-phase boot timings recorded in the session ledger's `dispatch_boot`
-/// event. Every phase elapsed since the previous one, so the fields sum to
-/// `total_boot_ms` (the span from job start to slot acquisition).
+/// event. Each phase is measured independently and the fields sum to
+/// `total_boot_ms` (job start to session start).
 #[derive(Debug, Default, serde::Serialize)]
 pub struct BootTimings {
-    /// Engine canary/readiness gate (`ensure_running`).
+    /// Engine canary/readiness gate (`ensure_running`), excluding slot wait.
     pub canary_ms: u64,
     /// Wedge-heal round (stop + boot + re-verify); zero when no heal ran.
     pub heal_ms: u64,
@@ -123,8 +123,20 @@ pub struct BootTimings {
     pub cpg_ms: u64,
     /// Waiting on the FIFO execution-slot gate.
     pub slot_wait_ms: u64,
-    /// Total from job start to slot acquisition.
+    /// Sum of all recorded boot phases.
     pub total_boot_ms: u64,
+}
+
+impl BootTimings {
+    /// Recompute `total_boot_ms` as the exact sum of the independent phases.
+    fn recompute_total(&mut self) {
+        self.total_boot_ms = self
+            .canary_ms
+            .saturating_add(self.heal_ms)
+            .saturating_add(self.dgi_ms)
+            .saturating_add(self.cpg_ms)
+            .saturating_add(self.slot_wait_ms);
+    }
 }
 
 fn now_epoch_ms() -> u64 {
@@ -203,6 +215,9 @@ pub struct AcquiredSlot {
     pub guard: SlotGuard,
     pub gate: TaskGate,
     pub slot_wait_ms: u64,
+    /// Keeps the session lease fresh on the worker heartbeat cadence from
+    /// acquisition until the slot/lease are dropped.
+    lease_refresh: LeaseRefreshGuard,
 }
 
 /// Queue reason for a gate wait: AIMD pressure when the live `cwnd` is
@@ -257,6 +272,8 @@ pub async fn acquire_slot(
         }
         Err(e) => return Err(format!("session lease for '{}': {e}", spec.session_id)),
     };
+    let lease_refresh =
+        LeaseRefreshGuard::spawn(state.clone(), lease.lock_name().to_string());
     let cap = cap.max(1);
     let cwnd = read_aimd(state, cap).cwnd.max(1);
     let (_, active) = crate::task::registry::scan_active_kv(state);
@@ -280,6 +297,7 @@ pub async fn acquire_slot(
         guard,
         gate,
         slot_wait_ms: slot_start.elapsed().as_millis() as u64,
+        lease_refresh,
     })
 }
 
@@ -484,6 +502,40 @@ impl Drop for HeartbeatGuard {
     }
 }
 
+/// Refreshes the session lease TTL on the worker heartbeat cadence until the
+/// run ends; aborts on drop so a finished run releases its lease cleanly.
+struct LeaseRefreshGuard(tokio::task::JoinHandle<()>);
+
+impl LeaseRefreshGuard {
+    fn spawn(state: StateDir, lock_name: String) -> Self {
+        Self::spawn_with(
+            state,
+            lock_name,
+            HEARTBEAT_MS,
+            crate::task::session_lease::SESSION_LEASE_TTL_MS,
+        )
+    }
+
+    fn spawn_with(state: StateDir, lock_name: String, interval_ms: u64, ttl_ms: u64) -> Self {
+        Self(tokio::spawn(async move {
+            let locks = crate::state::Locks::from_state(&state);
+            let mut ticker =
+                tokio::time::interval(std::time::Duration::from_millis(interval_ms.max(1)));
+            ticker.tick().await; // the lease was just acquired
+            loop {
+                ticker.tick().await;
+                let _ = locks.refresh(&lock_name, ttl_ms);
+            }
+        }))
+    }
+}
+
+impl Drop for LeaseRefreshGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Marks the task record terminal exactly once: the first `write` arms the
 /// record as terminal, and a drop that still sees the record non-terminal
 /// (a panic or an early return past every explicit transition) fails the
@@ -563,6 +615,16 @@ pub(crate) async fn fail_task_with_final_event(
     let _ = logger.append(final_event(task_id, &status.to_string(), reason));
 }
 
+/// Best-effort refresh of `<state>/telemetry/stats.json` after a terminal
+/// transition or cancellation so telemetry stays current.
+pub(crate) async fn refresh_telemetry_stats(state: &StateDir) {
+    let stats_root = state.root().to_path_buf();
+    let _ = tokio::task::spawn_blocking(move || {
+        crate::telemetry::rollup::derive_stats(&stats_root, &Default::default())
+    })
+    .await;
+}
+
 /// Execute a job specification as an in-process worker task. The caller must
 /// have registered this task's abort handle under its task id
 /// (`register_in_process_worker`) BEFORE spawning, so cancel paths can abort
@@ -606,7 +668,6 @@ pub fn spawn_in_process_worker(
 /// effective config and state dir for this dispatch (the in-process worker
 /// runs inside the MCP server, so there is no spawner-supplied context).
 pub async fn run_job(spec: &JobSpec, baseline: &receipt::Baseline) -> Result<String, String> {
-    let job_start = std::time::Instant::now();
     let loaded = match crate::config::load() {
         Ok(loaded) => loaded,
         Err(e) => {
@@ -646,13 +707,16 @@ pub async fn run_job(spec: &JobSpec, baseline: &receipt::Baseline) -> Result<Str
         Ok(acquired) => acquired,
         Err(e) => {
             fail_task_with_final_event(&registry, &boot_logger, &spec.task_id, &e).await;
+            refresh_telemetry_stats(&state).await;
             return Err(e);
         }
     };
+    boot.slot_wait_ms = acquired.slot_wait_ms;
 
     let lc = crate::engine::EngineLifecycle::new(&config, &state);
+    let engine_start = std::time::Instant::now();
     if let Err(e) = lc.ensure_running().await {
-        boot.canary_ms = job_start.elapsed().as_millis() as u64;
+        boot.canary_ms = engine_start.elapsed().as_millis() as u64;
         // Wedge-heal: the engine failed its readiness gate (dead, or wedged
         // behind a health endpoint that cannot serve the configured model).
         // When Castor owns the engine (`engine.pid` present) attempt exactly
@@ -669,6 +733,7 @@ pub async fn run_job(spec: &JobSpec, baseline: &receipt::Baseline) -> Result<Str
                 Ok(()) => boot.heal_ms = heal_start.elapsed().as_millis() as u64,
                 Err(heal_err) => {
                     boot.heal_ms = heal_start.elapsed().as_millis() as u64;
+                    boot.recompute_total();
                     let _ = boot_logger.append(dispatch_boot_event(
                         &boot,
                         &spec.session_id,
@@ -685,10 +750,12 @@ pub async fn run_job(spec: &JobSpec, baseline: &receipt::Baseline) -> Result<Str
                     let _ = registry
                         .transition(&spec.task_id, TaskStatus::Failed, Some(err_msg.clone()))
                         .await;
+                    refresh_telemetry_stats(&state).await;
                     return Err(err_msg);
                 }
             }
         } else {
+            boot.recompute_total();
             let _ = boot_logger.append(dispatch_boot_event(&boot, &spec.session_id, &spec.task_id));
             let err_msg = format!("Engine auto-boot failed: {e}");
             let _ = boot_logger.append(json!({
@@ -700,10 +767,11 @@ pub async fn run_job(spec: &JobSpec, baseline: &receipt::Baseline) -> Result<Str
             let _ = registry
                 .transition(&spec.task_id, TaskStatus::Failed, Some(err_msg.clone()))
                 .await;
+            refresh_telemetry_stats(&state).await;
             return Err(err_msg);
         }
     } else {
-        boot.canary_ms = job_start.elapsed().as_millis() as u64;
+        boot.canary_ms = engine_start.elapsed().as_millis() as u64;
     }
 
     // Resolve the effective configuration dynamically: bind the model id when
@@ -732,6 +800,7 @@ pub async fn run_job(spec: &JobSpec, baseline: &receipt::Baseline) -> Result<Str
             let _ = registry
                 .transition(&spec.task_id, TaskStatus::Failed, Some(err_msg.clone()))
                 .await;
+            refresh_telemetry_stats(&state).await;
             return Err(err_msg);
         }
     };
@@ -826,6 +895,7 @@ pub async fn run_job_with_engine(
             let registry = TaskRegistry::new(state);
             let logger = EventLogger::new(state, &spec.session_id);
             fail_task_with_final_event(&registry, &logger, &spec.task_id, &e).await;
+            refresh_telemetry_stats(state).await;
             terminal_guard.write();
             return Err(e);
         }
@@ -871,13 +941,32 @@ pub async fn run_job_with_engine_core(
         guard,
         gate,
         slot_wait_ms,
+        lease_refresh: _lease_refresh,
     } = acquired;
+    if let Err(lint_err) = crate::task::preflight::lint_verification_contract(
+        &spec.prompt,
+        spec.test_command.as_deref(),
+    ) {
+        let err_msg = format!("Error: {lint_err}");
+        let logger = EventLogger::new(state, &spec.session_id);
+        let _ = logger.append(json!({
+            "type": "final",
+            "taskId": spec.task_id,
+            "status": "failed",
+            "reason": err_msg,
+        }));
+        let _ = registry
+            .transition(&spec.task_id, TaskStatus::Failed, Some(err_msg.clone()))
+            .await;
+        terminal_guard.write();
+        refresh_telemetry_stats(state).await;
+        return Err(err_msg);
+    }
     let max_slots = config.max_concurrent_tasks as usize;
     let max_ctx = config.max_context.unwrap_or(0);
-    // Engine phases already elapsed before this call (canary/heal), folded
-    // into the single `dispatch_boot` ledger event.
+    // Engine phases already elapsed before this call (canary/heal/slot wait),
+    // folded into the single `dispatch_boot` ledger event.
     let mut boot = boot.unwrap_or_default();
-    boot.total_boot_ms += boot.canary_ms + boot.heal_ms + slot_wait_ms;
     boot.slot_wait_ms = slot_wait_ms;
 
     // 1. DGI gatekeeper. The gate is strictly binary (ADMIT / REJECT): a
@@ -945,6 +1034,7 @@ pub async fn run_job_with_engine_core(
                         .transition(&spec.task_id, TaskStatus::Failed, Some(err_msg.clone()))
                         .await;
                     terminal_guard.write();
+                    refresh_telemetry_stats(state).await;
                     return Err(err_msg);
                 }
                 tracing::warn!(
@@ -1041,6 +1131,7 @@ pub async fn run_job_with_engine_core(
                                         )
                                         .await;
                                     terminal_guard.write();
+                                    refresh_telemetry_stats(state).await;
                                     return Err(err_msg);
                                 }
                             }
@@ -1089,6 +1180,7 @@ pub async fn run_job_with_engine_core(
                                 )
                                 .await;
                             terminal_guard.write();
+                            refresh_telemetry_stats(state).await;
                             return Err(err_msg);
                         }
                         tracing::warn!(
@@ -1142,6 +1234,7 @@ pub async fn run_job_with_engine_core(
                     .transition(&spec.task_id, TaskStatus::Failed, Some(ambiguous_msg.clone()))
                     .await;
                 terminal_guard.write();
+                refresh_telemetry_stats(state).await;
                 return Err(ambiguous_msg);
             }
             tracing::warn!(
@@ -1187,6 +1280,7 @@ pub async fn run_job_with_engine_core(
                 )
                 .await;
             terminal_guard.write();
+            refresh_telemetry_stats(state).await;
             return Err(reject_msg);
         }
         dgi_telemetry = Some(dgi);
@@ -1294,6 +1388,7 @@ pub async fn run_job_with_engine_core(
     // Slot + session lease were acquired before DGI (see `acquire_slot`);
     // fold the prompt-build phase into the boot ledger and stamp Executing.
     boot.cpg_ms = dgi_start.elapsed().as_millis() as u64 - boot.dgi_ms;
+    boot.recompute_total();
     let _ = logger.append(dispatch_boot_event(&boot, &spec.session_id, &spec.task_id));
 
     // 4. Transition status to Executing and stamp worker PID — but never
@@ -1323,6 +1418,7 @@ pub async fn run_job_with_engine_core(
             terminal_guard.write();
             guard.release();
             let _ = gate.reap_slots();
+            refresh_telemetry_stats(state).await;
             return Err(reason.to_string());
         }
     }
@@ -1453,6 +1549,11 @@ pub async fn run_job_with_engine_core(
             // is a no-op relative to the prior behavior.
             exec.with_cwd(host_raw_path.clone())
                 .with_web_search_timeout(config.web_search_timeout_secs)
+                .with_engine_process_target(
+                    crate::tools::shell::EngineProcessTarget::from_config_and_state(
+                        config, state,
+                    ),
+                )
                 .with_delegator(local_delegator)
         }
         Err(e) => {
@@ -1474,6 +1575,7 @@ pub async fn run_job_with_engine_core(
             // The RAII guard releases the slot on scope exit; sweep any
             // other stale slot this crash may have left behind.
             let _ = gate.reap_slots();
+            refresh_telemetry_stats(state).await;
             return Err(err_msg);
         }
     };
@@ -1556,11 +1658,7 @@ pub async fn run_job_with_engine_core(
                 // without waiting for worker teardown.
                 guard.release();
                 let _ = gate.reap_slots();
-                let stats_root = state.root().to_path_buf();
-                let _ = tokio::task::spawn_blocking(move || {
-                    crate::telemetry::rollup::derive_stats(&stats_root, &Default::default())
-                })
-                .await;
+                refresh_telemetry_stats(state).await;
                 return Err(reason);
             }
         },
@@ -1669,11 +1767,7 @@ pub async fn run_job_with_engine_core(
             // Refresh `telemetry/stats.json` from the final session ledger so
             // the stats file stays current after every completed or failed
             // session (best-effort: a write failure never breaks the worker).
-            let stats_root = state.root().to_path_buf();
-            let _ = tokio::task::spawn_blocking(move || {
-                crate::telemetry::rollup::derive_stats(&stats_root, &Default::default())
-            })
-            .await;
+            refresh_telemetry_stats(state).await;
             Ok(receipt_text)
         }
         Err(e) => {
@@ -1697,11 +1791,7 @@ pub async fn run_job_with_engine_core(
             // Refresh `telemetry/stats.json` from the final session ledger so
             // the stats file stays current after every completed or failed
             // session (best-effort: a write failure never breaks the worker).
-            let stats_root = state.root().to_path_buf();
-            let _ = tokio::task::spawn_blocking(move || {
-                crate::telemetry::rollup::derive_stats(&stats_root, &Default::default())
-            })
-            .await;
+            refresh_telemetry_stats(state).await;
             Err(err_msg)
         }
     }
@@ -1974,6 +2064,66 @@ mod tests {
         assert_eq!(timeout, std::time::Duration::from_secs(90));
         let (timeout, _client) = dgi_http_client_cached(config.dgi_timeout_secs).await;
         assert_eq!(timeout, std::time::Duration::from_secs(90));
+    }
+
+    /// `total_boot_ms` is the exact sum of the independent phase timings:
+    /// slot wait is counted once and DGI/CPG are included.
+    #[test]
+    fn dispatch_boot_total_sums_each_phase_once() {
+        let mut boot = BootTimings {
+            canary_ms: 11,
+            heal_ms: 7,
+            dgi_ms: 13,
+            cpg_ms: 5,
+            slot_wait_ms: 17,
+            total_boot_ms: 0,
+        };
+        boot.recompute_total();
+        assert_eq!(boot.total_boot_ms, 53);
+        boot.recompute_total();
+        assert_eq!(
+            boot.total_boot_ms, 53,
+            "recompute must not accumulate across calls"
+        );
+        let event = dispatch_boot_event(&boot, "sess_boot", "task_boot");
+        assert_eq!(event["total_boot_ms"], 53);
+        assert_eq!(event["slot_wait_ms"], 17);
+        assert_eq!(event["dgi_ms"], 13);
+        assert_eq!(event["cpg_ms"], 5);
+    }
+
+    /// A long task's lease must stay alive past its original TTL while the
+    /// worker heartbeat refresher runs; after it stops the lease is released.
+    #[tokio::test]
+    async fn lease_refresh_guard_keeps_lease_past_ttl() {
+        let (state, _dir, _guard) = tmp_state();
+        let state = StateDir::new(state.root());
+        state.ensure().unwrap();
+        let ttl_ms = 150;
+        let lease = SessionLease::try_acquire_with_ttl(&state, "sess_worker_long", ttl_ms)
+            .unwrap()
+            .unwrap();
+        let refresher = LeaseRefreshGuard::spawn_with(
+            state.clone(),
+            lease.lock_name().to_string(),
+            30,
+            ttl_ms,
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(260)).await;
+        assert!(
+            SessionLease::try_acquire_with_ttl(&state, "sess_worker_long", ttl_ms)
+                .unwrap()
+                .is_none(),
+            "heartbeat lease refresh must keep the session exclusive past the original TTL"
+        );
+        drop(refresher);
+        drop(lease);
+        assert!(
+            SessionLease::try_acquire_with_ttl(&state, "sess_worker_long", ttl_ms)
+                .unwrap()
+                .is_some(),
+            "lease must release when the worker finishes"
+        );
     }
 
     /// A worker that never writes a terminal transition (a panic path) must

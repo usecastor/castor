@@ -203,6 +203,29 @@ fn format_background_job_completed_notice(
     )
 }
 
+/// Whether `tc` is a non-destructive `job` poll bound to a background job
+/// that is still live. Such polling is progress (the job is still running),
+/// not a spinning loop, so the exact-repeat detector must not count it.
+fn is_live_background_job_wait(tc: &ToolCall, active: &[(String, String)]) -> bool {
+    if !matches!(tc.name.as_str(), "job" | "job_output") {
+        return false;
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&tc.arguments) else {
+        return false;
+    };
+    if value
+        .get("kill")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    let Some(job_id) = value.get("job_id").and_then(serde_json::Value::as_str) else {
+        return false;
+    };
+    !job_id.is_empty() && active.iter().any(|(id, _)| id == job_id)
+}
+
 /// Append every newly completed background job as a
 /// `<background-job-completed>` block onto the newest tool result of the
 /// turn (append-only: earlier messages are never mutated, so the KV prefix
@@ -1509,6 +1532,13 @@ pub async fn run_session(
         )
         .await?;
 
+        // Canonicalize dot-prefixed builtin names once, before validation,
+        // classification or dispatch, so `bash.bash` / `bash.bash_command` /
+        // `ns.read_file` route as the bare builtin everywhere downstream
+        // (including the invalid-arguments error naming the tool).
+        for tc in completion.tool_calls.iter_mut() {
+            tc.name = crate::tools::canonicalize_tool_name(&tc.name);
+        }
         // Receipt-side guard: normalize any tool-call `arguments` that are not
         // valid JSON objects (truncated fragments, `null` / arrays / scalars,
         // empty strings) BEFORE they enter `messages` history — a raw
@@ -1520,12 +1550,6 @@ pub async fn run_session(
             crate::runner::messages::validate_tool_calls(&completion.tool_calls);
         if !tool_validation.invalid.is_empty() {
             completion.tool_calls = std::mem::take(&mut tool_validation.calls);
-        }
-        // Canonicalize dot-prefixed builtin names once, before any phase
-        // classification or dispatch, so `bash.bash` / `ns.read_file` route
-        // as the bare builtin everywhere downstream.
-        for tc in completion.tool_calls.iter_mut() {
-            tc.name = crate::tools::canonicalize_tool_name(&tc.name);
         }
         if !tool_validation.invalid.is_empty() {
             for (name, raw) in tool_validation
@@ -2067,6 +2091,11 @@ pub async fn run_session(
                 return Err(RunnerError::AntiThrashBreak { reason });
             }
 
+            let active_jobs = executor.active_background_jobs();
+            if is_live_background_job_wait(tc, &active_jobs) {
+                // Waiting on a still-running job is progress, not a loop.
+                continue;
+            }
             match loop_detector.record(&tc.name, &tc.arguments) {
                 LoopState::Ok => {}
                 LoopState::Advisory => {
@@ -2094,10 +2123,21 @@ impasse, state your findings and ask for alignment rather than continuing to re-
         }
 
         // Proactive background-job notifications: drain every exit the
-        // executor has newly reported (each exactly once) and append compact
-        // `<background-job-completed>` blocks onto the newest tool result of
-        // this batch — append-only, so earlier KV prefix bytes never move.
+        // executor has newly reported (each exactly once), record each in the
+        // event ledger, and append compact `<background-job-completed>` blocks
+        // onto the newest tool result of this batch - append-only, so earlier
+        // KV prefix bytes never move.
         let completed_notices = executor.take_completed_job_notices();
+        for notice in &completed_notices {
+            let _ = logger.append(serde_json::json!({
+                "type": "background_job_completed",
+                "turn": turns,
+                "job_id": notice.job_id,
+                "exit_code": notice.exit_code,
+                "elapsed_ms": notice.elapsed_ms,
+                "tail": notice.tail,
+            }));
+        }
         append_background_job_notices(&mut messages, turn_last_tool_idx, &completed_notices);
 
         // Model-visible remaining-context budget: stamped ONCE per turn onto
@@ -5222,7 +5262,94 @@ mod tests {
             1,
             "notice must be delivered exactly once: {all_after}"
         );
+        // The completed job notice is recorded in the event ledger as well,
+        // not only in the model-visible messages.
+        let events = logger.read_all();
+        let recorded: Vec<_> = events
+            .iter()
+            .filter(|e| e["type"] == "background_job_completed")
+            .collect();
+        assert_eq!(recorded.len(), 1, "exactly one ledger notice: {events:?}");
+        assert_eq!(recorded[0]["job_id"], "job-1");
+        assert_eq!(recorded[0]["exit_code"], 3);
+        assert_eq!(recorded[0]["elapsed_ms"], 42);
         let _ = std::fs::remove_dir_all(state.root());
+    }
+
+    /// Polling `job(job_id=..., wait_ms=...)` while the job is still running
+    /// is progress, not a loop: repeated identical polls must not trip the
+    /// exact-repeat loop breaker. Once the job is no longer active, repeated
+    /// identical polls are still detected as a loop.
+    #[tokio::test]
+    async fn live_job_wait_polling_does_not_trip_loop_detector() {
+        struct LiveJobExecutor {
+            active: std::sync::Mutex<Vec<(String, String)>>,
+        }
+        #[async_trait]
+        impl ToolExecutor for LiveJobExecutor {
+            async fn execute(&self, _name: &str, _args: &str) -> Result<ToolOutcome, ToolError> {
+                Ok(ToolOutcome::ok("job job-1: running"))
+            }
+            fn active_background_jobs(&self) -> Vec<(String, String)> {
+                self.active.lock().unwrap().clone()
+            }
+        }
+        let (state, _guard) = tmp_state();
+        let logger = EventLogger::new(&state, "sess_live_job_poll");
+        let args = r#"{"job_id":"job-1","wait_ms":1000}"#;
+        let mut responses: Vec<_> = (0..10)
+            .map(|i| comp("", vec![tc(&format!("t{i}"), "job", args)], None))
+            .collect();
+        responses.push(comp("Done.", Vec::new(), None));
+        let engine = Arc::new(RecordingEngine::new(responses));
+        let engine_handle: Arc<dyn ChatEngine> = engine.clone();
+        let executor = LiveJobExecutor {
+            active: std::sync::Mutex::new(vec![("job-1".to_string(), "sleep 60".to_string())]),
+        };
+        let mut options = SessionOptions::with_state(state.clone());
+        options.max_context = 1_000_000;
+        options.bash_bg_finish_nudges = 0;
+        let res = run_session(
+            &engine_handle,
+            &executor,
+            &logger,
+            "sys",
+            "work",
+            &[tool_schema("job")],
+            Some(&options),
+        )
+        .await
+        .expect("live job polling must not be treated as a loop");
+        assert_eq!(res.final_text, "Done.");
+
+        // Same repeated polls with the job no longer active still trip.
+        let (state2, _guard2) = tmp_state();
+        let logger2 = EventLogger::new(&state2, "sess_dead_job_poll");
+        let mut responses2: Vec<_> = (0..10)
+            .map(|i| comp("", vec![tc(&format!("t{i}"), "job", args)], None))
+            .collect();
+        responses2.push(comp("Done.", Vec::new(), None));
+        let engine2 = Arc::new(RecordingEngine::new(responses2));
+        let engine_handle2: Arc<dyn ChatEngine> = engine2.clone();
+        let executor2 = LiveJobExecutor {
+            active: std::sync::Mutex::new(Vec::new()),
+        };
+        let mut options2 = SessionOptions::with_state(state2.clone());
+        options2.max_context = 1_000_000;
+        let err = run_session(
+            &engine_handle2,
+            &executor2,
+            &logger2,
+            "sys",
+            "work",
+            &[tool_schema("job")],
+            Some(&options2),
+        )
+        .await
+        .expect_err("repeated polls after job exit must still trip the loop breaker");
+        assert!(matches!(err, RunnerError::LoopDetected { .. }), "{err:?}");
+        let _ = std::fs::remove_dir_all(state.root());
+        let _ = std::fs::remove_dir_all(state2.root());
     }
 
     #[tokio::test]

@@ -506,6 +506,11 @@ impl CastorMcpServer {
                 if item.prompt.trim().is_empty() {
                     return Err(format!("Error: tasks[{i}] prompt cannot be empty."));
                 }
+                crate::task::preflight::lint_verification_contract(
+                    &item.prompt,
+                    item.test_command.as_deref(),
+                )
+                .map_err(|e| format!("Error: tasks[{i}]: {e}"))?;
                 validate_reasoning_effort(item.reasoning_effort.as_deref())
                     .map_err(|e| format!("Error: tasks[{i}]: {e}"))?;
                 if let Some(ms) = item.timeout_ms {
@@ -530,6 +535,11 @@ impl CastorMcpServer {
         if prompt.trim().is_empty() {
             return Err("Error: Prompt cannot be empty.".into());
         }
+        crate::task::preflight::lint_verification_contract(
+            &prompt,
+            params.test_command.as_deref(),
+        )
+        .map_err(|e| format!("Error: {e}"))?;
         let Some(cwd) = params.cwd.clone() else {
             return Err("Error: 'cwd' is required unless 'tasks' is non-empty.".to_string());
         };
@@ -756,6 +766,7 @@ impl CastorMcpServer {
                 worker::abort_all_in_process_workers();
                 // Reap any stale slots left behind by killed workers.
                 let _ = gate.reap_slots();
+                worker::refresh_telemetry_stats(&state).await;
                 CallToolResult::success(vec![ContentBlock::text(format!(
                     "Cancelled {count} active/queued task(s)."
                 ))])
@@ -826,6 +837,7 @@ impl CastorMcpServer {
                 }
                 // Reap any stale slot left behind by the killed worker.
                 let _ = gate.reap_slots();
+                worker::refresh_telemetry_stats(&state).await;
                 CallToolResult::success(vec![ContentBlock::text(format!(
                     "Task '{task_id}' cancelled."
                 ))])
@@ -2185,6 +2197,57 @@ mod tests {
     }
 
     #[test]
+    fn parse_coworker_args_rejects_verification_contradiction() {
+        let dir = std::env::temp_dir().to_string_lossy().into_owned();
+        for (prompt, cmd) in [
+            ("Fix it. Do not run `cargo test`.", "cargo test"),
+            ("Fix it without running tests.", "pytest -q"),
+            ("Fix it. No tests.", "npm test"),
+            ("Fix it and do not test.", "go test ./..."),
+        ] {
+            let err = CastorMcpServer::parse_coworker_args(Some(json!({
+                "prompt": prompt,
+                "cwd": dir,
+                "test_command": cmd,
+            })))
+            .unwrap_err();
+            assert!(err.contains("contradicts"), "{err}");
+            assert!(err.contains(cmd), "error must name command: {err}");
+        }
+        // Batch item reports its index.
+        let err = CastorMcpServer::parse_coworker_args(Some(json!({
+            "tasks": [{
+                "prompt": "Fix it. Do not run tests.",
+                "cwd": dir,
+                "test_command": "pytest",
+            }]
+        })))
+        .unwrap_err();
+        assert!(err.contains("tasks[0]"), "{err}");
+        // Prompt-required command without test_command is also linted.
+        let err = CastorMcpServer::parse_coworker_args(Some(json!({
+            "prompt": "You must run `cargo test` before finishing. Do not run cargo test.",
+            "cwd": dir,
+        })))
+        .unwrap_err();
+        assert!(err.contains("contradicts"), "{err}");
+
+        // Normal prompts and an ordinary test_command remain unaffected.
+        for (prompt, cmd) in [
+            ("Fix it and run cargo test.", "cargo test"),
+            ("Do not modify docs; run `pytest -q`.", "pytest -q"),
+            ("Do not run `cargo fmt`; run `cargo test`.", "cargo test"),
+        ] {
+            CastorMcpServer::parse_coworker_args(Some(json!({
+                "prompt": prompt,
+                "cwd": dir,
+                "test_command": cmd,
+            })))
+            .expect("normal prompt must parse");
+        }
+    }
+
+    #[test]
     fn parse_coworker_args_rejects_legacy_read_only() {
         let dir = std::env::temp_dir().to_string_lossy().into_owned();
         // Single dispatch: `read_only` is rejected for any value.
@@ -2433,6 +2496,49 @@ mod tests {
         assert_eq!(ghost[0]["status"], "cancelled");
         assert_eq!(ghost[0]["taskId"], "task_ghost");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cancel_action_refreshes_telemetry_stats_json() {
+        let _lock = crate::config::ENV_LOCK.lock().await;
+        let dir = std::env::temp_dir().join(format!(
+            "castor_cancel_stats_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = StateDir::new(&dir);
+        state.ensure().unwrap();
+        let registry = crate::task::registry::TaskRegistry::new(&state);
+        let task_id = registry
+            .create("cancel me", dir.to_str().unwrap(), "sess_cancel_stats")
+            .await
+            .unwrap();
+        let prev = std::env::var_os("CASTOR_STATE_DIR");
+        // SAFETY: ENV_LOCK serializes env mutation across the test suite.
+        unsafe { std::env::set_var("CASTOR_STATE_DIR", &dir) };
+        let server = CastorMcpServer::new(DEFAULT_TOOL_PREFIX);
+        let res = server
+            .handle_task(Some(json!({"action": "cancel", "task_id": task_id})))
+            .await;
+        match prev {
+            Some(v) => unsafe { std::env::set_var("CASTOR_STATE_DIR", v) },
+            None => unsafe { std::env::remove_var("CASTOR_STATE_DIR") },
+        }
+        assert_eq!(res.is_error, Some(false), "{res:?}");
+        let stats_path = state.root().join("telemetry/stats.json");
+        assert!(
+            stats_path.exists(),
+            "cancel must refresh telemetry/stats.json"
+        );
+        let stats: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&stats_path).unwrap()).unwrap();
+        assert_eq!(stats["total_tasks_cancelled"], 1, "{stats}");
+        assert_eq!(stats["total_tasks_completed"], 0, "{stats}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

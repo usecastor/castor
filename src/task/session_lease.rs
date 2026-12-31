@@ -11,8 +11,9 @@ use thiserror::Error;
 use crate::state::{AcquireResult, Locks, StateDir};
 
 /// Lease TTL (ms): long enough for a real turn, short enough that a crashed
-/// holder is reclaimed even before its PID is probed as dead.
-const SESSION_LEASE_TTL_MS: u64 = 600_000;
+/// holder is reclaimed even before its PID is probed as dead. A live worker
+/// refreshes the lease on its heartbeat cadence so a long task never loses it.
+pub const SESSION_LEASE_TTL_MS: u64 = 600_000;
 /// Poll cadence while queued behind another session holder.
 const POLL: Duration = Duration::from_millis(25);
 
@@ -30,18 +31,29 @@ pub struct SessionLease {
     locks: Locks,
     name: String,
     session_id: String,
+    ttl_ms: u64,
 }
 
 impl SessionLease {
     /// Non-blocking attempt. `Ok(None)` when another process holds the lease.
     pub fn try_acquire(state: &StateDir, session_id: &str) -> Result<Option<Self>, SessionLeaseError> {
+        Self::try_acquire_with_ttl(state, session_id, SESSION_LEASE_TTL_MS)
+    }
+
+    /// Non-blocking attempt with an explicit TTL (tests and focused callers).
+    pub fn try_acquire_with_ttl(
+        state: &StateDir,
+        session_id: &str,
+        ttl_ms: u64,
+    ) -> Result<Option<Self>, SessionLeaseError> {
         let locks = Locks::from_state(state);
         let name = lock_name(session_id);
-        match locks.acquire(&name, SESSION_LEASE_TTL_MS)? {
+        match locks.acquire(&name, ttl_ms)? {
             AcquireResult::Acquired => Ok(Some(Self {
                 locks,
                 name,
                 session_id: session_id.to_string(),
+                ttl_ms,
             })),
             AcquireResult::HeldBy { .. } => Ok(None),
         }
@@ -53,6 +65,17 @@ impl SessionLease {
 
     pub fn lock_name(&self) -> &str {
         &self.name
+    }
+
+    pub fn ttl_ms(&self) -> u64 {
+        self.ttl_ms
+    }
+
+    /// Refresh the lease's held-at timestamp and TTL so a long-running task
+    /// keeps exclusive ownership of its session. Returns `Ok(false)` if this
+    /// process no longer owns the lockfile.
+    pub fn refresh(&self) -> std::io::Result<bool> {
+        self.locks.refresh(&self.name, self.ttl_ms)
     }
 
     /// Explicit release (idempotent via `Drop`).
@@ -160,6 +183,49 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(lease.session_id(), "sess-q");
+    }
+
+    #[tokio::test]
+    async fn long_lived_lease_refresh_keeps_session_exclusive_past_ttl() {
+        let (state, _guard) = tmp_state("refresh");
+        let ttl_ms = 150;
+        let lease = SessionLease::try_acquire_with_ttl(&state, "sess-long", ttl_ms)
+            .unwrap()
+            .unwrap();
+        // Refresh inside the TTL, then outlive the original TTL from acquire.
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        assert!(lease.refresh().unwrap(), "owned lease must refresh");
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        assert!(
+            SessionLease::try_acquire_with_ttl(&state, "sess-long", ttl_ms)
+                .unwrap()
+                .is_none(),
+            "refresh must keep the lease exclusive past the original TTL"
+        );
+        drop(lease);
+        assert!(
+            SessionLease::try_acquire_with_ttl(&state, "sess-long", ttl_ms)
+                .unwrap()
+                .is_some(),
+            "drop must release the refreshed lease"
+        );
+    }
+
+    #[tokio::test]
+    async fn unrefreshed_lease_expires_after_ttl() {
+        let (state, _guard) = tmp_state("expire");
+        let ttl_ms = 80;
+        let lease = SessionLease::try_acquire_with_ttl(&state, "sess-exp", ttl_ms)
+            .unwrap()
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(140)).await;
+        assert!(
+            SessionLease::try_acquire_with_ttl(&state, "sess-exp", ttl_ms)
+                .unwrap()
+                .is_some(),
+            "an expired live lease may be reclaimed"
+        );
+        drop(lease);
     }
 
     #[tokio::test]
