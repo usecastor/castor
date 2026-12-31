@@ -201,6 +201,17 @@ pub struct TaskRecord {
     pub serving_context: Option<serde_json::Value>,
 }
 
+/// Whether `rec` is a descendant of `root_task_id` at any depth.
+///
+/// A delegated child always records the full ancestor chain (root..parent) in
+/// `lineage`, so membership is a lineage check. `parent_task_id` is kept as a
+/// fallback for records written before `lineage` existed.
+pub fn is_descendant_of(rec: &TaskRecord, root_task_id: &str) -> bool {
+    rec.id != root_task_id
+        && (rec.lineage.iter().any(|id| id == root_task_id)
+            || rec.parent_task_id.as_deref() == Some(root_task_id))
+}
+
 /// Errors from registry operations.
 #[derive(Debug, thiserror::Error)]
 pub enum RegistryError {
@@ -764,6 +775,16 @@ impl TaskRegistry {
         .ok();
         let map = self.inner.tasks.lock().await;
         map.values().map(|(rec, _)| rec.clone()).collect()
+    }
+
+    /// All known descendants of `root_task_id` (any depth, including queued
+    /// and executing), refreshed from the disk mirror.
+    pub async fn descendants_of(&self, root_task_id: &str) -> Vec<TaskRecord> {
+        self.list()
+            .await
+            .into_iter()
+            .filter(|rec| is_descendant_of(rec, root_task_id))
+            .collect()
     }
 
     /// Record the latest prompt token count on a task (turn telemetry).
