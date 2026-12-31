@@ -56,9 +56,9 @@ action and no status-poll loop.
 - `src/` — production code: CLI, config, engine, MCP, runner, task,
   tools, contracts, state, telemetry.
 - `tests/` — integration tests.
-- `scripts/` — build/dev helpers, DGI fixture generation
-  (`gen_dgi_fixture.py`), the motion MCP server, and the live binary
-  swap (`dev_swap_binary.ps1`).
+- `scripts/` — build/dev helpers, DGI golden-set and anchor fixture
+  generation (`gen_dgi_golden.py`, `gen_dgi_fixture.py`), the motion MCP
+  server, and the live binary swap (`dev_swap_binary.ps1`).
 - `evals/` — DGI datasets and evaluation (`evals/dgi/`, `evals/tasks/`).
 - `skills/` — runtime skill definitions (`skills/*/SKILL.md`).
 - `_archive/` — superseded material only (`EXPORT.md`,

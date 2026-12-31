@@ -842,6 +842,17 @@ pub async fn run_job_with_engine(
     .await
 }
 
+/// Policy for a DGI calibration failure: a mere missing record (valid registry,
+/// no matching record) follows `dgi_require_calibration` (default fail-open);
+/// a malformed/invalid registry or invalid explicit margin is always fatal so
+/// a broken registry can never silently fail open.
+fn dgi_calibration_failure_fails_closed(
+    err: &crate::mcp::dgi::CalibrationError,
+    strict: bool,
+) -> bool {
+    strict || !err.is_missing_record()
+}
+
 /// Core runner with the slot already acquired. Steps: DGI, prompt build,
 /// Executing stamp, executor, session.
 pub async fn run_job_with_engine_core(
@@ -880,6 +891,7 @@ pub async fn run_job_with_engine_core(
     //    rejections.
     let logger = EventLogger::new(state, &spec.session_id);
     let mut dgi_telemetry: Option<crate::mcp::dgi::DgiEvaluation> = None;
+    let mut dgi_calibration: Option<crate::mcp::dgi::DgiCalibration> = None;
     let dgi_start = std::time::Instant::now();
     if config.dgi_enabled && config.base_url.is_some() {
         // The DGI cache key, warm-bypass check, and probe all pin the
@@ -895,29 +907,40 @@ pub async fn run_job_with_engine_core(
         };
         let dgi = match effective_model {
             // The serving engine exposes no model id, so there is no probe
-            // target and no verdict cache identity. Honor `dgi_fail_open`:
-            // a failed-open gate admits the dispatch (logging the same
-            // `PROBE_ERROR` event a failed probe would, and leaving the
-            // task in the ledger as ungated), while a fail-closed gate
-            // fails the dispatch rather than run ungated.
+            // target and no calibration identity can be selected. Use the
+            // same missing-calibration policy as an unmatched record:
+            // default (`dgi_require_calibration == false`) fails open with a
+            // loud warning + `CALIBRATION_MISSING` ledger event, while
+            // explicit strict mode fails the dispatch closed.
+            // `dgi_fail_open` governs only the logprobs-less decode fallback.
             None => {
+                let strict = config.dgi_require_calibration;
                 let err_msg =
-                    "DgiProbeError: no serving model available for the DGI gate".to_string();
+                    "DgiCalibrationError: no serving model available for the DGI gate"
+                        .to_string();
                 let _ = logger.append(json!({
                     "type": "dgi",
-                    "verdict": "PROBE_ERROR",
+                    "verdict": "CALIBRATION_MISSING",
+                    "policy": if strict { "fail_closed" } else { "fail_open" },
                     "margin": serde_json::Value::Null,
-                    "reject_margin": config.dgi_reject_margin,
-                    "source": "probe_error",
+                    "reject_margin": serde_json::Value::Null,
+                    "source": "calibration_error",
+                    "model": serde_json::Value::Null,
+                    "calibration": serde_json::Value::Null,
                     "error": err_msg,
                 }));
-                if !config.dgi_fail_open {
+                if strict {
                     let _ = logger.append(json!({
                         "type": "final",
                         "taskId": spec.task_id,
                         "status": "failed",
                         "reason": err_msg,
                     }));
+                    tracing::warn!(
+                        session_id = %spec.session_id,
+                        "[dgi] no serving model available; rejecting dispatch \
+                         (dgi_require_calibration=true)"
+                    );
                     let _ = registry
                         .transition(&spec.task_id, TaskStatus::Failed, Some(err_msg.clone()))
                         .await;
@@ -926,7 +949,9 @@ pub async fn run_job_with_engine_core(
                 }
                 tracing::warn!(
                     session_id = %spec.session_id,
-                    "[dgi] no serving model available; admitting dispatch (dgi_fail_open=true)"
+                    "[dgi] CALIBRATION MISSING: no serving model available; admitting dispatch \
+                     without a calibrated margin (default fail-open; set \
+                     dgi_require_calibration=true for strict fail-closed)"
                 );
                 crate::mcp::dgi::DgiEvaluation {
                     verdict: crate::mcp::dgi::DgiVerdict::Admit,
@@ -935,51 +960,121 @@ pub async fn run_job_with_engine_core(
                 }
             }
             Some(model) => {
-                if crate::mcp::dgi::warm_session_bypass(config, state, &spec.session_id, &model)
-                    .await
-                {
-                    tracing::info!(
-                        session_id = %spec.session_id,
-                        "[dgi] warm-session bypass: admitting without probe"
-                    );
-                    crate::mcp::dgi::DgiEvaluation {
-                        verdict: crate::mcp::dgi::DgiVerdict::Admit,
-                        margin: None,
-                        source: "warm_session_bypass",
-                    }
-                } else {
-                    let http = dgi_http_client(config.dgi_timeout_secs).await;
-                    match crate::mcp::dgi::evaluate_configured_model_probe_with_metrics(
-                        config,
-                        &model,
-                        &spec.prompt,
-                        &http,
-                    )
-                    .await
-                    {
-                        Ok(eval) => {
+                // Select the per-model calibration before the warm bypass so
+                // an uncalibrated model cannot slip through on a continuation.
+                match crate::mcp::dgi::resolve_calibration(config, &model) {
+                    Ok(calibration) => {
+                        tracing::info!(
+                            session_id = %spec.session_id,
+                            calibration = %calibration.identity(),
+                            "[dgi] calibration selected for effective model"
+                        );
+                        dgi_calibration = Some(calibration.clone());
+                        if crate::mcp::dgi::warm_session_bypass(
+                            config,
+                            state,
+                            &spec.session_id,
+                            &model,
+                        )
+                        .await
+                        {
                             tracing::info!(
                                 session_id = %spec.session_id,
-                                verdict = if eval.verdict.is_reject() { "REJECT" } else { "ADMIT" },
-                                margin = ?eval.margin,
-                                reject_margin = config.dgi_reject_margin,
-                                "[dgi] probe completed"
+                                model = %model,
+                                calibration = %calibration.identity(),
+                                "[dgi] warm-session bypass: admitting without probe"
                             );
-                            eval
+                            crate::mcp::dgi::DgiEvaluation {
+                                verdict: crate::mcp::dgi::DgiVerdict::Admit,
+                                margin: None,
+                                source: "warm_session_bypass",
+                            }
+                        } else {
+                            let http = dgi_http_client(config.dgi_timeout_secs).await;
+                            match crate::mcp::dgi::evaluate_configured_model_probe_with_margin(
+                                config,
+                                &model,
+                                &spec.prompt,
+                                calibration.margin,
+                                &http,
+                            )
+                            .await
+                            {
+                                Ok(eval) => {
+                                    tracing::info!(
+                                        session_id = %spec.session_id,
+                                        model = %model,
+                                        verdict = eval.verdict.code(),
+                                        margin = ?eval.margin,
+                                        reject_margin = calibration.margin,
+                                        calibration = %calibration.identity(),
+                                        "[dgi] probe completed"
+                                    );
+                                    eval
+                                }
+                                Err(err) => {
+                                    let err_msg = format!("DgiProbeError: {err}");
+                                    // Terminal-event guarantee: the gate failed the dispatch,
+                                    // so the ledger must record why before the task flips to
+                                    // Failed.
+                                    let _ = logger.append(json!({
+                                        "type": "dgi",
+                                        "verdict": "PROBE_ERROR",
+                                        "margin": serde_json::Value::Null,
+                                        "reject_margin": calibration.margin,
+                                        "source": "probe_error",
+                                        "model": model,
+                                        "calibration": calibration.identity_json(),
+                                        "error": err,
+                                    }));
+                                    let _ = logger.append(json!({
+                                        "type": "final",
+                                        "taskId": spec.task_id,
+                                        "status": "failed",
+                                        "reason": err_msg,
+                                    }));
+                                    let _ = registry
+                                        .transition(
+                                            &spec.task_id,
+                                            TaskStatus::Failed,
+                                            Some(err_msg.clone()),
+                                        )
+                                        .await;
+                                    terminal_guard.write();
+                                    return Err(err_msg);
+                                }
+                            }
                         }
-                        Err(err) => {
-                            let err_msg = format!("DgiProbeError: {err}");
-                            // Terminal-event guarantee: the gate failed the dispatch,
-                            // so the ledger must record why before the task flips to
-                            // Failed.
-                            let _ = logger.append(json!({
-                                "type": "dgi",
-                                "verdict": "PROBE_ERROR",
-                                "margin": serde_json::Value::Null,
-                                "reject_margin": config.dgi_reject_margin,
-                                "source": "probe_error",
-                                "error": err,
-                            }));
+                    }
+                    Err(err) => {
+                        let err_msg = format!("DgiCalibrationError: {err}");
+                        let strict = config.dgi_require_calibration;
+                        let missing_record = err.is_missing_record();
+                        let fail_closed = dgi_calibration_failure_fails_closed(&err, strict);
+                        let verdict = if missing_record {
+                            "CALIBRATION_MISSING"
+                        } else {
+                            "CALIBRATION_INVALID"
+                        };
+                        let _ = logger.append(json!({
+                            "type": "dgi",
+                            "verdict": verdict,
+                            "policy": if fail_closed { "fail_closed" } else { "fail_open" },
+                            "margin": serde_json::Value::Null,
+                            "reject_margin": serde_json::Value::Null,
+                            "source": "calibration_error",
+                            "model": model,
+                            "calibration": serde_json::Value::Null,
+                            "error": err_msg,
+                        }));
+                        if fail_closed {
+                            tracing::warn!(
+                                session_id = %spec.session_id,
+                                model = %model,
+                                error = %err,
+                                "[dgi] calibration error; rejecting dispatch \
+                                 (strict={strict}, missing_record={missing_record})"
+                            );
                             let _ = logger.append(json!({
                                 "type": "final",
                                 "taskId": spec.task_id,
@@ -996,10 +1091,67 @@ pub async fn run_job_with_engine_core(
                             terminal_guard.write();
                             return Err(err_msg);
                         }
+                        tracing::warn!(
+                            session_id = %spec.session_id,
+                            model = %model,
+                            error = %err,
+                            "[dgi] CALIBRATION MISSING: no matching calibration record for model `{model}`; \
+                             admitting dispatch without a calibrated margin \
+                             (default fail-open; set dgi_require_calibration=true for strict fail-closed)"
+                        );
+                        crate::mcp::dgi::DgiEvaluation {
+                            verdict: crate::mcp::dgi::DgiVerdict::Admit,
+                            margin: None,
+                            source: "missing_calibration_fail_open",
+                        }
                     }
                 }
             }
         };
+
+        if let crate::mcp::dgi::DgiVerdict::Ambiguous(reason) = &dgi.verdict {
+            let strict = config.dgi_require_calibration;
+            let _ = logger.append(json!({
+                "type": "dgi",
+                "verdict": "AMBIGUOUS",
+                "policy": if strict { "fail_closed" } else { "fail_open" },
+                "outcome": if strict { "REJECT" } else { "ADMIT" },
+                "margin": serde_json::Value::Null,
+                "reject_margin": dgi_calibration.as_ref().map(|c| c.margin),
+                "source": dgi.source,
+                "reason": reason,
+                "calibration": dgi_calibration.as_ref().map(|c| c.identity_json()),
+            }));
+            if strict {
+                let ambiguous_msg = format!(
+                    "DgiAmbiguousError: DGI probe was inconclusive (one choice side absent from top_logprobs): {reason}"
+                );
+                tracing::warn!(
+                    session_id = %spec.session_id,
+                    reason = %reason,
+                    "[dgi] AMBIGUOUS probe outcome; rejecting dispatch \
+                     (dgi_require_calibration=true strict fail-closed mode)"
+                );
+                let _ = logger.append(json!({
+                    "type": "final",
+                    "taskId": spec.task_id,
+                    "status": "failed",
+                    "reason": ambiguous_msg,
+                }));
+                let _ = registry
+                    .transition(&spec.task_id, TaskStatus::Failed, Some(ambiguous_msg.clone()))
+                    .await;
+                terminal_guard.write();
+                return Err(ambiguous_msg);
+            }
+            tracing::warn!(
+                session_id = %spec.session_id,
+                reason = %reason,
+                "[dgi] AMBIGUOUS probe outcome (only one choice side present in top_logprobs); \
+                 admitting dispatch under default fail-open policy and NOT counting this as a \
+                 calibrated ADMIT. Set dgi_require_calibration=true for strict fail-closed."
+            );
+        }
 
         if let crate::mcp::dgi::DgiVerdict::Reject(sigs) = &dgi.verdict {
             let body = sigs
@@ -1017,8 +1169,9 @@ pub async fn run_job_with_engine_core(
                 "type": "dgi",
                 "verdict": "REJECT",
                 "margin": dgi.margin,
-                "reject_margin": config.dgi_reject_margin,
+                "reject_margin": dgi_calibration.as_ref().map(|c| c.margin),
                 "source": dgi.source,
+                "calibration": dgi_calibration.as_ref().map(|c| c.identity_json()),
             }));
             let _ = logger.append(json!({
                 "type": "final",
@@ -1216,13 +1369,18 @@ pub async fn run_job_with_engine_core(
     }
     let _ = logger.append(session_start);
     if let Some(ref dgi) = dgi_telemetry {
-        let _ = logger.append(json!({
-            "type": "dgi",
-            "verdict": if dgi.verdict.is_reject() { "REJECT" } else { "ADMIT" },
-            "margin": dgi.margin,
-            "reject_margin": config.dgi_reject_margin,
-            "source": dgi.source,
-        }));
+        // Ambiguous outcomes already logged their policy-resolved event above;
+        // never relabel them as an ordinary ADMIT/REJECT statistic.
+        if !dgi.verdict.is_ambiguous() {
+            let _ = logger.append(json!({
+                "type": "dgi",
+                "verdict": dgi.verdict.code(),
+                "margin": dgi.margin,
+                "reject_margin": dgi_calibration.as_ref().map(|c| c.margin),
+                "source": dgi.source,
+                "calibration": dgi_calibration.as_ref().map(|c| c.identity_json()),
+            }));
+        }
     }
 
     // 6. Initialize optional extensions and composite tool executor. A spawn
@@ -3088,6 +3246,7 @@ mod tests {
         config.base_url = Some(format!("http://127.0.0.1:{closed_port}/v1"));
         config.model = Some("test-model".to_string());
         config.dgi_enabled = true;
+        config.dgi_reject_margin_explicit = true;
 
         let engine = ScriptedEngine {
             responses: tokio::sync::Mutex::new(VecDeque::new()),
@@ -3174,6 +3333,7 @@ mod tests {
         config.base_url = Some(format!("http://{addr}/v1"));
         config.model = Some("test-model".to_string());
         config.dgi_enabled = true;
+        config.dgi_reject_margin_explicit = true;
 
         let engine = ScriptedEngine {
             responses: tokio::sync::Mutex::new(VecDeque::from(vec![finish_completion(
@@ -3222,6 +3382,199 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// One-sided top_logprobs (ADMIT only, OVERLOADED absent) is an
+    /// ambiguous probe outcome. Default policy fails open: the dispatch runs,
+    /// the ledger carries a distinct AMBIGUOUS event with null margin, and it
+    /// is never recorded as a calibrated ADMIT statistic.
+    #[tokio::test]
+    async fn dgi_ambiguous_probe_fails_open_by_default() {
+        let _lock = state_dir_env_lock().lock().await;
+        let (state, dir, _guard) = tmp_state();
+        let registry = TaskRegistry::new(&state);
+        let task_id = registry
+            .create("dgi ambiguous fail open", dir.to_str().unwrap(), "sess_dgi_amb_fo")
+            .await
+            .unwrap();
+        let spec = JobSpec {
+            task_id: task_id.clone(),
+            prompt: "fix something".to_string(),
+            cwd: dir.to_str().unwrap().to_string(),
+            session_id: "sess_dgi_amb_fo".to_string(),
+            reasoning_effort: None,
+            extensions: None,
+            skills: None,
+            test_command: None,
+            timeout_ms: None,
+            overrides: Default::default(),
+        };
+
+        use axum::Json;
+        use axum::Router;
+        use axum::routing::post;
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                Json(serde_json::json!({
+                    "choices": [{
+                        "finish_reason": "length",
+                        "message": {"content": "AD"},
+                        "logprobs": {"content": [{
+                            "token": "AD", "logprob": -0.1,
+                            "top_logprobs": [
+                                {"token": "AD", "logprob": -0.1},
+                                {"token": "The", "logprob": -4.0}
+                            ]
+                        }]}
+                    }]
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let mut config = hermetic_non_dgi_config(&dir);
+        config.base_url = Some(format!("http://{addr}/v1"));
+        config.model = Some("test-model".to_string());
+        config.dgi_enabled = true;
+        config.dgi_reject_margin_explicit = true;
+        config.dgi_reject_margin = -1.5;
+        config.dgi_require_calibration = false;
+
+        let engine = ScriptedEngine {
+            responses: tokio::sync::Mutex::new(VecDeque::from(vec![finish_completion(
+                "admitted despite ambiguous probe",
+            )])),
+        };
+        let res = run_job_with_engine(
+            &spec,
+            &state,
+            &config,
+            &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>),
+            None,
+            &receipt::Baseline::default(),
+        )
+        .await
+        .expect("default policy must admit an ambiguous probe");
+        assert_eq!(res, "admitted despite ambiguous probe");
+        let rec = registry.get(&task_id).await.unwrap();
+        assert_eq!(rec.status, TaskStatus::Completed);
+        let raw = std::fs::read_to_string(
+            state
+                .sessions()
+                .join("sess_dgi_amb_fo")
+                .join("events.jsonl"),
+        )
+        .expect("ledger must exist");
+        assert!(
+            raw.contains("\"verdict\":\"AMBIGUOUS\"")
+                && raw.contains("\"source\":\"ambiguous_one_sided\"")
+                && raw.contains("\"policy\":\"fail_open\"")
+                && raw.contains("\"outcome\":\"ADMIT\"")
+                && raw.contains("\"margin\":null"),
+            "ambiguous fail-open must log a distinct AMBIGUOUS event, ledger was: {raw}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Explicit strict mode (`dgi_require_calibration = true`) fails closed
+    /// on an ambiguous probe with `DgiAmbiguousError` and a distinct ledger
+    /// event.
+    #[tokio::test]
+    async fn dgi_ambiguous_probe_fails_closed_in_strict_mode() {
+        let _lock = state_dir_env_lock().lock().await;
+        let (state, dir, _guard) = tmp_state();
+        let registry = TaskRegistry::new(&state);
+        let task_id = registry
+            .create("dgi ambiguous fail closed", dir.to_str().unwrap(), "sess_dgi_amb_fc")
+            .await
+            .unwrap();
+        let spec = JobSpec {
+            task_id: task_id.clone(),
+            prompt: "fix something".to_string(),
+            cwd: dir.to_str().unwrap().to_string(),
+            session_id: "sess_dgi_amb_fc".to_string(),
+            reasoning_effort: None,
+            extensions: None,
+            skills: None,
+            test_command: None,
+            timeout_ms: None,
+            overrides: Default::default(),
+        };
+
+        use axum::Json;
+        use axum::Router;
+        use axum::routing::post;
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                Json(serde_json::json!({
+                    "choices": [{
+                        "finish_reason": "length",
+                        "message": {"content": "OVER"},
+                        "logprobs": {"content": [{
+                            "token": "OVER", "logprob": -0.1,
+                            "top_logprobs": [
+                                {"token": "OVER", "logprob": -0.1},
+                                {"token": "The", "logprob": -4.0}
+                            ]
+                        }]}
+                    }]
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let mut config = hermetic_non_dgi_config(&dir);
+        config.base_url = Some(format!("http://{addr}/v1"));
+        config.model = Some("test-model".to_string());
+        config.dgi_enabled = true;
+        config.dgi_reject_margin_explicit = true;
+        config.dgi_reject_margin = -1.5;
+        config.dgi_require_calibration = true;
+
+        let engine = ScriptedEngine {
+            responses: tokio::sync::Mutex::new(VecDeque::new()),
+        };
+        let err = run_job_with_engine(
+            &spec,
+            &state,
+            &config,
+            &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>),
+            None,
+            &receipt::Baseline::default(),
+        )
+        .await
+        .expect_err("strict mode must fail closed on an ambiguous probe");
+        assert!(
+            err.starts_with("DgiAmbiguousError:"),
+            "expected DgiAmbiguousError, got: {err}"
+        );
+        let rec = registry.get(&task_id).await.unwrap();
+        assert_eq!(rec.status, TaskStatus::Failed);
+        let raw = std::fs::read_to_string(
+            state
+                .sessions()
+                .join("sess_dgi_amb_fc")
+                .join("events.jsonl"),
+        )
+        .expect("ledger must exist");
+        assert!(
+            raw.contains("\"verdict\":\"AMBIGUOUS\"")
+                && raw.contains("\"source\":\"ambiguous_one_sided\"")
+                && raw.contains("\"policy\":\"fail_closed\"")
+                && raw.contains("\"outcome\":\"REJECT\""),
+            "ambiguous strict mode must log a fail_closed AMBIGUOUS event, ledger was: {raw}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A probe error must also land a `dgi` PROBE_ERROR event in the ledger
     /// before the task flips to Failed (terminal-event guarantee).
     #[tokio::test]
@@ -3256,6 +3609,7 @@ mod tests {
         config.base_url = Some(format!("http://127.0.0.1:{closed_port}/v1"));
         config.model = Some("test-model".to_string());
         config.dgi_enabled = true;
+        config.dgi_reject_margin_explicit = true;
 
         let engine = ScriptedEngine {
             responses: tokio::sync::Mutex::new(VecDeque::new()),
@@ -3280,6 +3634,208 @@ mod tests {
             "probe error must log a dgi PROBE_ERROR event, ledger was: {raw}"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Default config: no calibration record exists yet for the serving model,
+    /// so the gate must NOT reject every dispatch. It fails open with a loud
+    /// warning and a CALIBRATION_MISSING ledger event, and the normal job
+    /// succeeds. (No hidden margin override / fixture.)
+    #[tokio::test]
+    async fn default_config_job_succeeds_without_calibration_record() {
+        let _lock = state_dir_env_lock().lock().await;
+        let (state, dir, _guard) = tmp_state();
+        let registry = TaskRegistry::new(&state);
+        let task_id = registry
+            .create("dgi default no calibration", dir.to_str().unwrap(), "sess_dgi_default")
+            .await
+            .unwrap();
+        let spec = JobSpec {
+            task_id: task_id.clone(),
+            prompt: "fix something".to_string(),
+            cwd: dir.to_str().unwrap().to_string(),
+            session_id: "sess_dgi_default".to_string(),
+            reasoning_effort: None,
+            extensions: None,
+            skills: None,
+            test_command: None,
+            timeout_ms: None,
+            overrides: Default::default(),
+        };
+
+        // Built-in defaults only (dgi_enabled=true, dgi_fail_open=false,
+        // dgi_require_calibration=false, no explicit margin).
+        let mut config = default_test_config(&dir);
+        config.base_url = Some("http://127.0.0.1:1/v1".to_string());
+        config.model = Some("uncalibrated-test-model".to_string());
+        config.dgi_enabled = true;
+        assert!(!config.dgi_require_calibration);
+        assert!(!config.dgi_reject_margin_explicit);
+
+        let engine = ScriptedEngine {
+            responses: tokio::sync::Mutex::new(VecDeque::from(vec![finish_completion(
+                "admitted with default fail-open calibration policy",
+            )])),
+        };
+        let res = run_job_with_engine(
+            &spec,
+            &state,
+            &config,
+            &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>),
+            None,
+            &receipt::Baseline::default(),
+        )
+        .await
+        .expect("default-config job must succeed when no calibration record exists");
+        assert_eq!(res, "admitted with default fail-open calibration policy");
+        let rec = registry.get(&task_id).await.unwrap();
+        assert_eq!(rec.status, TaskStatus::Completed);
+        let raw = std::fs::read_to_string(
+            state
+                .sessions()
+                .join("sess_dgi_default")
+                .join("events.jsonl"),
+        )
+        .expect("ledger must exist");
+        assert!(
+            raw.contains("\"verdict\":\"CALIBRATION_MISSING\"")
+                && raw.contains("\"source\":\"calibration_error\"")
+                && raw.contains("\"policy\":\"fail_open\""),
+            "missing calibration default must log a loud fail-open calibration event, ledger was: {raw}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Explicit strict mode (`dgi_require_calibration = true`): without a
+    /// matching calibration record and without an explicit margin override,
+    /// the gate fails closed with a `DgiCalibrationError` instead of silently
+    /// using a default/foreign-model margin, and records the calibration_error
+    /// event in the ledger.
+    #[tokio::test]
+    async fn dgi_missing_calibration_fails_closed_when_required() {
+        let _lock = state_dir_env_lock().lock().await;
+        let (state, dir, _guard) = tmp_state();
+        let registry = TaskRegistry::new(&state);
+        let task_id = registry
+            .create("dgi calibration fail closed", dir.to_str().unwrap(), "sess_dgi_cal_fc")
+            .await
+            .unwrap();
+        let spec = JobSpec {
+            task_id: task_id.clone(),
+            prompt: "fix something".to_string(),
+            cwd: dir.to_str().unwrap().to_string(),
+            session_id: "sess_dgi_cal_fc".to_string(),
+            reasoning_effort: None,
+            extensions: None,
+            skills: None,
+            test_command: None,
+            timeout_ms: None,
+            overrides: Default::default(),
+        };
+
+        let mut config = hermetic_non_dgi_config(&dir);
+        config.base_url = Some("http://127.0.0.1:1/v1".to_string());
+        config.model = Some("uncalibrated-test-model".to_string());
+        config.dgi_enabled = true;
+        config.dgi_fail_open = false;
+        config.dgi_require_calibration = true;
+        config.dgi_reject_margin_explicit = false;
+
+        let engine = ScriptedEngine {
+            responses: tokio::sync::Mutex::new(VecDeque::new()),
+        };
+        let err = run_job_with_engine(
+            &spec,
+            &state,
+            &config,
+            &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>),
+            None,
+            &receipt::Baseline::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.starts_with("DgiCalibrationError:"),
+            "expected DgiCalibrationError fail-fast, got: {err}"
+        );
+        let rec = registry.get(&task_id).await.unwrap();
+        assert_eq!(rec.status, TaskStatus::Failed);
+        let raw = std::fs::read_to_string(
+            state
+                .sessions()
+                .join("sess_dgi_cal_fc")
+                .join("events.jsonl"),
+        )
+        .expect("ledger must exist");
+        assert!(
+            raw.contains("\"source\":\"calibration_error\""),
+            "missing calibration must log a calibration_error event, ledger was: {raw}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// With default `dgi_require_calibration = false` (and even when
+    /// `dgi_fail_open = true`), a missing calibration record logs the
+    /// calibration_error event but admits the dispatch instead of borrowing
+    /// another model's margin or running the probe.
+    #[tokio::test]
+    async fn dgi_missing_calibration_fails_open_by_default_policy() {
+        let _lock = state_dir_env_lock().lock().await;
+        let (state, dir, _guard) = tmp_state();
+        let registry = TaskRegistry::new(&state);
+        let task_id = registry
+            .create("dgi calibration fail open", dir.to_str().unwrap(), "sess_dgi_cal_fo")
+            .await
+            .unwrap();
+        let spec = JobSpec {
+            task_id: task_id.clone(),
+            prompt: "fix something".to_string(),
+            cwd: dir.to_str().unwrap().to_string(),
+            session_id: "sess_dgi_cal_fo".to_string(),
+            reasoning_effort: None,
+            extensions: None,
+            skills: None,
+            test_command: None,
+            timeout_ms: None,
+            overrides: Default::default(),
+        };
+
+        let mut config = hermetic_non_dgi_config(&dir);
+        config.base_url = Some("http://127.0.0.1:1/v1".to_string());
+        config.model = Some("uncalibrated-test-model".to_string());
+        config.dgi_enabled = true;
+        config.dgi_fail_open = true;
+        config.dgi_reject_margin_explicit = false;
+
+        let engine = ScriptedEngine {
+            responses: tokio::sync::Mutex::new(VecDeque::from(vec![finish_completion(
+                "admitted without calibration",
+            )])),
+        };
+        let res = run_job_with_engine(
+            &spec,
+            &state,
+            &config,
+            &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>),
+            None,
+            &receipt::Baseline::default(),
+        )
+        .await
+        .expect("dgi_fail_open=true must admit when no calibration record matches");
+        assert_eq!(res, "admitted without calibration");
+        let rec = registry.get(&task_id).await.unwrap();
+        assert_eq!(rec.status, TaskStatus::Completed);
+        let raw = std::fs::read_to_string(
+            state
+                .sessions()
+                .join("sess_dgi_cal_fo")
+                .join("events.jsonl"),
+        )
+        .expect("ledger must exist");
+        assert!(
+            raw.contains("\"source\":\"calibration_error\""),
+            "missing calibration fail-open must log a calibration_error event, ledger was: {raw}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3349,10 +3905,82 @@ mod tests {
     }
 
     /// With no serving model resolvable (`model = None` and the engine
-    /// profile unreachable) and `dgi_fail_open = true`, the gate logs the
-    /// `PROBE_ERROR` event but ADMITS the dispatch: the mock engine runs and
-    /// the task completes. Hermetic even with a live engine on port 18020:
-    /// `ports.engine = 0` points the profile probe at a dead port.
+    /// profile unreachable), the default calibration policy
+    /// (`dgi_require_calibration = false`) ADMITS the dispatch with a loud
+    /// warning + `CALIBRATION_MISSING` ledger event, even with
+    /// `dgi_fail_open = false` (that flag governs only the logprobs-less
+    /// decode fallback). Hermetic via `ports.engine = 0`.
+    #[tokio::test]
+    async fn dgi_missing_model_fails_open_by_default() {
+        let _lock = state_dir_env_lock().lock().await;
+        let (state, dir, _guard) = tmp_state();
+        let registry = TaskRegistry::new(&state);
+        let task_id = registry
+            .create("dgi default fail open", dir.to_str().unwrap(), "sess_dgi_fo_default")
+            .await
+            .unwrap();
+
+        let spec = JobSpec {
+            task_id: task_id.clone(),
+            prompt: "fix something".to_string(),
+            cwd: dir.to_str().unwrap().to_string(),
+            session_id: "sess_dgi_fo_default".to_string(),
+            reasoning_effort: None,
+            extensions: None,
+            skills: None,
+            test_command: None,
+            timeout_ms: None,
+            overrides: Default::default(),
+        };
+
+        let mut config = default_test_config(&dir);
+        config.model = None;
+        config.base_url = Some("http://127.0.0.1:1/v1".to_string());
+        config.ports.engine = 0;
+        config.dgi_enabled = true;
+        config.dgi_fail_open = false;
+        config.dgi_require_calibration = false;
+
+        let engine = ScriptedEngine {
+            responses: tokio::sync::Mutex::new(VecDeque::from(vec![finish_completion(
+                "admitted with default missing-model policy",
+            )])),
+        };
+
+        let res = run_job_with_engine(
+            &spec,
+            &state,
+            &config,
+            &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>),
+            None,
+            &receipt::Baseline::default(),
+        )
+        .await
+        .expect("default calibration policy must admit when no serving model resolves");
+        assert_eq!(res, "admitted with default missing-model policy");
+
+        let rec = registry.get(&task_id).await.unwrap();
+        assert_eq!(rec.status, TaskStatus::Completed);
+
+        let ledger = state
+            .sessions()
+            .join("sess_dgi_fo_default")
+            .join("events.jsonl");
+        let raw = std::fs::read_to_string(&ledger).unwrap_or_default();
+        assert!(
+            raw.contains("\"type\":\"dgi\"")
+                && raw.contains("\"verdict\":\"CALIBRATION_MISSING\"")
+                && raw.contains("\"policy\":\"fail_open\"")
+                && raw.contains("\"source\":\"calibration_error\""),
+            "default missing-model admission must log a loud CALIBRATION_MISSING event, ledger was: {raw}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// With no serving model resolvable and `dgi_fail_open = true`, the
+    /// missing-model gate still uses the calibration policy (admits by
+    /// default) and logs the `CALIBRATION_MISSING` ledger event.
     #[tokio::test]
     async fn dgi_missing_model_fails_open_when_configured() {
         let _lock = state_dir_env_lock().lock().await;
@@ -3404,23 +4032,26 @@ mod tests {
         let rec = registry.get(&task_id).await.unwrap();
         assert_eq!(rec.status, TaskStatus::Completed);
 
-        // The fail-open admission still leaves a `dgi` PROBE_ERROR trace in
-        // the ledger: the ungated dispatch must be explainable.
+        // The fail-open admission still leaves a `dgi` CALIBRATION_MISSING
+        // trace in the ledger: the ungated dispatch must be explainable.
         let ledger = state.sessions().join("sess_dgi_fo").join("events.jsonl");
         let raw = std::fs::read_to_string(&ledger).unwrap_or_default();
         assert!(
-            raw.contains("\"type\":\"dgi\"") && raw.contains("PROBE_ERROR"),
-            "fail-open admission must log a dgi PROBE_ERROR event, ledger was: {raw}"
+            raw.contains("\"type\":\"dgi\"")
+                && raw.contains("\"verdict\":\"CALIBRATION_MISSING\"")
+                && raw.contains("\"policy\":\"fail_open\""),
+            "fail-open admission must log a dgi CALIBRATION_MISSING event, ledger was: {raw}"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// With no serving model resolvable and `dgi_fail_open = false`, the gate
-    /// fails the dispatch fast with the unadulterated DGI error and flips the
-    /// task to Failed — the engine never runs. Hermetic via `ports.engine = 0`.
+    /// With no serving model resolvable and explicit strict mode
+    /// (`dgi_require_calibration = true`), the gate fails the dispatch fast
+    /// with the unadulterated DGI error and flips the task to Failed — the
+    /// engine never runs. Hermetic via `ports.engine = 0`.
     #[tokio::test]
-    async fn dgi_missing_model_fails_closed_when_fail_open_disabled() {
+    async fn dgi_missing_model_fails_closed_when_calibration_required() {
         let _lock = state_dir_env_lock().lock().await;
         let (state, dir, _guard) = tmp_state();
         let registry = TaskRegistry::new(&state);
@@ -3448,9 +4079,10 @@ mod tests {
         config.ports.engine = 0;
         config.dgi_enabled = true;
         config.dgi_fail_open = false;
+        config.dgi_require_calibration = true;
 
         // Empty script: if the gate ever let the dispatch through, the engine
-        // would exhaust its responses — the fail-fast assertion must fire first.
+        // would exhaust its responses - the fail-fast assertion must fire first.
         let engine = ScriptedEngine {
             responses: tokio::sync::Mutex::new(VecDeque::new()),
         };
@@ -3464,24 +4096,45 @@ mod tests {
             &receipt::Baseline::default(),
         )
         .await
-        .expect_err("dgi_fail_open=false must fail the dispatch");
+        .expect_err("dgi_require_calibration=true must fail the dispatch");
         assert_eq!(
             err,
-            "DgiProbeError: no serving model available for the DGI gate"
+            "DgiCalibrationError: no serving model available for the DGI gate"
         );
 
         let rec = registry.get(&task_id).await.unwrap();
         assert_eq!(rec.status, TaskStatus::Failed);
-        assert!(rec.reason.unwrap().starts_with("DgiProbeError:"));
+        assert!(rec.reason.unwrap().starts_with("DgiCalibrationError:"));
 
         let ledger = state.sessions().join("sess_dgi_fc").join("events.jsonl");
         let raw = std::fs::read_to_string(&ledger).unwrap_or_default();
         assert!(
-            raw.contains("\"type\":\"dgi\"") && raw.contains("PROBE_ERROR"),
-            "fail-closed rejection must log a dgi PROBE_ERROR event, ledger was: {raw}"
+            raw.contains("\"type\":\"dgi\"")
+                && raw.contains("\"verdict\":\"CALIBRATION_MISSING\"")
+                && raw.contains("\"policy\":\"fail_closed\"")
+                && raw.contains("\"source\":\"calibration_error\""),
+            "fail-closed rejection must log a dgi CALIBRATION_MISSING event, ledger was: {raw}"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn calibration_failure_policy_fails_closed_for_invalid_registry_even_default() {
+        use crate::mcp::dgi::CalibrationError;
+        let missing = CalibrationError::NoMatchingRecord("no record".into());
+        assert!(!dgi_calibration_failure_fails_closed(&missing, false));
+        assert!(dgi_calibration_failure_fails_closed(&missing, true));
+        for hard in [
+            CalibrationError::InvalidRegistry("bad registry".into()),
+            CalibrationError::InvalidGoldenSet("bad golden".into()),
+            CalibrationError::InvalidExplicitMargin("bad margin".into()),
+        ] {
+            assert!(
+                dgi_calibration_failure_fails_closed(&hard, false),
+                "{hard:?} must fail closed even under default policy"
+            );
+        }
     }
 
     /// The system prompt is a pure function of the workspace's stable shape and

@@ -48,6 +48,9 @@ impl Fixture {
             "CASTOR_STATE_DIR" => Some(root.to_string_lossy().into()),
             "CASTOR_BASE_URL" => Some(base.into()),
             "CASTOR_MODEL" => Some("fixture".into()),
+            // Explicit margin override so DGI probe fixtures do not depend on
+            // the embedded calibration registry (which ships no live records).
+            "CASTOR_DGI_REJECT_MARGIN" => Some("2.5".into()),
             _ => None,
         })
         .unwrap()
