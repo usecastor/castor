@@ -4,9 +4,11 @@
 //! [`crate::runner::ToolExecutor`] that routes tool calls to filesystem,
 //! sandboxed shell, web search/fetch, or stdio extensions.
 //!
-//! Capability gates: the default build exposes the ten-tool workspace
+//! Capability gates: the default build exposes the eleven-tool workspace
 //! surface (file I/O, search, shell, merged `job` + `web` tools, the
-//! `execute` Code-Mode REPL, and the `finish` control-flow tool). The `ast`
+//! `execute` Code-Mode REPL, the `finish` control-flow tool, and the
+//! conditionally advertised `delegate` tool when a delegator is installed and
+//! the delegation kill-switch/depth allow it). The `ast`
 //! feature gates the write-path AST syntax validation; the structural
 //! `ast_search` / `ast_replace` tools are not advertised and remain reachable
 //! only through their hidden `#[cfg(feature = "ast")]` dispatch arms.
@@ -74,7 +76,7 @@ pub fn canonicalize_tool_name(name: &str) -> String {
     if matches!(
         last,
         "read_file" | "write_file" | "edit_file" | "list_dir" | "search_code" | "bash"
-            | "job" | "web" | "execute" | "finish"
+            | "job" | "web" | "execute" | "finish" | "delegate"
     ) {
         last.to_string()
     } else {
@@ -273,7 +275,11 @@ impl CompositeExecutor {
             ext_schemas.sort_by(|a, b| a.name.cmp(&b.name));
             schemas.extend(ext_schemas);
         }
-        if self.delegator.is_some() {
+        if self
+            .delegator
+            .as_ref()
+            .is_some_and(|d| d.available() && delegate::delegation_enabled())
+        {
             schemas.push(delegate::tool_schema());
         }
         schemas
@@ -581,9 +587,12 @@ fn web_tool_schema(search: bool) -> ToolSchema {
 /// The default surface is the ten-tool workspace set: `read_file`,
 /// `write_file`, `edit_file`, `list_dir`, `search_code`, `bash`, the merged
 /// `job` tool, the merged `web` tool, the `execute` Code-Mode REPL, and the
-/// `finish` control-flow termination tool. The structural AST tools are
-/// deliberately not advertised (hidden dispatch arms remain); `web`
-/// degrades to a fetch-only schema when no search backend is available.
+/// `finish` control-flow termination tool. `delegate` is appended separately
+/// by [`CompositeExecutor::tool_schemas`] only when a delegator is installed,
+/// delegation is enabled, and the depth bound allows another child. The
+/// structural AST tools are deliberately not advertised (hidden dispatch arms
+/// remain); `web` degrades to a fetch-only schema when no search backend is
+/// available.
 pub fn builtin_tool_schemas() -> Vec<ToolSchema> {
     // The `edit_file` and `write_file` descriptions depend on the `ast` feature gate:
     // with `ast`, writes pass an in-memory AST syntax gate before commit; without it,
@@ -1003,12 +1012,28 @@ impl ToolExecutor for CompositeExecutor {
 
             // Bounded recursive delegation (only when a delegator is installed).
             delegate::TOOL_NAME => {
+                if !delegate::delegation_enabled() {
+                    return Err(ToolError::Execute {
+                        name: name.to_string(),
+                        message: format!(
+                            "delegate tool is disabled ({})",
+                            delegate::DELEGATION_ENABLED_ENV
+                        ),
+                    });
+                }
                 let Some(delegator) = self.delegator.as_ref() else {
                     return Err(ToolError::Execute {
                         name: name.to_string(),
                         message: "delegate tool is not configured for this executor".to_string(),
                     });
                 };
+                if !delegator.available() {
+                    return Err(ToolError::Execute {
+                        name: name.to_string(),
+                        message: "delegate tool is unavailable at the maximum delegation depth"
+                            .to_string(),
+                    });
+                }
                 let request = delegate::parse_delegate_request(&args).map_err(|message| {
                     ToolError::Execute {
                         name: name.to_string(),
@@ -1083,6 +1108,8 @@ mod tests {
         assert_eq!(canonicalize_tool_name("ns.bash"), "bash");
         assert_eq!(canonicalize_tool_name("tools.bash"), "bash");
         assert_eq!(canonicalize_tool_name("a.b.c.finish"), "finish");
+        assert_eq!(canonicalize_tool_name("delegate.delegate"), "delegate");
+        assert_eq!(canonicalize_tool_name("tools.delegate"), "delegate");
         assert_eq!(canonicalize_tool_name("bash"), "bash");
         // Unknown / MCP-extension names pass through untouched.
         assert_eq!(canonicalize_tool_name("ns.custom_tool"), "ns.custom_tool");
@@ -1301,8 +1328,9 @@ mod tests {
 
         // Check schemas list: the merged 10-tool default surface (6 workspace
         // tools + `job` + `web` + `execute` code-mode REPL + `finish`
-        // control-flow tool). The structural AST tools and the pre-merge
-        // job/web splits are no longer advertised.
+        // control-flow tool); `delegate` is appended only when a delegator is
+        // installed. The structural AST tools and the pre-merge job/web splits
+        // are no longer advertised.
         let schemas = executor.tool_schemas();
         assert_eq!(schemas.len(), 10);
         let names: Vec<&str> = schemas.iter().map(|s| s.name.as_str()).collect();
@@ -2034,7 +2062,94 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn delegation_env_disable_hides_schema_and_refuses_execute() {
+        let _lock = crate::config::ENV_LOCK.lock().await;
+        let prev = std::env::var(delegate::DELEGATION_ENABLED_ENV).ok();
+        unsafe { std::env::set_var(delegate::DELEGATION_ENABLED_ENV, "0") };
+        let (ws, _guard) = temp_workspace();
+        let rec = Arc::new(RecordingDelegator::default());
+        let executor = CompositeExecutor::new(&ws, None)
+            .unwrap()
+            .with_delegator(rec);
+        let names: Vec<String> = executor
+            .tool_schemas()
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert!(
+            !names.iter().any(|n| n == delegate::TOOL_NAME),
+            "delegate schema must be hidden when CASTOR_DELEGATION_ENABLED=0: {names:?}"
+        );
+        let err = executor
+            .execute("delegate", r#"{"prompt":"p"}"#)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("disabled"), "{err}");
+        match prev {
+            Some(v) => unsafe { std::env::set_var(delegate::DELEGATION_ENABLED_ENV, v) },
+            None => unsafe { std::env::remove_var(delegate::DELEGATION_ENABLED_ENV) },
+        }
+    }
+
+    #[cfg(feature = "mcp")]
+    #[tokio::test]
+    async fn delegate_schema_hidden_at_max_depth() {
+        let _lock = crate::config::ENV_LOCK.lock().await;
+        let prev = std::env::var(delegate::DELEGATION_ENABLED_ENV).ok();
+        let prev_depth = std::env::var(delegate::MAX_DELEGATION_DEPTH_ENV).ok();
+        unsafe { std::env::set_var(delegate::DELEGATION_ENABLED_ENV, "1") };
+        unsafe { std::env::set_var(delegate::MAX_DELEGATION_DEPTH_ENV, "2") };
+
+        let (ws, _guard) = temp_workspace();
+        let state_guard = crate::platform::TempDirGuard::new("castor_delegate_depth_state");
+        let state = crate::state::StateDir::new(state_guard.path().to_path_buf());
+        state.ensure().unwrap();
+        let registry = crate::task::registry::TaskRegistry::new(&state);
+        let root = registry
+            .create("root", ws.to_string_lossy().into_owned(), "root_sess")
+            .await
+            .unwrap();
+        let local = Arc::new(delegate::LocalDelegator::new(
+            state.clone(),
+            root,
+            ws.clone(),
+            ws.clone(),
+            Vec::new(),
+            delegate::max_delegation_depth(),
+            "root_sess",
+            18021,
+        ));
+        let executor = CompositeExecutor::new(&ws, None)
+            .unwrap()
+            .with_delegator(local);
+        let names: Vec<String> = executor
+            .tool_schemas()
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert!(
+            !names.iter().any(|n| n == delegate::TOOL_NAME),
+            "delegate schema must be hidden at max depth: {names:?}"
+        );
+        let err = executor
+            .execute("delegate", r#"{"prompt":"p"}"#)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("maximum delegation depth"), "{err}");
+
+        match prev {
+            Some(v) => unsafe { std::env::set_var(delegate::DELEGATION_ENABLED_ENV, v) },
+            None => unsafe { std::env::remove_var(delegate::DELEGATION_ENABLED_ENV) },
+        }
+        match prev_depth {
+            Some(v) => unsafe { std::env::set_var(delegate::MAX_DELEGATION_DEPTH_ENV, v) },
+            None => unsafe { std::env::remove_var(delegate::MAX_DELEGATION_DEPTH_ENV) },
+        }
+    }
+
+    #[tokio::test]
     async fn delegate_schema_advertised_only_when_configured() {
+        let _lock = crate::config::ENV_LOCK.lock().await;
         let (ws, _guard) = temp_workspace();
         let plain = CompositeExecutor::new(&ws, None).unwrap();
         let plain_names: Vec<String> = plain
@@ -2065,6 +2180,7 @@ mod tests {
 
     #[tokio::test]
     async fn delegate_dispatches_implementer_then_tester_with_distinct_sessions() {
+        let _lock = crate::config::ENV_LOCK.lock().await;
         let (ws, _guard) = temp_workspace();
         let rec = Arc::new(RecordingDelegator::default());
         let executor = CompositeExecutor::new(&ws, None)
@@ -2137,6 +2253,7 @@ mod tests {
 
     #[tokio::test]
     async fn delegate_rejects_malformed_oversized_and_missing_delegator() {
+        let _lock = crate::config::ENV_LOCK.lock().await;
         let (ws, _guard) = temp_workspace();
         let plain = CompositeExecutor::new(&ws, None).unwrap();
         let err = plain

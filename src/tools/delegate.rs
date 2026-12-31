@@ -39,9 +39,22 @@ pub const TOOL_NAME: &str = "delegate";
 /// depth 1, ...). Overridable with [`MAX_DELEGATION_DEPTH_ENV`].
 pub const MAX_DELEGATION_DEPTH: u32 = 4;
 
+/// Lowest accepted effective delegation depth.
+pub const MIN_DELEGATION_DEPTH: u32 = 1;
+
+/// Highest accepted effective delegation depth: an env override is clamped to
+/// this ceiling so an accidental huge value can never turn the delegation tree
+/// unbounded.
+pub const MAX_DELEGATION_DEPTH_CAP: u32 = 16;
+
 /// Environment variable that overrides [`MAX_DELEGATION_DEPTH`] (positive
-/// integer; invalid or zero values fall back to the default).
+/// integer clamped into [`MIN_DELEGATION_DEPTH`]..=[`MAX_DELEGATION_DEPTH_CAP`];
+/// invalid or zero values fall back to the default).
 pub const MAX_DELEGATION_DEPTH_ENV: &str = "CASTOR_MAX_DELEGATION_DEPTH";
+
+/// Environment variable kill-switch for delegation: `0` / `false` / `off` /
+/// `no` hides the `delegate` tool and refuses direct calls.
+pub const DELEGATION_ENABLED_ENV: &str = "CASTOR_DELEGATION_ENABLED";
 
 /// Maximum prompt bytes accepted by the delegate tool (malformed/oversized
 /// input is rejected cleanly rather than handed to a child).
@@ -53,18 +66,90 @@ pub const MAX_CWD_BYTES: usize = 32_768;
 /// Maximum session_id bytes accepted by the delegate tool.
 pub const MAX_SESSION_ID_BYTES: usize = 256;
 
-/// Parse a `CASTOR_MAX_DELEGATION_DEPTH` value: a positive integer overrides
-/// the default, anything else (missing, zero, negative, non-numeric) falls
-/// back to [`MAX_DELEGATION_DEPTH`].
+/// Parse a `CASTOR_MAX_DELEGATION_DEPTH` value: a positive integer is
+/// clamped into [`MIN_DELEGATION_DEPTH`]..=[`MAX_DELEGATION_DEPTH_CAP`],
+/// while missing, zero, negative, overflowing, or non-numeric values fall
+/// back safely to [`MAX_DELEGATION_DEPTH`].
 pub fn parse_max_delegation_depth(raw: Option<&str>) -> u32 {
-    raw.and_then(|v| v.trim().parse::<u32>().ok())
-        .filter(|d| *d >= 1)
-        .unwrap_or(MAX_DELEGATION_DEPTH)
+    match raw.and_then(|v| v.trim().parse::<u32>().ok()) {
+        Some(d) if d >= MIN_DELEGATION_DEPTH => d.clamp(MIN_DELEGATION_DEPTH, MAX_DELEGATION_DEPTH_CAP),
+        _ => MAX_DELEGATION_DEPTH,
+    }
 }
 
 /// Effective maximum delegation depth for this process.
 pub fn max_delegation_depth() -> u32 {
     parse_max_delegation_depth(std::env::var(MAX_DELEGATION_DEPTH_ENV).ok().as_deref())
+}
+
+/// Parse a `CASTOR_DELEGATION_ENABLED` value. Delegation is on by default;
+/// only an explicit falsey token (`0`, `false`, `off`, `no`, case-insensitive)
+/// disables it.
+pub fn parse_delegation_enabled(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(|v| v.trim().to_ascii_lowercase()),
+        Some(v) if matches!(v.as_str(), "0" | "false" | "off" | "no")
+    )
+}
+
+/// Whether delegation is enabled for this process.
+pub fn delegation_enabled() -> bool {
+    parse_delegation_enabled(std::env::var(DELEGATION_ENABLED_ENV).ok().as_deref())
+}
+
+/// Validate a caller-supplied `session_id` as a path-safe token:
+/// `[A-Za-z0-9._-]` only, non-empty, at most [`MAX_SESSION_ID_BYTES`] bytes,
+/// never `.` or `..`, and never carrying path separators, drive prefixes,
+/// UNC roots, whitespace, or control characters (all rejected by the charset).
+pub fn validate_session_id(session_id: &str) -> Result<(), String> {
+    if session_id.is_empty() {
+        return Err("must not be empty".to_string());
+    }
+    if session_id.len() > MAX_SESSION_ID_BYTES {
+        return Err(format!(
+            "is too large ({} bytes; maximum {MAX_SESSION_ID_BYTES} bytes)",
+            session_id.len()
+        ));
+    }
+    if session_id == "." || session_id == ".." {
+        return Err("must not be '.' or '..'".to_string());
+    }
+    if session_id.contains('/') || session_id.contains('\\') {
+        return Err("must not contain path separators".to_string());
+    }
+    if session_id
+        .chars()
+        .any(|c| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')))
+    {
+        return Err(
+            "must contain only ASCII letters, digits, '.', '_' or '-' (no drive, UNC, or control characters)"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Concise role instruction prepended to a delegated child's prompt so the
+/// requested role changes the child's behavior (both roles stay full-tool;
+/// there is no read-only mode).
+pub fn role_instruction(role: DelegateRole) -> &'static str {
+    match role {
+        DelegateRole::Implementer => {
+            "Role: implementer. Implement the requested change in the workspace and verify it \
+             with the relevant build/tests before finishing."
+        }
+        DelegateRole::Tester => {
+            "Role: tester. Perform adversarial, independent verification of the requested \
+             behavior using tests; do not assume the implementation is correct, exercise edge \
+             cases, and report concrete failures with evidence."
+        }
+    }
+}
+
+/// Compose the child task prompt: the role instruction followed by the
+/// caller's original task prompt.
+pub fn compose_child_prompt(role: DelegateRole, prompt: &str) -> String {
+    format!("{}\n\nTask:\n{}", role_instruction(role), prompt)
 }
 
 /// A validated request to spawn a child Castor task.
@@ -130,6 +215,13 @@ impl std::error::Error for DelegateError {}
 #[async_trait]
 pub trait Delegator: Send + Sync {
     async fn delegate(&self, request: DelegateRequest) -> Result<DelegateResponse, DelegateError>;
+
+    /// Whether this delegator can currently accept a delegation (e.g. the
+    /// process kill-switch is on and the maximum depth has not been reached).
+    /// Implementations that cannot vary leave the default `true`.
+    fn available(&self) -> bool {
+        delegation_enabled()
+    }
 }
 
 /// The `delegate` tool schema. Advertised only when a delegator is installed on
@@ -250,12 +342,9 @@ pub fn parse_delegate_request(args: &Value) -> Result<DelegateRequest, String> {
                     "delegate: 'session_id' must not be empty when provided".to_string(),
                 );
             }
-            if s.len() > MAX_SESSION_ID_BYTES {
-                return Err(format!(
-                    "delegate: 'session_id' is too large ({} bytes; maximum {MAX_SESSION_ID_BYTES} bytes)",
-                    s.len()
-                ));
-            }
+            validate_session_id(s).map_err(|reason| {
+                format!("delegate: invalid 'session_id' '{s}': {reason}")
+            })?;
             Some(s.to_string())
         }
     };
@@ -284,30 +373,73 @@ pub fn wait_command(status_port: u16, task_id: &str) -> String {
 }
 
 /// Render a delegation response as the text delivered to the parent worker.
+/// The wait URL/command lines are omitted cleanly when no live status server
+/// could be resolved.
 pub fn render_delegate_response(resp: &DelegateResponse) -> String {
-    format!(
-        "task={} session={} role={} status={} depth={} parent={}\nwait_url: {}\nwait: {}",
+    let mut text = format!(
+        "task={} session={} role={} status={} depth={} parent={}",
         resp.task_id,
         resp.session_id,
         resp.role,
         resp.status,
         resp.depth,
-        resp.parent_task_id,
-        resp.wait_url,
-        resp.wait_command
-    )
+        resp.parent_task_id
+    );
+    if !resp.wait_url.is_empty() {
+        text.push_str(&format!("\nwait_url: {}", resp.wait_url));
+    }
+    if !resp.wait_command.is_empty() {
+        text.push_str(&format!("\nwait: {}", resp.wait_command));
+    }
+    text
 }
 
-/// Canonical containment check for a child cwd: the path must exist as a
-/// directory and canonically reside inside the parent workspace.
+/// Canonical containment check for a child cwd: relative paths resolve
+/// against the parent cwd, `..` components are rejected, and the path must
+/// exist as a directory and canonically reside inside the parent workspace
+/// (so symlink/junction escapes are rejected after canonicalization).
 pub fn resolve_child_cwd(
     workspace_root: &Path,
     parent_cwd: &Path,
     requested: Option<&str>,
 ) -> Result<PathBuf, DelegateError> {
+    let ws_canonical = dunce::canonicalize(workspace_root).map_err(|e| {
+        DelegateError::new(format!(
+            "delegate: workspace root '{}' is not accessible: {e}",
+            workspace_root.display()
+        ))
+    })?;
+    let parent_canonical = dunce::canonicalize(parent_cwd).map_err(|e| {
+        DelegateError::new(format!(
+            "delegate: parent cwd '{}' is not accessible: {e}",
+            parent_cwd.display()
+        ))
+    })?;
     let raw = match requested.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(p) => crate::platform::to_host_path(PathBuf::from(p)),
-        None => parent_cwd.to_path_buf(),
+        Some(p) => {
+            // Reject any `..` component regardless of separator spelling.
+            if p.split(['/', '\\']).any(|seg| seg == "..") {
+                return Err(DelegateError::new(format!(
+                    "delegate: cwd '{p}' must not contain '..' components (escape outside the parent workspace is not allowed)"
+                )));
+            }
+            let requested_path = crate::platform::to_host_path(PathBuf::from(p));
+            let is_drive_relative = matches!(
+                requested_path.components().next(),
+                Some(std::path::Component::Prefix(_))
+            ) && !requested_path.is_absolute();
+            if is_drive_relative {
+                return Err(DelegateError::new(format!(
+                    "delegate: cwd '{p}' must not be drive-relative"
+                )));
+            }
+            if requested_path.is_absolute() {
+                requested_path
+            } else {
+                parent_canonical.join(requested_path)
+            }
+        }
+        None => parent_canonical.clone(),
     };
     let canonical = dunce::canonicalize(&raw).map_err(|e| {
         DelegateError::new(format!(
@@ -321,8 +453,6 @@ pub fn resolve_child_cwd(
             canonical.display()
         )));
     }
-    let ws_canonical =
-        dunce::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
     if !super::sandbox::path::is_within(&canonical, &ws_canonical) {
         return Err(DelegateError::new(format!(
             "delegate: cwd '{}' is outside the parent workspace '{}'",
@@ -331,6 +461,86 @@ pub fn resolve_child_cwd(
         )));
     }
     Ok(canonical)
+}
+
+/// Capture the pre-dispatch workspace baseline for a child task, propagating a
+/// blocking-pool/join failure as a clear [`DelegateError`] instead of silently
+/// substituting an empty baseline.
+#[cfg(feature = "mcp")]
+pub async fn capture_child_baseline(
+    cwd: &Path,
+) -> Result<crate::mcp::receipt::Baseline, DelegateError> {
+    let display = cwd.display().to_string();
+    let cwd = cwd.to_path_buf();
+    tokio::task::spawn_blocking(move || crate::mcp::receipt::Baseline::capture(&cwd))
+        .await
+        .map_err(|e| {
+            DelegateError::new(format!(
+                "baseline capture failed for '{display}': {e}"
+            ))
+        })
+}
+
+/// Stamp a freshly created task with its worker pid/scope and baseline,
+/// propagating any registry persistence failure instead of discarding it.
+#[cfg(feature = "mcp")]
+pub async fn stamp_task_launch(
+    registry: &crate::task::registry::TaskRegistry,
+    task_id: &str,
+    baseline: &crate::mcp::receipt::Baseline,
+) -> Result<(), DelegateError> {
+    let pid = std::process::id();
+    let scope = crate::platform::host_scope().to_string();
+    registry
+        .update(task_id, |r| {
+            r.pid = Some(pid);
+            r.pid_scope = Some(scope.clone());
+            r.baseline = Some(baseline.clone());
+        })
+        .await
+        .map(|_| ())
+        .map_err(|e| {
+            DelegateError::new(format!(
+                "failed to record launch metadata for task '{task_id}': {e}"
+            ))
+        })
+}
+
+#[cfg(feature = "mcp")]
+async fn probe_wait_port(state: &crate::state::StateDir, preferred: u16) -> Option<u16> {
+    let active = crate::task::wait::active_status_port(state, preferred);
+    if crate::task::wait::probe_status_port_for_state(state, active).await {
+        return Some(active);
+    }
+    if active != preferred
+        && crate::task::wait::probe_status_port_for_state(state, preferred).await
+    {
+        return Some(preferred);
+    }
+    None
+}
+
+/// Resolve a live status-server port for a delegation's wait URL: honor the
+/// recorded non-default port file when it answers for this state dir, probe
+/// the configured port, and self-heal via `ensure_status_server` only when
+/// running as the real `castor` binary (never from a test harness). Returns
+/// `None` when no live server is available so the caller can omit the URL and
+/// command cleanly.
+#[cfg(feature = "mcp")]
+pub async fn resolve_wait_port(state: &crate::state::StateDir, preferred: u16) -> Option<u16> {
+    if let Some(port) = probe_wait_port(state, preferred).await {
+        return Some(port);
+    }
+    let daemons_disabled = std::env::var("CASTOR_DISABLE_DAEMONS").as_deref() == Ok("1");
+    let is_castor_binary = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_stem().map(|s| s.to_os_string()))
+        .is_some_and(|stem| stem.to_string_lossy().eq_ignore_ascii_case("castor"));
+    if !daemons_disabled && is_castor_binary {
+        crate::task::wait::ensure_status_server(state, preferred).await;
+        return probe_wait_port(state, preferred).await;
+    }
+    None
 }
 
 /// Concrete local delegator installed in each worker's [`super::CompositeExecutor`].
@@ -400,7 +610,16 @@ impl LocalDelegator {
 #[cfg(feature = "mcp")]
 #[async_trait]
 impl Delegator for LocalDelegator {
+    fn available(&self) -> bool {
+        delegation_enabled() && self.depth.saturating_add(1) <= max_delegation_depth()
+    }
+
     async fn delegate(&self, request: DelegateRequest) -> Result<DelegateResponse, DelegateError> {
+        if !delegation_enabled() {
+            return Err(DelegateError::new(format!(
+                "delegate: delegation is disabled ({DELEGATION_ENABLED_ENV})"
+            )));
+        }
         let max_depth = max_delegation_depth();
         let child_depth = self.depth.saturating_add(1);
         if child_depth > max_depth {
@@ -409,18 +628,11 @@ impl Delegator for LocalDelegator {
             )));
         }
         if let Some(requested_session) = request.session_id.as_deref() {
-            let mut ancestor_sessions = vec![self.session_id.clone()];
-            let registry = crate::task::registry::TaskRegistry::new(&self.state);
-            for ancestor_id in &self.lineage {
-                if let Some(anc) = registry.get(ancestor_id).await {
-                    ancestor_sessions.push(anc.session_id);
-                }
-            }
-            if ancestor_sessions.iter().any(|s| s == requested_session) {
-                return Err(DelegateError::new(format!(
-                    "delegate: requested session_id '{requested_session}' matches an ancestor task's session; a delegated child must use a fresh session id"
-                )));
-            }
+            validate_session_id(requested_session).map_err(|reason| {
+                DelegateError::new(format!(
+                    "delegate: invalid 'session_id' '{requested_session}': {reason}"
+                ))
+            })?;
         }
         let canonical_cwd = resolve_child_cwd(
             &self.workspace_root,
@@ -428,12 +640,13 @@ impl Delegator for LocalDelegator {
             request.cwd.as_deref(),
         )?;
         let cwd_str = canonical_cwd.to_string_lossy().into_owned();
+        let child_prompt = compose_child_prompt(request.role, &request.prompt);
 
         let registry = crate::task::registry::TaskRegistry::new(&self.state);
         let task_id = registry
             .create_child(
                 &self.parent_task_id,
-                request.prompt.clone(),
+                child_prompt.clone(),
                 cwd_str.clone(),
                 request.session_id.as_deref(),
                 Some(request.role),
@@ -446,16 +659,35 @@ impl Delegator for LocalDelegator {
             ))
         })?;
 
-        let baseline = tokio::task::spawn_blocking({
-            let cwd = canonical_cwd.clone();
-            move || crate::mcp::receipt::Baseline::capture(&cwd)
-        })
-        .await
-        .unwrap_or_default();
+        let baseline = match capture_child_baseline(&canonical_cwd).await {
+            Ok(b) => b,
+            Err(e) => {
+                let msg = format!("delegate: {e}");
+                let _ = registry
+                    .transition(
+                        &task_id,
+                        crate::task::registry::TaskStatus::Failed,
+                        Some(msg.clone()),
+                    )
+                    .await;
+                return Err(DelegateError::new(msg));
+            }
+        };
+        if let Err(e) = stamp_task_launch(&registry, &task_id, &baseline).await {
+            let msg = format!("delegate: {e}");
+            let _ = registry
+                .transition(
+                    &task_id,
+                    crate::task::registry::TaskStatus::Failed,
+                    Some(msg.clone()),
+                )
+                .await;
+            return Err(DelegateError::new(msg));
+        }
 
         let spec = crate::mcp::worker::JobSpec {
             task_id: task_id.clone(),
-            prompt: request.prompt,
+            prompt: child_prompt,
             cwd: cwd_str,
             session_id: rec.session_id.clone(),
             reasoning_effort: None,
@@ -467,21 +699,17 @@ impl Delegator for LocalDelegator {
         };
         // Spawn-and-detach immediately: no inline wait on the child.
         let _child = crate::mcp::worker::spawn_in_process_worker(spec, baseline.clone());
-        let pid = std::process::id();
-        let scope = crate::platform::host_scope().to_string();
-        let _ = registry
-            .update(&task_id, |r| {
-                r.pid = Some(pid);
-                r.pid_scope = Some(scope.clone());
-                r.baseline = Some(baseline.clone());
-            })
-            .await;
         let status = registry
             .get(&task_id)
             .await
             .map(|r| r.status.to_string())
             .unwrap_or_else(|| "queued".to_string());
-        let status_port = crate::task::wait::active_status_port(&self.state, self.status_port);
+        let resolved_port = resolve_wait_port(&self.state, self.status_port).await;
+        let status_port = resolved_port.unwrap_or(0);
+        let (url, command) = match resolved_port {
+            Some(port) => (wait_url(port, &task_id), wait_command(port, &task_id)),
+            None => (String::new(), String::new()),
+        };
         Ok(DelegateResponse {
             task_id: task_id.clone(),
             session_id: rec.session_id,
@@ -490,8 +718,8 @@ impl Delegator for LocalDelegator {
             depth: rec.depth,
             parent_task_id: self.parent_task_id.clone(),
             status_port,
-            wait_url: wait_url(status_port, &task_id),
-            wait_command: wait_command(status_port, &task_id),
+            wait_url: url,
+            wait_command: command,
         })
     }
 }
@@ -555,10 +783,157 @@ mod tests {
         assert_eq!(parse_max_delegation_depth(None), MAX_DELEGATION_DEPTH);
         assert_eq!(parse_max_delegation_depth(Some("2")), 2);
         assert_eq!(parse_max_delegation_depth(Some(" 7 ")), 7);
+        assert_eq!(parse_max_delegation_depth(Some("1")), MIN_DELEGATION_DEPTH);
+        assert_eq!(
+            parse_max_delegation_depth(Some("16")),
+            MAX_DELEGATION_DEPTH_CAP
+        );
+        assert_eq!(
+            parse_max_delegation_depth(Some("17")),
+            MAX_DELEGATION_DEPTH_CAP,
+            "oversized values clamp to the cap"
+        );
+        assert_eq!(
+            parse_max_delegation_depth(Some("999999")),
+            MAX_DELEGATION_DEPTH_CAP
+        );
         assert_eq!(parse_max_delegation_depth(Some("0")), MAX_DELEGATION_DEPTH);
         assert_eq!(parse_max_delegation_depth(Some("-1")), MAX_DELEGATION_DEPTH);
         assert_eq!(parse_max_delegation_depth(Some("abc")), MAX_DELEGATION_DEPTH);
+        assert_eq!(
+            parse_max_delegation_depth(Some("999999999999999999999999999")),
+            MAX_DELEGATION_DEPTH
+        );
         assert!(max_delegation_depth() >= 1);
+        assert!(max_delegation_depth() <= MAX_DELEGATION_DEPTH_CAP);
+    }
+
+    #[test]
+    fn delegation_enabled_parses_kill_switch() {
+        assert!(parse_delegation_enabled(None));
+        assert!(parse_delegation_enabled(Some("1")));
+        assert!(parse_delegation_enabled(Some("true")));
+        for off in ["0", "false", "FALSE", "off", "no", " 0 "] {
+            assert!(
+                !parse_delegation_enabled(Some(off)),
+                "'{off}' must disable delegation"
+            );
+        }
+    }
+
+    #[cfg(feature = "mcp")]
+    #[tokio::test]
+    async fn env_override_clamps_depth_and_kill_switch_disables() {
+        let _lock = crate::config::ENV_LOCK.lock().await;
+        let prev_depth = std::env::var(MAX_DELEGATION_DEPTH_ENV).ok();
+        let prev_enabled = std::env::var(DELEGATION_ENABLED_ENV).ok();
+        unsafe { std::env::set_var(MAX_DELEGATION_DEPTH_ENV, "999") };
+        unsafe { std::env::set_var(DELEGATION_ENABLED_ENV, "0") };
+        assert_eq!(max_delegation_depth(), MAX_DELEGATION_DEPTH_CAP);
+        assert!(!delegation_enabled());
+        unsafe { std::env::set_var(MAX_DELEGATION_DEPTH_ENV, "0") };
+        assert_eq!(max_delegation_depth(), MAX_DELEGATION_DEPTH);
+        unsafe { std::env::set_var(DELEGATION_ENABLED_ENV, "1") };
+        assert!(delegation_enabled());
+        match prev_depth {
+            Some(v) => unsafe { std::env::set_var(MAX_DELEGATION_DEPTH_ENV, v) },
+            None => unsafe { std::env::remove_var(MAX_DELEGATION_DEPTH_ENV) },
+        }
+        match prev_enabled {
+            Some(v) => unsafe { std::env::set_var(DELEGATION_ENABLED_ENV, v) },
+            None => unsafe { std::env::remove_var(DELEGATION_ENABLED_ENV) },
+        }
+    }
+
+    #[test]
+    fn validate_session_id_accepts_only_path_safe_tokens() {
+        for ok in ["child_sess", "castor_session_1_0", "a.b-c_d", "A1"] {
+            assert!(validate_session_id(ok).is_ok(), "'{ok}' must be accepted");
+        }
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../escape",
+            "a/b",
+            "a\\b",
+            "/absolute",
+            "C:\\abs",
+            "C:drive",
+            "\\\\server\\share",
+            "bad id",
+            "bad\nid",
+            "bad\u{0}id",
+        ] {
+            assert!(
+                validate_session_id(bad).is_err(),
+                "'{bad}' must be rejected"
+            );
+        }
+        let too_long = "a".repeat(MAX_SESSION_ID_BYTES + 1);
+        assert!(validate_session_id(&too_long).is_err());
+    }
+
+    #[test]
+    fn parse_delegate_request_rejects_unsafe_session_ids() {
+        for bad in [
+            "../escape",
+            "a/b",
+            "a\\b",
+            "/absolute",
+            "C:\\abs",
+            "C:drive",
+            "\\\\server\\share",
+            "..",
+            ".",
+            "bad id",
+            "bad\nid",
+            &"x".repeat(MAX_SESSION_ID_BYTES + 1),
+        ] {
+            let err = parse_delegate_request(&json!({
+                "prompt": "p",
+                "session_id": bad
+            }))
+            .unwrap_err();
+            assert!(
+                err.contains("session_id"),
+                "error for '{bad}' must name session_id: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn role_instruction_is_generic_and_carried_into_child_prompt() {
+        let implementer = compose_child_prompt(DelegateRole::Implementer, "add the parser");
+        assert!(implementer.contains("Role: implementer"), "{implementer}");
+        assert!(implementer.contains("Implement the requested change"), "{implementer}");
+        assert!(implementer.contains("add the parser"), "{implementer}");
+        let tester = compose_child_prompt(DelegateRole::Tester, "verify the parser");
+        assert!(tester.contains("Role: tester"), "{tester}");
+        assert!(tester.contains("adversarial"), "{tester}");
+        assert!(tester.contains("independent verification"), "{tester}");
+        assert!(tester.contains("tests"), "{tester}");
+        assert!(tester.contains("verify the parser"), "{tester}");
+        assert!(!tester.to_ascii_lowercase().contains("read-only mode"));
+    }
+
+    #[test]
+    fn render_omits_wait_lines_when_unavailable() {
+        let resp = DelegateResponse {
+            task_id: "task_child".into(),
+            session_id: "sess_child".into(),
+            role: DelegateRole::Implementer,
+            status: "queued".into(),
+            depth: 1,
+            parent_task_id: "task_parent".into(),
+            status_port: 0,
+            wait_url: String::new(),
+            wait_command: String::new(),
+        };
+        let text = render_delegate_response(&resp);
+        assert!(text.contains("task=task_child"), "{text}");
+        assert!(!text.contains("wait_url:"), "{text}");
+        assert!(!text.contains("wait:"), "{text}");
     }
 
     #[test]
@@ -609,9 +984,87 @@ mod tests {
         assert!(missing.0.contains("not accessible"), "{missing}");
     }
 
+    fn make_dir_link(link: &Path, target: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            let _ = (link, target);
+            false
+        }
+    }
+
+    #[test]
+    fn resolve_child_cwd_resolves_relative_and_rejects_parent_dir_and_symlink_escape() {
+        let ws_guard = crate::platform::TempDirGuard::new("castor_delegate_rel_ws");
+        let ws = ws_guard.path();
+        let sub = ws.join("sub");
+        let deep = sub.join("deep");
+        std::fs::create_dir_all(&deep).unwrap();
+        let other_guard = crate::platform::TempDirGuard::new("castor_delegate_rel_other");
+        let other = other_guard.path();
+        std::fs::create_dir_all(other).unwrap();
+
+        // Relative path resolves against the parent cwd, not the process cwd.
+        let inside = resolve_child_cwd(ws, &sub, Some("deep")).unwrap();
+        assert_eq!(inside, dunce::canonicalize(&deep).unwrap());
+        let inside2 = resolve_child_cwd(ws, ws, Some("sub/deep")).unwrap();
+        assert_eq!(inside2, dunce::canonicalize(&deep).unwrap());
+        // Omitted cwd defaults to the parent cwd.
+        assert_eq!(
+            resolve_child_cwd(ws, &sub, None).unwrap(),
+            dunce::canonicalize(&sub).unwrap()
+        );
+
+        // `..` components are rejected even when they would stay inside.
+        for bad in ["..", "../sub", "sub/../sub", "sub\\..\\deep"] {
+            let err = resolve_child_cwd(ws, &sub, Some(bad)).unwrap_err();
+            assert!(
+                err.0.contains("'..' components"),
+                "cwd '{bad}' must be rejected: {err}"
+            );
+        }
+        // Escapes through `..` and absolute outside paths are rejected.
+        let escape = format!("../../{}", other.file_name().unwrap().to_string_lossy());
+        let err = resolve_child_cwd(ws, &sub, Some(&escape)).unwrap_err();
+        assert!(err.0.contains("'..' components"), "{err}");
+        let err =
+            resolve_child_cwd(ws, &sub, Some(other.to_str().unwrap())).unwrap_err();
+        assert!(err.0.contains("outside the parent workspace"), "{err}");
+
+        // A junction/symlink inside the workspace pointing outside is rejected
+        // after canonicalization.
+        let link = ws.join("link_out");
+        assert!(
+            make_dir_link(&link, other),
+            "failed to create symlink/junction fixture at {}",
+            link.display()
+        );
+        let err = resolve_child_cwd(ws, ws, Some("link_out")).unwrap_err();
+        assert!(
+            err.0.contains("outside the parent workspace"),
+            "symlink escape must be rejected: {err}"
+        );
+    }
+
     #[cfg(feature = "mcp")]
     #[tokio::test]
     async fn local_delegator_rejects_containment_cycle_and_depth_before_spawn() {
+        let _lock = crate::config::ENV_LOCK.lock().await;
         let state_guard = crate::platform::TempDirGuard::new("castor_delegate_local_state");
         let state = crate::state::StateDir::new(state_guard.path().to_path_buf());
         state.ensure().unwrap();
@@ -688,5 +1141,100 @@ mod tests {
         // None of the rejected calls created a child record.
         let all = registry.list().await;
         assert_eq!(all.len(), 2, "only root + parent may exist: {all:?}");
+    }
+
+    #[cfg(feature = "mcp")]
+    #[tokio::test]
+    async fn local_delegator_validates_session_id_and_fails_closed_on_missing_ancestor() {
+        let _lock = crate::config::ENV_LOCK.lock().await;
+        let state_guard = crate::platform::TempDirGuard::new("castor_delegate_missing_state");
+        let state = crate::state::StateDir::new(state_guard.path().to_path_buf());
+        state.ensure().unwrap();
+        let ws_guard = crate::platform::TempDirGuard::new("castor_delegate_missing_ws");
+        let ws = ws_guard.path().to_path_buf();
+        let ws_str = ws.to_string_lossy().into_owned();
+
+        let registry = crate::task::registry::TaskRegistry::new(&state);
+        let root = registry.create("root", ws_str.clone(), "root_sess").await.unwrap();
+        let child = registry
+            .create_child(&root, "child", ws_str, Some("child_sess"), None)
+            .await
+            .unwrap();
+        let child_rec = registry.get(&child).await.unwrap();
+        let delegator = LocalDelegator::new(
+            state.clone(),
+            child.clone(),
+            ws.clone(),
+            ws.clone(),
+            child_rec.lineage.clone(),
+            1,
+            child_rec.session_id.clone(),
+            18021,
+        );
+
+        // Caller-supplied session_id validation applies at the direct
+        // LocalDelegator boundary, before any child record is created.
+        for bad in ["../escape", "a/b", "a\\b", "C:\\abs", ".."] {
+            let err = delegator
+                .delegate(DelegateRequest {
+                    prompt: "bad sid".into(),
+                    role: DelegateRole::Implementer,
+                    cwd: None,
+                    session_id: Some(bad.into()),
+                })
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("session_id"),
+                "'{bad}' must be rejected: {err}"
+            );
+        }
+
+        // Remove the ancestor's persisted record: the lineage check must fail
+        // closed instead of silently skipping the missing ancestor.
+        std::fs::remove_file(registry.task_path(&root)).unwrap();
+        let fresh_registry = crate::task::registry::TaskRegistry::new(&state);
+        let err = delegator
+            .delegate(DelegateRequest {
+                prompt: "orphan".into(),
+                role: DelegateRole::Tester,
+                cwd: None,
+                session_id: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("ancestor task")
+                && err.to_string().contains("not found"),
+            "missing ancestor must fail closed: {err}"
+        );
+        assert_eq!(
+            fresh_registry.list().await.len(),
+            1,
+            "only the original child may remain after fail-closed rejection"
+        );
+    }
+
+    #[cfg(feature = "mcp")]
+    #[tokio::test]
+    async fn launch_stamp_failure_is_propagated_and_wait_port_is_optional() {
+        let _lock = crate::config::ENV_LOCK.lock().await;
+        let state_guard = crate::platform::TempDirGuard::new("castor_delegate_stamp_state");
+        let state = crate::state::StateDir::new(state_guard.path().to_path_buf());
+        state.ensure().unwrap();
+        let ws_guard = crate::platform::TempDirGuard::new("castor_delegate_stamp_ws");
+        let ws = ws_guard.path().to_path_buf();
+        let baseline = capture_child_baseline(&ws).await.unwrap();
+        let registry = crate::task::registry::TaskRegistry::new(&state);
+        let err = stamp_task_launch(&registry, "task_missing", &baseline)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("failed to record launch metadata"),
+            "{err}"
+        );
+        // A dead/unreachable status port yields no wait URL rather than a
+        // bogus (or test-harness-spawned) server.
+        assert_eq!(resolve_wait_port(&state, 1).await, None);
     }
 }

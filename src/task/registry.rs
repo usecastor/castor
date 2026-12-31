@@ -11,7 +11,7 @@
 //! - **Orphan reaping**: an `executing` task whose worker pid is dead is
 //!   transitioned to `failed` with reason `"orphaned worker died"`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -210,6 +210,12 @@ pub enum RegistryError {
         "requested session_id '{session_id}' matches an ancestor task's session; a delegated child must use a fresh session id"
     )]
     AncestorSessionCycle { session_id: String },
+    #[error("invalid session_id '{session_id}': {reason}")]
+    InvalidSessionId { session_id: String, reason: String },
+    #[error(
+        "ancestor task '{id}' not found while validating delegation lineage; refusing to skip a missing ancestor"
+    )]
+    MissingAncestor { id: String },
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -236,6 +242,17 @@ impl PartialEq for RegistryError {
                 AncestorSessionCycle { session_id: a },
                 AncestorSessionCycle { session_id: b },
             ) => a == b,
+            (
+                InvalidSessionId {
+                    session_id: a,
+                    reason: ra,
+                },
+                InvalidSessionId {
+                    session_id: b,
+                    reason: rb,
+                },
+            ) => a == b && ra == rb,
+            (MissingAncestor { id: a }, MissingAncestor { id: b }) => a == b,
             (Io(_), Io(_)) => true,
             _ => false,
         }
@@ -263,11 +280,15 @@ pub struct TaskRegistry {
 }
 
 static TASK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static CHILD_SESSION_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Single process-wide session counter shared by top-level dispatch and
+/// delegated child generation so the two paths can never mint the same id
+/// within one millisecond.
+static SESSION_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Generate a fresh default session id for a delegated child task.
-fn generate_child_session_id() -> String {
-    let seq = CHILD_SESSION_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+/// Generate a collision-resistant session id: `castor_session_{epoch_ms}_{seq}`
+/// where `seq` is a process-local monotonic counter shared by every generator.
+pub fn generate_session_id() -> String {
+    let seq = SESSION_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     format!("castor_session_{}_{}", now_ms(), seq)
 }
 
@@ -486,6 +507,35 @@ impl TaskRegistry {
         Ok(id)
     }
 
+    /// Pick a fresh child session id from `next`, skipping any id in
+    /// `used_sessions`, any existing session ledger directory, and any live
+    /// session lease lock file.
+    fn pick_fresh_session_id(
+        &self,
+        used_sessions: &HashSet<String>,
+        mut next: impl FnMut() -> String,
+    ) -> String {
+        loop {
+            let candidate = next();
+            if used_sessions.contains(&candidate) {
+                continue;
+            }
+            if self.state.sessions().join(&candidate).exists() {
+                continue;
+            }
+            let lock_name = crate::task::session_lease::lock_name(&candidate);
+            if self
+                .state
+                .locks()
+                .join(format!("{lock_name}.lock"))
+                .exists()
+            {
+                continue;
+            }
+            return candidate;
+        }
+    }
+
     /// Create a delegated child task under `parent_task_id`.
     ///
     /// The child always gets a fresh task id and a fresh session id unless the
@@ -515,29 +565,45 @@ impl TaskRegistry {
             return Err(RegistryError::DepthExceeded { depth, max_depth });
         }
         // Ancestor sessions: the parent and every task id in its lineage.
+        // Fail closed when a lineage record is missing: silently skipping it
+        // would hide a session cycle behind a missing/evicted ancestor file.
         let mut ancestor_sessions: Vec<String> = vec![parent.session_id.clone()];
         for ancestor_id in &parent.lineage {
-            if let Some(anc) = self.get(ancestor_id).await {
-                ancestor_sessions.push(anc.session_id);
-            }
+            let Some(anc) = self.get(ancestor_id).await else {
+                return Err(RegistryError::MissingAncestor {
+                    id: ancestor_id.clone(),
+                });
+            };
+            ancestor_sessions.push(anc.session_id);
         }
-        let requested = session_id.map(str::trim).filter(|s| !s.is_empty());
-        if let Some(sid) = requested
-            && ancestor_sessions.iter().any(|a| a == sid)
-        {
-            return Err(RegistryError::AncestorSessionCycle {
-                session_id: sid.to_string(),
-            });
+        let requested = session_id;
+        if let Some(sid) = requested {
+            crate::tools::delegate::validate_session_id(sid).map_err(|reason| {
+                RegistryError::InvalidSessionId {
+                    session_id: sid.to_string(),
+                    reason,
+                }
+            })?;
+            if ancestor_sessions.iter().any(|a| a == sid) {
+                return Err(RegistryError::AncestorSessionCycle {
+                    session_id: sid.to_string(),
+                });
+            }
         }
         let session_id_str = match requested {
             Some(sid) => sid.to_string(),
             None => {
-                loop {
-                    let candidate = generate_child_session_id();
-                    if !ancestor_sessions.iter().any(|a| a == &candidate) {
-                        break candidate;
-                    }
-                }
+                // Fresh session generation must avoid every existing task's
+                // session (top-level, sibling, active) as well as existing
+                // session ledgers and session lease locks. Retrying through
+                // the shared monotonic generator guarantees progress.
+                let all_tasks = self.list().await;
+                let used_sessions: HashSet<String> = all_tasks
+                    .into_iter()
+                    .map(|r| r.session_id)
+                    .chain(ancestor_sessions.iter().cloned())
+                    .collect();
+                self.pick_fresh_session_id(&used_sessions, generate_session_id)
             }
         };
         let mut lineage = parent.lineage.clone();
@@ -2272,5 +2338,132 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(reg.get(&ok).await.unwrap().session_id, "fresh_sess");
+    }
+
+    #[tokio::test]
+    async fn create_child_rejects_unsafe_session_ids() {
+        let (state, _guard) = tmp_state();
+        let reg = TaskRegistry::new(&state);
+        let root = reg.create("root", "/tmp", "root_sess").await.unwrap();
+        for bad in [
+            ".",
+            "..",
+            "../escape",
+            "a/b",
+            "a\\b",
+            "/absolute",
+            "C:\\abs",
+            "C:drive",
+            "\\\\server\\share",
+            "bad id",
+            "bad\nid",
+            &"x".repeat(crate::tools::delegate::MAX_SESSION_ID_BYTES + 1),
+        ] {
+            let err = reg
+                .create_child(&root, "child", "/tmp", Some(bad), None)
+                .await
+                .unwrap_err();
+            match err {
+                RegistryError::InvalidSessionId { reason, .. } => {
+                    assert!(!reason.is_empty());
+                }
+                other => panic!("'{bad}' must be InvalidSessionId, got {other:?}"),
+            }
+        }
+        assert_eq!(reg.list().await.len(), 1, "no rejected child may be persisted");
+    }
+
+    #[tokio::test]
+    async fn create_child_fails_closed_when_an_ancestor_record_is_missing() {
+        let (state, _guard) = tmp_state();
+        let reg = TaskRegistry::new(&state);
+        let root = reg.create("root", "/tmp", "root_sess").await.unwrap();
+        let child = reg
+            .create_child(&root, "child", "/tmp", Some("child_sess"), None)
+            .await
+            .unwrap();
+
+        // Remove the root's persisted record and use a fresh registry so no
+        // in-memory cache can hide the missing ancestor.
+        std::fs::remove_file(reg.task_path(&root)).unwrap();
+        let fresh = TaskRegistry::new(&state);
+        let err = fresh
+            .create_child(&child, "grandchild", "/tmp", None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            RegistryError::MissingAncestor { id: root.clone() }
+        );
+        assert_eq!(fresh.list().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn fresh_session_generation_avoids_existing_ledgers_and_task_sessions() {
+        let (state, _guard) = tmp_state();
+        let reg = TaskRegistry::new(&state);
+
+        // Existing session ledger directory.
+        let ledger_sid = "castor_session_existing_ledger";
+        std::fs::create_dir_all(state.sessions().join(ledger_sid)).unwrap();
+        // Existing session lease lock.
+        let leased_sid = "castor_session_leased";
+        let lease = crate::task::session_lease::SessionLease::try_acquire(&state, leased_sid)
+            .unwrap()
+            .expect("lease acquired");
+        // Existing top-level task session and sibling child session.
+        let top_sid = "castor_session_top";
+        let root = reg.create("root", "/tmp", top_sid).await.unwrap();
+        let sibling_sid = "castor_session_sibling";
+        let sibling = reg
+            .create_child(&root, "sibling", "/tmp", Some(sibling_sid), None)
+            .await
+            .unwrap();
+        let sibling_rec = reg.get(&sibling).await.unwrap();
+
+        let mut used: HashSet<String> = reg
+            .list()
+            .await
+            .into_iter()
+            .map(|r| r.session_id)
+            .collect();
+        used.insert(sibling_rec.session_id.clone());
+        let mut candidates = vec![
+            ledger_sid.to_string(),
+            leased_sid.to_string(),
+            top_sid.to_string(),
+            sibling_sid.to_string(),
+            "castor_session_fresh".to_string(),
+        ]
+        .into_iter();
+        let picked = reg.pick_fresh_session_id(&used, || {
+            candidates.next().expect("enough candidates")
+        });
+        assert_eq!(picked, "castor_session_fresh");
+
+        // Default create_child generation also avoids the existing sessions.
+        let child = reg
+            .create_child(&root, "fresh child", "/tmp", None, None)
+            .await
+            .unwrap();
+        let child_sid = reg.get(&child).await.unwrap().session_id;
+        for taken in [
+            ledger_sid,
+            leased_sid,
+            top_sid,
+            sibling_sid,
+        ] {
+            assert_ne!(child_sid, taken);
+        }
+        // Shared generator: a top-level default session and a child default
+        // session never collide in the same process.
+        let top2_sid = generate_session_id();
+        let child2 = reg
+            .create_child(&root, "fresh child 2", "/tmp", None, None)
+            .await
+            .unwrap();
+        let child2_sid = reg.get(&child2).await.unwrap().session_id;
+        assert_ne!(top2_sid, child2_sid);
+        drop(lease);
     }
 }

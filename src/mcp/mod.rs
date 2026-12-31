@@ -9,8 +9,6 @@ pub mod dgi;
 pub mod receipt;
 pub mod worker;
 
-use std::path::PathBuf;
-
 use rmcp::model::{
     CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock,
     ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
@@ -213,18 +211,11 @@ pub fn clamp_task_list_limit(limit: usize) -> usize {
     limit.clamp(TASK_LIST_LIMIT_MIN, TASK_LIST_LIMIT_MAX)
 }
 
-/// Monotonic/atomic counter folded into auto-generated default session ids so
-/// two dispatches within the same millisecond cannot collide on
-/// `castor_session_{ms}`.
-static DEFAULT_SESSION_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Generate a collision-resistant default session id:
-/// `castor_session_{epoch_ms}_{seq}` where `seq` is a process-local monotonic
-/// counter, so back-to-back dispatches in the same millisecond get distinct
-/// ids.
+/// Generate a collision-resistant default session id using the single
+/// process-wide generator shared with delegated child tasks, so top-level
+/// dispatch and delegation can never collide on `castor_session_{ms}_{seq}`.
 pub fn generate_default_session_id() -> String {
-    let seq = DEFAULT_SESSION_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    format!("castor_session_{}_{}", now_epoch_ms(), seq)
+    crate::task::registry::generate_session_id()
 }
 
 /// Validate a dispatch `cwd` at dispatch time, before any worker spawn: the
@@ -365,10 +356,6 @@ fn format_task_list_with_slots(
         ));
     }
     out
-}
-
-fn now_epoch_ms() -> u64 {
-    crate::platform::now_epoch_ms()
 }
 
 /// Valid reasoning-effort tiers for OpenAI-compatible serving engines
@@ -627,12 +614,41 @@ impl CastorMcpServer {
                     ))]);
                 }
             };
-            let baseline = tokio::task::spawn_blocking({
-                let cwd = PathBuf::from(&row.cwd);
-                move || receipt::Baseline::capture(&cwd)
-            })
+            let baseline = match crate::tools::delegate::capture_child_baseline(
+                std::path::Path::new(&row.cwd),
+            )
             .await
-            .unwrap_or_default();
+            {
+                Ok(b) => b,
+                Err(e) => {
+                    let msg = format!(
+                        "Failed to capture pre-dispatch baseline for task '{task_id}': {e}"
+                    );
+                    let _ = registry
+                        .transition(
+                            &task_id,
+                            crate::task::registry::TaskStatus::Failed,
+                            Some(msg.clone()),
+                        )
+                        .await;
+                    return CallToolResult::error(vec![ContentBlock::text(msg)]);
+                }
+            };
+            if let Err(e) =
+                crate::tools::delegate::stamp_task_launch(&registry, &task_id, &baseline).await
+            {
+                let msg = format!(
+                    "Failed to record launch metadata for task '{task_id}': {e}"
+                );
+                let _ = registry
+                    .transition(
+                        &task_id,
+                        crate::task::registry::TaskStatus::Failed,
+                        Some(msg.clone()),
+                    )
+                    .await;
+                return CallToolResult::error(vec![ContentBlock::text(msg)]);
+            }
             let spec = worker::JobSpec {
                 task_id: task_id.clone(),
                 prompt: row.prompt,
@@ -647,15 +663,6 @@ impl CastorMcpServer {
             };
             // Spawn-and-detach immediately: no blocking wait on the worker.
             let _child = worker::spawn_in_process_worker(spec, baseline.clone());
-            let pid = std::process::id();
-            let scope = crate::platform::host_scope().to_string();
-            let _ = registry
-                .update(&task_id, |r| {
-                    r.pid = Some(pid);
-                    r.pid_scope = Some(scope.clone());
-                    r.baseline = Some(baseline.clone());
-                })
-                .await;
             dispatched.push((task_id, session_id));
         }
 

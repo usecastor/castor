@@ -384,20 +384,29 @@ const DELEGATE_TOOL_CONTRACT: &str = "\
 `delegate` spawns a child Castor task in the same workspace and returns \
 immediately (non-blocking spawn-and-detach; there is no inline wait). \
 Arguments: `prompt` (required, non-empty string), `role` (`implementer` \
-default or `tester`; a tester is full-tool, never read-only), optional `cwd` \
-(canonicalized and required to reside inside the parent workspace; defaults \
-to the parent cwd), and optional `session_id` (must not match any ancestor \
-task's session; omitted generates a fresh session id). Unknown keys and \
-malformed or oversized input are rejected cleanly. The child task record \
-carries `parent_task_id`, `lineage` (root..parent task ids), `depth` \
-(parent.depth + 1), and `role`; the structural depth bound is \
-MAX_DELEGATION_DEPTH = 4 (the env var CASTOR_MAX_DELEGATION_DEPTH overrides \
-it with a positive integer). The child goes through the normal session lease, \
-FIFO execution-slot gate, and task registry (no separate scheduler); no \
-token, time, turn, or tool-call caps are added and the child timeout stays \
-unset. The tool result contains the child task id, session id, role, status, \
-and the HTTP wait URL and curl command for the same status server. `delegate` \
-is NOT exposed through the Code Mode `tools.*` proxy.";
+default or `tester`; a tester is full-tool, never read-only, and each role's \
+concise instruction is prepended to the child task prompt), optional `cwd` \
+(resolved relative to the parent cwd, `..` forbidden, canonicalized and \
+required to reside inside the parent workspace so symlink/junction escapes \
+are rejected; defaults to the parent cwd), and optional `session_id` (a \
+path-safe token `[A-Za-z0-9._-]`, never `.`/`..`, separators, drive/UNC, or \
+control characters, of at most MAX_SESSION_ID_BYTES = 256 bytes; must not \
+match any ancestor task's session; omitted generates a fresh session id that \
+avoids existing task sessions, session ledgers, and session leases). Missing \
+lineage records fail closed rather than skipping the ancestor cycle check. \
+Unknown keys and malformed or oversized input are rejected cleanly. The child \
+task record carries `parent_task_id`, `lineage` (root..parent task ids), \
+`depth` (parent.depth + 1), and `role`; the structural depth bound is \
+MAX_DELEGATION_DEPTH = 4 and CASTOR_MAX_DELEGATION_DEPTH is clamped into \
+MIN_DELEGATION_DEPTH = 1..=MAX_DELEGATION_DEPTH_CAP = 16 (invalid or zero \
+values fall back to the default). CASTOR_DELEGATION_ENABLED=0 hides and \
+disables the tool. The child goes through the normal session lease, FIFO \
+execution-slot gate, and task registry (no separate scheduler); no token, \
+time, turn, or tool-call caps are added and the child timeout stays unset. \
+The tool result contains the child task id, session id, role, status, and, \
+when a live status server port is resolved, the HTTP wait URL and curl \
+command for that server (omitted cleanly when unavailable). `delegate` is NOT \
+exposed through the Code Mode `tools.*` proxy.";
 
 /// Build all Local-facing contract entries.
 pub fn entries() -> Vec<ContractEntry> {
@@ -467,7 +476,12 @@ pub fn entries() -> Vec<ContractEntry> {
             audience: Audience::Local,
             source_location: "src/tools/delegate.rs (Delegator, LocalDelegator, tool_schema), src/tools/mod.rs (CompositeExecutor::with_delegator)",
             body: DELEGATE_TOOL_CONTRACT.to_string(),
-            bound_constants: vec![("4", "tools::delegate::MAX_DELEGATION_DEPTH")],
+            bound_constants: vec![
+                ("4", "tools::delegate::MAX_DELEGATION_DEPTH"),
+                ("1", "tools::delegate::MIN_DELEGATION_DEPTH"),
+                ("16", "tools::delegate::MAX_DELEGATION_DEPTH_CAP"),
+                ("256", "tools::delegate::MAX_SESSION_ID_BYTES"),
+            ],
         },
         ContractEntry {
             id: "local.workspace-skeleton-context",
@@ -673,11 +687,18 @@ mod tests {
         );
         assert!(DELEGATE_TOOL_CONTRACT.contains("MAX_DELEGATION_DEPTH = 4"));
         assert!(DELEGATE_TOOL_CONTRACT.contains("CASTOR_MAX_DELEGATION_DEPTH"));
+        assert!(DELEGATE_TOOL_CONTRACT.contains("CASTOR_DELEGATION_ENABLED"));
+        assert!(DELEGATE_TOOL_CONTRACT.contains("MAX_DELEGATION_DEPTH_CAP = 16"));
         assert!(DELEGATE_TOOL_CONTRACT.contains("full-tool"));
         assert!(DELEGATE_TOOL_CONTRACT.contains("NOT exposed through the Code Mode"));
         assert!(DELEGATE_TOOL_CONTRACT.contains("parent_task_id"));
         assert!(DELEGATE_TOOL_CONTRACT.contains("lineage"));
         assert!(!DELEGATE_TOOL_CONTRACT.contains("read_only"));
+        assert_eq!(
+            crate::tools::delegate::MAX_DELEGATION_DEPTH_CAP,
+            16,
+            "delegate contract pins MAX_DELEGATION_DEPTH_CAP = 16"
+        );
         assert!(
             entries().iter().any(|e| e.id == "local.tool.delegate"),
             "delegate contract entry must be registered"
