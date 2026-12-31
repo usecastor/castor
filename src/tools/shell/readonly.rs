@@ -1,11 +1,13 @@
 //! Conservative classifier for provably read-only `bash` commands.
 //!
-//! A command qualifies for the concurrent Phase-1 read lane only when every
-//! pipe segment resolves to an explicit read-only allowlist program, the
-//! command line contains no redirection, chaining, substitution, globbing,
-//! or quoting constructs, and no flags outside the per-program allowlists
-//! appear. Anything the classifier is not certain about stays on the
-//! serialized Phase-3 barrier.
+//! A command qualifies for the concurrent Phase-1 read lane only when it is
+//! a compound command (simple commands joined by `|`, `&&`, `||`, or `;`)
+//! whose every simple-command segment resolves to an explicit read-only
+//! allowlist program, contains no redirection, backgrounding, substitution,
+//! globbing, grouping, or escapes, and has no flags outside the per-program
+//! allowlists. Literal quoting is understood by the lexer so quoted arguments
+//! cannot hide operators; anything the classifier is not certain about stays
+//! on the serialized Phase-3 barrier (fail-closed).
 
 use super::scanner;
 
@@ -212,8 +214,7 @@ fn positional_tokens(tokens: &[String]) -> Vec<&str> {
     out
 }
 
-fn segment_is_read_only(segment: &str) -> bool {
-    let tokens: Vec<String> = segment.split_whitespace().map(str::to_string).collect();
+fn segment_is_read_only(tokens: &[String]) -> bool {
     if tokens.is_empty() {
         return false;
     }
@@ -296,8 +297,8 @@ fn segment_is_read_only(segment: &str) -> bool {
     let allowed_flags: &[&str] = flag_allowlist(&program).unwrap_or(&[]);
 
     // Unconditionally read-only programs: flags must be allowlisted; plain
-    // operands (paths, patterns) are accepted — the command-level scan
-    // already rejected metacharacters, so operands here are inert tokens.
+    // operands (paths, patterns) are accepted — the compound lexer already
+    // rejected metacharacters, so operands here are inert literal tokens.
     // The POSIX legacy bare-number forms (`tail -20`, `head -5`) are
     // accepted as numeric operands of the count flags.
     let mut expect_value = false;
@@ -322,35 +323,40 @@ fn segment_is_read_only(segment: &str) -> bool {
     true
 }
 
-/// Pure decision: may this `bash` command run in the concurrent Phase-1
-/// read lane instead of the serialized Phase-3 barrier?
+/// Top-level compound-command operators the classifier understands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CompoundOp {
+    Pipe,
+    And,
+    Or,
+    Semi,
+}
+
+/// A lexed compound-command token: a literal word (quotes stripped) or a
+/// top-level operator.
+#[derive(Debug, PartialEq, Eq)]
+enum CompoundToken {
+    Word(String),
+    Op(CompoundOp),
+}
+
+/// Lex a command line into literal words and the small set of understood
+/// compound operators.
 ///
-/// The command qualifies only when, verbatim:
-/// - it contains no quoting / expansion / redirection / chaining / globbing
-///   characters (the scan is deliberately character-exact: `(`, `)`, `$`,
-///   backtick, `>`, `<`, `;`, `&`, `|` chains, `*`, `?`, `[`, `]`, `{`, `}`,
-///   `!`, quotes, `~`, `#`, and control whitespace all disqualify),
-/// - splitting on `|` yields one or more segments, each starting with an
-///   allowlisted read-only program (`git status/log/diff/show/rev-parse`,
-///   `rg`, `grep`, `ls`, `cat`, `head`, `tail`, `wc`, `pwd`, `echo`,
-///   `gh pr/issue`, `cargo tree/metadata`),
-/// - every flag on an allowlisted program is itself allowlisted.
-///
-/// `run_in_background` is the caller's responsibility to exclude (a background
-/// spawn never reaches this lane); this function classifies the command text.
-pub fn is_read_only_bash_command(command: &str) -> bool {
-    let cmd = command.trim();
-    if cmd.is_empty() {
-        return false;
-    }
+/// Conservative by construction:
+/// - Expansion, redirection, globbing, grouping, history, comments, escapes,
+///   and control whitespace are rejected everywhere, even inside quotes.
+/// - Single and double quotes only group literal text; they are stripped and
+///   never introduce expansion. Unbalanced quotes reject the command.
+/// - `|`, `||`, `&&`, and `;` are recognized only outside quotes. A lone `&`
+///   (backgrounding) rejects the command.
+fn lex_compound(cmd: &str) -> Option<Vec<CompoundToken>> {
     if cmd.chars().any(|c| {
         matches!(
             c,
             '$' | '`'
                 | '>'
                 | '<'
-                | ';'
-                | '&'
                 | '*'
                 | '?'
                 | '['
@@ -360,18 +366,145 @@ pub fn is_read_only_bash_command(command: &str) -> bool {
                 | '!'
                 | '('
                 | ')'
-                | '\''
-                | '"'
                 | '~'
                 | '#'
+                | '\\'
                 | '\n'
                 | '\r'
                 | '\t'
         )
     }) {
+        return None;
+    }
+
+    let mut tokens = Vec::new();
+    let mut word = String::new();
+    let mut has_word = false;
+    let mut quote: Option<char> = None;
+    let mut chars = cmd.chars().peekable();
+    while let Some(c) = chars.next() {
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            } else {
+                word.push(c);
+            }
+            continue;
+        }
+        match c {
+            '\'' | '"' => {
+                quote = Some(c);
+                has_word = true;
+            }
+            ' ' => {
+                if has_word {
+                    tokens.push(CompoundToken::Word(std::mem::take(&mut word)));
+                    has_word = false;
+                }
+            }
+            '|' => {
+                if has_word {
+                    tokens.push(CompoundToken::Word(std::mem::take(&mut word)));
+                    has_word = false;
+                }
+                if chars.peek() == Some(&'|') {
+                    chars.next();
+                    tokens.push(CompoundToken::Op(CompoundOp::Or));
+                } else {
+                    tokens.push(CompoundToken::Op(CompoundOp::Pipe));
+                }
+            }
+            '&' => {
+                if chars.peek() != Some(&'&') {
+                    // A single `&` backgrounds the pipeline: a side effect.
+                    return None;
+                }
+                if has_word {
+                    tokens.push(CompoundToken::Word(std::mem::take(&mut word)));
+                    has_word = false;
+                }
+                chars.next();
+                tokens.push(CompoundToken::Op(CompoundOp::And));
+            }
+            ';' => {
+                if has_word {
+                    tokens.push(CompoundToken::Word(std::mem::take(&mut word)));
+                    has_word = false;
+                }
+                tokens.push(CompoundToken::Op(CompoundOp::Semi));
+            }
+            _ => {
+                word.push(c);
+                has_word = true;
+            }
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    if has_word {
+        tokens.push(CompoundToken::Word(word));
+    }
+    Some(tokens)
+}
+
+/// Split a lexed compound command into simple-command segments. Every
+/// operator must sit between two non-empty segments: a leading, trailing, or
+/// doubled operator rejects the command.
+fn split_segments(tokens: &[CompoundToken]) -> Option<Vec<Vec<String>>> {
+    if tokens.is_empty() {
+        return None;
+    }
+    let mut segments = Vec::new();
+    let mut current: Vec<String> = Vec::new();
+    for token in tokens {
+        match token {
+            CompoundToken::Word(word) => current.push(word.clone()),
+            CompoundToken::Op(_) => {
+                if current.is_empty() {
+                    return None;
+                }
+                segments.push(std::mem::take(&mut current));
+            }
+        }
+    }
+    if current.is_empty() {
+        return None;
+    }
+    segments.push(current);
+    Some(segments)
+}
+
+/// Pure decision: may this `bash` command run in the concurrent Phase-1
+/// read lane instead of the serialized Phase-3 barrier?
+///
+/// The command qualifies only when:
+/// - it is a compound command of simple commands joined by `|`, `&&`, `||`,
+///   or `;` (no leading/trailing/doubled operators, no redirection,
+///   backgrounding, substitution, globbing, grouping, escapes, or control
+///   whitespace; literal single/double quotes are allowed but never hide
+///   any of those),
+/// - every simple-command segment starts with an allowlisted read-only
+///   program (`git status/log/diff/show/rev-parse`, `rg`, `grep`, `ls`,
+///   `cat`, `head`, `tail`, `wc`, `pwd`, `echo`, `gh pr/issue`,
+///   `cargo tree/metadata`),
+/// - every flag on an allowlisted program is itself allowlisted.
+///
+/// Unknown constructs fail closed to the serialized lane.
+/// `run_in_background` is the caller's responsibility to exclude (a background
+/// spawn never reaches this lane); this function classifies the command text.
+pub fn is_read_only_bash_command(command: &str) -> bool {
+    let cmd = command.trim();
+    if cmd.is_empty() {
         return false;
     }
-    cmd.split('|').all(segment_is_read_only)
+    let Some(tokens) = lex_compound(cmd) else {
+        return false;
+    };
+    let Some(segments) = split_segments(&tokens) else {
+        return false;
+    };
+    segments.iter().all(|segment| segment_is_read_only(segment))
 }
 
 #[cfg(test)]
@@ -408,19 +541,83 @@ mod tests {
     }
 
     #[test]
-    fn redirections_and_chaining_are_rejected() {
+    fn redirections_and_substitutions_are_rejected() {
         for cmd in [
             "echo hi > out.txt",
             "echo hi >> out.txt",
             "cat a | tee b",
-            "ls; pwd",
-            "ls && pwd",
-            "ls || pwd",
             "echo $(whoami)",
             "echo `whoami`",
             "(ls)",
             "ls > /dev/null",
             "cat < input",
+        ] {
+            assert!(!ok(cmd), "must be rejected: {cmd}");
+        }
+    }
+
+    #[test]
+    fn safe_compound_commands_qualify() {
+        for cmd in [
+            "ls; pwd",
+            "ls && pwd",
+            "ls || pwd",
+            "git status && git diff --stat",
+            "ls | head -5; pwd",
+            "rg -n foo src | wc -l && echo done",
+            "cat Cargo.toml | head -n 5 && wc -l Cargo.toml",
+            "git log --oneline | head -5 || echo empty",
+            // Literal quoting: quotes only group text and never hide an
+            // operator or a forbidden construct.
+            "rg -n \"TODO\" src",
+            "grep 'needle' src/lib.rs | wc -l",
+            "echo 'a|b' && echo \"c && d\"",
+            // Operators need no surrounding whitespace.
+            "ls&&pwd",
+            "ls|head -1;git status",
+        ] {
+            assert!(ok(cmd), "must qualify: {cmd}");
+        }
+    }
+
+    #[test]
+    fn unsafe_compound_commands_are_rejected() {
+        for cmd in [
+            // One unsafe segment poisons the whole compound command.
+            "ls && rm -rf target",
+            "pwd; rm -rf target",
+            "git status || git push",
+            "ls | tee out.txt",
+            "git status && cargo build",
+            "ls && gh pr merge 1",
+            // Substitution / redirection / background / grouping / globbing
+            // anywhere in a compound command rejects it.
+            "ls && echo $(whoami)",
+            "ls && echo `whoami`",
+            "ls && echo hi > out.txt",
+            "ls && echo hi >> out.txt",
+            "ls && cat < input",
+            "ls & pwd",
+            "ls && (pwd)",
+            "ls && { pwd; }",
+            "ls && echo *",
+            "ls && echo $HOME",
+            "ls && echo {a..b}",
+            // Malformed or incomplete operator structure fails closed.
+            "ls &&",
+            "&& ls",
+            "ls |",
+            "| ls",
+            "ls ;; pwd",
+            "ls | | head",
+            "ls && && pwd",
+            "ls || || pwd",
+            "ls;",
+            // Unbalanced quotes and forbidden constructs inside quotes.
+            "ls && echo 'unterminated",
+            "ls && echo \"unterminated",
+            "ls && echo \"a > b\"",
+            "ls && echo '$HOME'",
         ] {
             assert!(!ok(cmd), "must be rejected: {cmd}");
         }

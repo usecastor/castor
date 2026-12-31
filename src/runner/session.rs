@@ -5277,7 +5277,7 @@ mod tests {
                 "",
                 vec![
                     tc("b1", "bash", r#"{"command":"git status"}"#),
-                    tc("b2", "bash", r#"{"command":"ls -la"}"#),
+                    tc("b2", "bash", r#"{"command":"ls -la && git status"}"#),
                     tc("b3", "bash", r#"{"command":"rm -rf build"}"#),
                 ],
                 None,
