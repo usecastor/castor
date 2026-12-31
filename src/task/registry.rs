@@ -199,6 +199,12 @@ pub struct TaskRecord {
     /// identity, calibration, Castor build). Visible through status/wait.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub serving_context: Option<serde_json::Value>,
+    /// Structured verification evidence derived from the session ledger at
+    /// terminal transition (and flattened onto the record JSON as
+    /// `edited_paths` / `commands_run` / `test_command` / `test_summary` /
+    /// `verification`). Empty on active records and legacy records.
+    #[serde(flatten)]
+    pub evidence: crate::task::verification::VerificationEvidence,
 }
 
 /// Whether `rec` is a descendant of `root_task_id` at any depth.
@@ -500,6 +506,7 @@ impl TaskRegistry {
         }
 
         let rec = TaskRecord {
+            evidence: Default::default(),
             serving_context: None,
             id: id.clone(),
             status: TaskStatus::Queued,
@@ -674,6 +681,7 @@ impl TaskRegistry {
             id = generate_task_id(&session_id_str, &prompt_str);
         }
         let rec = TaskRecord {
+            evidence: Default::default(),
             serving_context: None,
             id: id.clone(),
             status: TaskStatus::Queued,
@@ -889,6 +897,12 @@ impl TaskRegistry {
         }
         if new.is_terminal() {
             rec.receipt = None;
+            rec.evidence = crate::task::verification::derive_verification_evidence(
+                &self.state,
+                &rec.session_id,
+                None,
+            )
+            .unwrap_or_default();
         }
         rec.heartbeat = now;
         if new == TaskStatus::Executing && rec.started_at.is_none() {
@@ -979,6 +993,12 @@ impl TaskRegistry {
         }
         if new.is_terminal() {
             rec.receipt = receipt;
+            rec.evidence = crate::task::verification::derive_verification_evidence(
+                &self.state,
+                &rec.session_id,
+                None,
+            )
+            .unwrap_or_default();
         }
         rec.heartbeat = now;
         if new == TaskStatus::Executing && rec.started_at.is_none() {
@@ -1168,6 +1188,12 @@ impl TaskRegistry {
             if !changed {
                 continue;
             }
+            rec.evidence = crate::task::verification::derive_verification_evidence(
+                &self.state,
+                &rec.session_id,
+                None,
+            )
+            .unwrap_or_default();
             match self.save_to_disk(&rec) {
                 Ok(()) => {
                     crate::runner::events::append_final_event(
@@ -1246,6 +1272,12 @@ impl TaskRegistry {
         rec.reason = reason;
         rec.heartbeat = now;
         rec.ended_at = Some(now);
+        rec.evidence = crate::task::verification::derive_verification_evidence(
+            &self.state,
+            &rec.session_id,
+            None,
+        )
+        .unwrap_or_default();
         let snapshot = rec.clone();
         // Persist before releasing the state mutex: a concurrent transition
         // must never race this mirror rename and clobber the terminal state.
@@ -1647,6 +1679,7 @@ mod tests {
             &state,
             &id,
             &TaskRecord {
+                evidence: Default::default(),
                 serving_context: None,
                 id: id.clone(),
                 status: TaskStatus::Queued,
@@ -1699,6 +1732,7 @@ mod tests {
             &state,
             &id,
             &TaskRecord {
+                evidence: Default::default(),
                 serving_context: None,
                 id: id.clone(),
                 status: TaskStatus::Queued,
@@ -1756,6 +1790,7 @@ mod tests {
             &state,
             &id,
             &TaskRecord {
+                evidence: Default::default(),
                 serving_context: None,
                 id: id.clone(),
                 status: TaskStatus::Queued,
@@ -1818,6 +1853,7 @@ mod tests {
             &state,
             &a,
             &TaskRecord {
+                evidence: Default::default(),
                 serving_context: None,
                 id: a.clone(),
                 status: TaskStatus::Executing,
@@ -1847,6 +1883,7 @@ mod tests {
             &state,
             &b,
             &TaskRecord {
+                evidence: Default::default(),
                 serving_context: None,
                 id: b.clone(),
                 status: TaskStatus::Queued,
@@ -1876,6 +1913,7 @@ mod tests {
             &state,
             &c,
             &TaskRecord {
+                evidence: Default::default(),
                 serving_context: None,
                 id: c.clone(),
                 status: TaskStatus::Queued,
@@ -1905,6 +1943,7 @@ mod tests {
             &state,
             &d,
             &TaskRecord {
+                evidence: Default::default(),
                 serving_context: None,
                 id: d.clone(),
                 status: TaskStatus::Executing,
@@ -1934,6 +1973,7 @@ mod tests {
             &state,
             &e,
             &TaskRecord {
+                evidence: Default::default(),
                 serving_context: None,
                 id: e.clone(),
                 status: TaskStatus::Completed,
@@ -2029,6 +2069,7 @@ mod tests {
             &state,
             &task_id,
             &TaskRecord {
+                evidence: Default::default(),
                 serving_context: None,
                 id: task_id.clone(),
                 status: TaskStatus::Executing,
@@ -2066,6 +2107,7 @@ mod tests {
             &state,
             &task_id,
             &TaskRecord {
+                evidence: Default::default(),
                 serving_context: None,
                 id: task_id.clone(),
                 status: TaskStatus::Executing,

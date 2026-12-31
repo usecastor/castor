@@ -1448,6 +1448,7 @@ pub async fn run_job_with_engine_core(
         "cwd": spec.cwd,
         "prompt": spec.prompt,
         "reasoning_effort": effective_effort,
+        "test_command": spec.test_command,
         "base_commit": base_commit,
         "git_dirty": git_dirty,
     });
@@ -1809,7 +1810,15 @@ pub async fn run_job_with_engine_core(
             // `final` / `failed` event here — the event ledger must never end
             // without a terminal event. Written before `derive_stats` so the
             // stats rollup sees it.
-            let _ = logger.append(final_event(&spec.task_id, "failed", &err_msg));
+            let mut failed_final = final_event(&spec.task_id, "failed", &err_msg);
+            if let Some(ev) = crate::task::verification::derive_verification_evidence(
+                state,
+                &spec.session_id,
+                spec.test_command.as_deref(),
+            ) {
+                ev.insert_into(&mut failed_final);
+            }
+            let _ = logger.append(failed_final);
             let _ = registry
                 .transition(&spec.task_id, TaskStatus::Failed, Some(err_msg.clone()))
                 .await;
@@ -2483,6 +2492,7 @@ mod tests {
         // renderer identically for both output-present and empty-final cases.
         let (state, dir, _guard) = tmp_state();
         let base = crate::task::registry::TaskRecord {
+            evidence: Default::default(),
             serving_context: None,
             id: "t_salvage_parity".into(),
             status: TaskStatus::CompletedWithSalvage,

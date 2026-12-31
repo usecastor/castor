@@ -388,7 +388,13 @@ pub fn append_final_event(
     reason: &str,
 ) {
     let logger = EventLogger::new(state, session_id);
-    let _ = logger.append(final_event(task_id, status, reason));
+    let mut event = final_event(task_id, status, reason);
+    if let Some(evidence) =
+        crate::task::verification::derive_verification_evidence(state, session_id, None)
+    {
+        evidence.insert_into(&mut event);
+    }
+    let _ = logger.append(event);
 }
 
 /// Current time as a standards-compliant ISO-8601 / RFC-3339 UTC string

@@ -1421,6 +1421,7 @@ mod tests {
     #[tokio::test]
     async fn status_text_returns_full_output_for_completed_tasks() {
         let rec = crate::task::registry::TaskRecord {
+            evidence: Default::default(),
             serving_context: None,
             id: "task_full".into(),
             status: crate::task::registry::TaskStatus::Completed,
@@ -1476,6 +1477,7 @@ mod tests {
             TaskStatus::Cancelled,
         ] {
             let rec = crate::task::registry::TaskRecord {
+                evidence: Default::default(),
                 serving_context: None,
                 id: "task_sanitize".into(),
                 status,
@@ -1651,6 +1653,7 @@ mod tests {
         created_at: u64,
     ) -> crate::task::registry::TaskRecord {
         crate::task::registry::TaskRecord {
+            evidence: Default::default(),
             serving_context: None,
             id: id.into(),
             status,
@@ -1982,6 +1985,7 @@ mod tests {
         drop(f);
 
         let rec = crate::task::registry::TaskRecord {
+            evidence: Default::default(),
             serving_context: None,
             id: "task_live_1".into(),
             status: crate::task::registry::TaskStatus::Executing,
@@ -2022,6 +2026,7 @@ mod tests {
         // No ledger → None (omitted from the status response).
         let ghost = StateDir::new(dir.join("ghost"));
         let ghost_rec = crate::task::registry::TaskRecord {
+            evidence: Default::default(),
             serving_context: None,
             session_id: "does_not_exist".into(),
             ..rec.clone()
@@ -2568,6 +2573,7 @@ mod tests {
         .unwrap();
 
         let rec = crate::task::registry::TaskRecord {
+            evidence: Default::default(),
             serving_context: None,
             id: "task_live".into(),
             status: crate::task::registry::TaskStatus::Queued,
@@ -2619,6 +2625,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let state = StateDir::new(&dir);
         let rec = crate::task::registry::TaskRecord {
+            evidence: Default::default(),
             serving_context: None,
             id: "task_tail".into(),
             status: crate::task::registry::TaskStatus::Executing,
@@ -2685,6 +2692,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let state = StateDir::new(&dir);
         let rec = crate::task::registry::TaskRecord {
+            evidence: Default::default(),
             serving_context: None,
             id: "task_zst".into(),
             status: crate::task::registry::TaskStatus::Executing,
@@ -2751,6 +2759,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let state = StateDir::new(&dir);
         let rec = crate::task::registry::TaskRecord {
+            evidence: Default::default(),
             serving_context: None,
             id: "task_zst_tail".into(),
             status: crate::task::registry::TaskStatus::Executing,
@@ -2825,6 +2834,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let state = StateDir::new(&dir);
         let rec = crate::task::registry::TaskRecord {
+            evidence: Default::default(),
             serving_context: None,
             id: "task_tr".into(),
             status: crate::task::registry::TaskStatus::Executing,
@@ -2904,6 +2914,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let state = StateDir::new(&dir);
         let rec = crate::task::registry::TaskRecord {
+            evidence: Default::default(),
             serving_context: None,
             id: "task_edge".into(),
             status: crate::task::registry::TaskStatus::Executing,
@@ -2975,6 +2986,7 @@ mod tests {
         let state = StateDir::new(&dir);
 
         let base = || crate::task::registry::TaskRecord {
+            evidence: Default::default(),
             serving_context: None,
             id: "task_shape".into(),
             status: crate::task::registry::TaskStatus::Queued,

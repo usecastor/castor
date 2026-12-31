@@ -29,6 +29,7 @@ pub mod sandbox;
 pub mod shell;
 mod validate;
 pub mod web;
+pub mod write_lock;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -122,7 +123,7 @@ fn command_can_mask_failure(cmd: &str) -> bool {
 /// AND the captured output contains a strong failure marker. This keeps
 /// ordinary `grep "test result: FAILED" file` output (no pipe) from being
 /// misclassified while catching `cargo test 2>&1 | tail` and similar.
-fn detect_masked_failure(
+pub(crate) fn detect_masked_failure(
     cmd: &str,
     exit_code: i32,
     stdout: &str,
@@ -299,12 +300,18 @@ impl CompositeExecutor {
         );
         // The span-scoped syntax gate only exists with the `ast` feature; the
         // builder method is cfg-gated in lockstep so slim builds compile.
+        let lock_config = state_dir
+            .as_ref()
+            .map(|d| write_lock::PathLockConfig::new(d.join("locks")))
+            .unwrap_or_default();
         #[cfg(feature = "ast")]
         let ast_gate_mode = loaded.as_ref().map_or_default(|l| l.config.ast_gate_mode);
         #[cfg(feature = "ast")]
-        let fs = FsExecutor::with_policy(policy).with_ast_gate_mode(ast_gate_mode);
+        let fs = FsExecutor::with_policy(policy)
+            .with_ast_gate_mode(ast_gate_mode)
+            .with_write_lock_config(lock_config);
         #[cfg(not(feature = "ast"))]
-        let fs = FsExecutor::with_policy(policy);
+        let fs = FsExecutor::with_policy(policy).with_write_lock_config(lock_config);
         let searx_base =
             searxng_url.or_else(|| crate::tools::web::DEFAULT_SEARXNG.map(str::to_string));
         let mut web = WebClient::with_base_urls(searx_base, None);
@@ -1154,8 +1161,16 @@ impl ToolExecutor for CompositeExecutor {
                     .and_then(|v| v.as_str())
                     .map(str::to_string);
                 let root = self.resolution_root();
+                let lock_config = self.fs.path_lock_config();
                 let replace = tokio::task::spawn_blocking(move || {
-                    ast::ast_replace(&root, &pattern, &replacement, &lang, path.as_deref())
+                    ast::ast_replace_with_config(
+                        &root,
+                        &pattern,
+                        &replacement,
+                        &lang,
+                        path.as_deref(),
+                        &lock_config,
+                    )
                 })
                 .await;
                 match replace {
