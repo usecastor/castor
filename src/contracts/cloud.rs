@@ -219,9 +219,10 @@ Parameters (CoworkerParams):
   discovered skill is indexed, and with it only the named skills are
   injected.
 - test_command (optional): required verification command; the worker
-  injects it on the user turn and the post-mutation verification latch
-  counts only a bash invocation containing this exact command as
-  verification.
+  injects it on the user turn, the durable post-mutation verification latch
+  counts only a successful bash invocation containing this exact command as
+  verification (unrelated bash never disarms it), and a finish while edits
+  are unverified or the last verification failed is refused until it passes.
 - timeout_ms (optional): wall-clock session ceiling, clamped into
   [mcp::TIMEOUT_MS_MIN, mcp::TIMEOUT_MS_MAX] (10,000 ms ..= 3,600,000
   ms).

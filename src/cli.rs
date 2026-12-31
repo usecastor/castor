@@ -2671,6 +2671,7 @@ mod tests {
             .append(serde_json::json!({"type": "final", "status": "completed", "final_text": "the answer"}))
             .unwrap();
         let rec = task::registry::TaskRecord {
+            serving_context: None,
             id: "t1".into(),
             status: task::registry::TaskStatus::Completed,
             reason: None,
@@ -2712,6 +2713,7 @@ mod tests {
         assert_eq!(summary["exit_code"], serde_json::json!(0));
         // A failed record exits non-zero.
         let failed = task::registry::TaskRecord {
+            serving_context: None,
             status: task::registry::TaskStatus::Failed,
             output: None,
             ..rec.clone()
@@ -2733,6 +2735,7 @@ mod tests {
         );
         // The task record's terminal reason is surfaced verbatim.
         let failed_with_reason = task::registry::TaskRecord {
+            serving_context: None,
             reason: Some("connection refused".into()),
             ..failed.clone()
         };
@@ -2764,6 +2767,7 @@ mod tests {
             }))
             .unwrap();
         let base = task::registry::TaskRecord {
+            serving_context: None,
             id: "t_san".into(),
             status: task::registry::TaskStatus::Completed,
             reason: None,
@@ -2797,6 +2801,7 @@ mod tests {
             task::registry::TaskStatus::Cancelled,
         ] {
             let rec = task::registry::TaskRecord {
+                serving_context: None,
                 status,
                 ..base.clone()
             };
@@ -2809,6 +2814,7 @@ mod tests {
         }
         // A persisted receipt renders through the same shared formatter.
         let with_receipt = task::registry::TaskRecord {
+            serving_context: None,
             receipt: Some(task::registry::TaskReceipt {
                 diff: "## Workspace Diff\ncli diff".into(),
                 commands: String::new(),
@@ -2834,6 +2840,7 @@ mod tests {
         // No record output falls back to the ledger final text and is still
         // sanitized for non-completed statuses.
         let cancelled_no_output = task::registry::TaskRecord {
+            serving_context: None,
             status: task::registry::TaskStatus::Cancelled,
             output: None,
             ..base
@@ -3422,6 +3429,7 @@ mod tests {
         state.ensure().unwrap();
         let now = crate::platform::now_epoch_ms();
         let rec = task::registry::TaskRecord {
+            serving_context: None,
             id: "task_wait_done".into(),
             status: task::registry::TaskStatus::Completed,
             reason: Some("done cleanly".into()),
@@ -3830,6 +3838,7 @@ mod tests {
         state.ensure().unwrap();
         let now = crate::platform::now_epoch_ms();
         let rec = task::registry::TaskRecord {
+            serving_context: None,
             id: "task_wait_default".into(),
             status: task::registry::TaskStatus::Completed,
             reason: Some("done".into()),

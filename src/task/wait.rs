@@ -427,6 +427,9 @@ pub(crate) fn completed_receipt(state: &crate::state::StateDir, rec: &TaskRecord
     if let Some(reason) = &rec.reason {
         body["error"] = json!(reason);
     }
+    if let Some(context) = &rec.serving_context {
+        body["serving_context"] = context.clone();
+    }
     body
 }
 
@@ -1108,6 +1111,9 @@ pub(crate) fn task_body(state: &crate::state::StateDir, rec: &TaskRecord) -> ser
     }
     if let Some(output) = render_task_output(state, rec) {
         body["output"] = json!(output);
+    }
+    if let Some(context) = &rec.serving_context {
+        body["serving_context"] = context.clone();
     }
     body
 }
@@ -1885,6 +1891,7 @@ mod tests {
     fn task_response_carries_full_output() {
         let (state, _guard) = tmp_state();
         let rec = crate::task::registry::TaskRecord {
+            serving_context: None,
             id: "t1".into(),
             status: crate::task::registry::TaskStatus::Completed,
             reason: None,
@@ -1926,6 +1933,7 @@ mod tests {
     fn task_response_omits_null_output_and_keeps_reason_on_failure() {
         let (state, _guard) = tmp_state();
         let rec = crate::task::registry::TaskRecord {
+            serving_context: None,
             id: "t2".into(),
             status: crate::task::registry::TaskStatus::Failed,
             reason: Some("engine error".into()),
@@ -1970,6 +1978,7 @@ mod tests {
             crate::task::registry::TaskStatus::Cancelled,
         ] {
             let rec = crate::task::registry::TaskRecord {
+                serving_context: None,
                 id: "t_sanitize".into(),
                 status,
                 reason: Some("boom".into()),
@@ -2024,6 +2033,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (state, _guard) = tmp_state();
         let rec = crate::task::registry::TaskRecord {
+            serving_context: None,
             id: "t_receipt".into(),
             status: TaskStatus::Completed,
             reason: None,

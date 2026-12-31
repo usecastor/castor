@@ -586,33 +586,164 @@ pub(crate) fn is_verifiable_code_mutation(
     VERIFIABLE_CODE_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str())
 }
 
+/// Durable post-mutation verification latch state, persisted beside the
+/// session history so a resumed dispatch cannot reset it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct VerificationLatch {
+    /// A successful verifiable code mutation happened and has not been
+    /// followed by a successful verification command.
+    #[serde(default)]
+    unverified_code_edit: bool,
+    /// The last run of the configured `test_command` failed.
+    #[serde(default)]
+    last_verification_failed: bool,
+    /// The one-shot verification advisory/deferral was already emitted.
+    #[serde(default)]
+    advisory_sent: bool,
+}
+
+impl VerificationLatch {
+    const FILE: &'static str = "verification_state.json";
+
+    fn path(state: &crate::state::StateDir, session_id: &str) -> PathBuf {
+        state.sessions().join(session_id).join(Self::FILE)
+    }
+
+    fn load(state: Option<&crate::state::StateDir>, session_id: &str) -> Self {
+        let Some(state) = state else {
+            return Self::default();
+        };
+        let path = Self::path(state, session_id);
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            return Self::default();
+        };
+        serde_json::from_str(&raw).unwrap_or_else(|e| {
+            tracing::warn!(
+                session = %session_id,
+                "failed to parse persisted verification latch: {e}"
+            );
+            Self::default()
+        })
+    }
+
+    fn save(&self, state: Option<&crate::state::StateDir>, session_id: &str) {
+        let Some(state) = state else {
+            return;
+        };
+        let path = Self::path(state, session_id);
+        if let Some(parent) = path.parent()
+            && let Err(e) = std::fs::create_dir_all(parent)
+        {
+            tracing::warn!(
+                session = %session_id,
+                "failed to create session dir for verification latch: {e}"
+            );
+            return;
+        }
+        let Ok(text) = serde_json::to_string(self) else {
+            return;
+        };
+        if let Err(e) = crate::tools::fs::atomic_write(&path, &text) {
+            tracing::warn!(
+                session = %session_id,
+                "failed to persist verification latch: {e}"
+            );
+        }
+    }
+
+    /// True when any verification debt is outstanding.
+    fn pending(&self) -> bool {
+        self.unverified_code_edit || self.last_verification_failed
+    }
+
+    /// True when a finish attempt must wait for verification. With a
+    /// configured `test_command` both an unverified post-edit state and a
+    /// failed last verification block finishing; without one the historical
+    /// unverified-edit latch applies.
+    fn finish_must_wait(&self, test_command: Option<&str>) -> bool {
+        if test_command.is_some() {
+            self.pending()
+        } else {
+            self.unverified_code_edit
+        }
+    }
+}
+
+/// Outcome of folding one tool result into the verification latch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VerificationUpdate {
+    Unchanged,
+    Armed,
+    Verified,
+    Failed,
+}
+
 /// Apply the post-mutation verification guard bookkeeping for one executed
-/// tool call: a `bash` call disarms the unverified flag; a successful
-/// verifiable code mutation arms it. No-op on the ceiling synthesis turn
-/// (tool dispatch is disabled there).
+/// tool call: a successful verifiable code mutation arms the latch; a
+/// matching verification command clears it on success and records failure on
+/// error. No-op on the ceiling synthesis turn (tool dispatch is disabled
+/// there).
 ///
 /// When the session carries a dispatch-supplied `test_command`
 /// ([`SessionOptions::test_command`]), only a `bash` call whose `command`
 /// argument contains that exact command counts as verification — an
-/// unrelated `bash` invocation no longer silently disarms the latch, so
-/// modifying code without running the required `test_command` keeps the
-/// verification nudge armed.
+/// unrelated `bash` invocation never disarms the latch, and a failed run of
+/// the exact command keeps the verification debt (and the failure flag)
+/// armed.
 fn record_verification_state(
-    unverified_code_edit: &mut bool,
+    latch: &mut VerificationLatch,
     break_after_turn: bool,
     tc: &ToolCall,
     outcome_is_error: bool,
     test_command: Option<&str>,
-) {
+) -> VerificationUpdate {
     if break_after_turn {
-        return;
+        return VerificationUpdate::Unchanged;
     }
     if tc.name == "bash" {
-        if bash_runs_test_command(tc, test_command) {
-            *unverified_code_edit = false;
+        if !bash_runs_test_command(tc, test_command) {
+            return VerificationUpdate::Unchanged;
         }
+        if test_command.is_none() {
+            latch.unverified_code_edit = false;
+            latch.last_verification_failed = false;
+            return VerificationUpdate::Verified;
+        }
+        if outcome_is_error {
+            latch.last_verification_failed = true;
+            return VerificationUpdate::Failed;
+        }
+        latch.unverified_code_edit = false;
+        latch.last_verification_failed = false;
+        VerificationUpdate::Verified
     } else if is_verifiable_code_mutation(&tc.name, &tc.arguments, outcome_is_error) {
-        *unverified_code_edit = true;
+        latch.unverified_code_edit = true;
+        VerificationUpdate::Armed
+    } else {
+        VerificationUpdate::Unchanged
+    }
+}
+
+/// The tool-result / continuation text when a finish is refused because the
+/// required verification has not passed after the latest code edit.
+fn finish_verification_defer_message(
+    test_command: Option<&str>,
+    last_verification_failed: bool,
+) -> String {
+    match test_command {
+        Some(cmd) if last_verification_failed => format!(
+            "Finish deferred: the last run of the required verification command `{cmd}` \
+             failed. Fix the failure, rerun `{cmd}` via bash and confirm clean output, \
+             then call finish(summary)."
+        ),
+        Some(cmd) => format!(
+            "Finish deferred: verifiable code was modified without a successful run of the \
+             required verification command `{cmd}` via bash. Run `{cmd}` now \
+             (and confirm clean output), then call finish(summary)."
+        ),
+        None => "Finish deferred: verifiable code was modified without running \
+                 verification via bash. Run verification now, then call finish(summary)."
+            .to_string(),
     }
 }
 
@@ -1169,22 +1300,19 @@ pub async fn run_session(
     let mut compaction_count: u32 = 0;
     let mut ceiling_triggered = false;
     let mut break_after_turn = false;
-    // Post-mutation verification guard state (see [`is_verifiable_code_mutation`]).
-    // `unverified_code_edit` flips true on a successful source-code mutation and
-    // resets on any `bash` call (a verification command). `verification_nudge_sent`
-    // is a one-shot latch: the verification advisory is injected at most once per
-    // session, so the advisory cannot re-fire on every subsequent unverified edit
-    // turn and the session can never loop on it.
-    let mut unverified_code_edit = false;
-    let mut verification_nudge_sent = false;
     // The dispatch-supplied verification command (from `test_command`): when
-    // set, only a `bash` call running this exact command disarms the latch
-    // and the nudges name it explicitly. `None` preserves the
-    // any-`bash`-counts semantics.
+    // set, only a `bash` call running this exact command disarms the latch,
+    // a failed run stays armed, and the nudges name it explicitly. `None`
+    // preserves the historical any-`bash`-counts advisory semantics.
     let test_command = options
         .and_then(|o| o.test_command.as_deref())
         .map(str::trim)
         .filter(|c| !c.is_empty());
+    // Durable post-mutation verification latch (see [`VerificationLatch`]):
+    // loaded from the session dir so a resumed run keeps the pending
+    // verification debt and any recorded verification failure.
+    let verification_state = options.and_then(|o| o.state.as_ref());
+    let mut verification_latch = VerificationLatch::load(verification_state, session_id);
     // Explicit `finish` opt-in, detected by *schema name presence*: the session
     // is considered to have advertised the `finish` control-flow tool iff some
     // tool schema in the (unchanged, byte-identical) list is named `finish`
@@ -1731,6 +1859,32 @@ pub async fn run_session(
                 }
             }
 
+            // With a configured `test_command`, a plain-text completion is a
+            // finish attempt too: refuse to land while code edits are
+            // unverified or the last verification failed.
+            if test_command.is_some() && verification_latch.finish_must_wait(test_command) {
+                let reason = if verification_latch.last_verification_failed {
+                    "failed_verification"
+                } else {
+                    "unverified_code_edit"
+                };
+                verification_latch.advisory_sent = true;
+                verification_latch.save(verification_state, session_id);
+                let _ = logger.append(serde_json::json!({
+                    "type": "finish_deferred",
+                    "turn": turns,
+                    "reason": reason,
+                    "mode": "plain_text",
+                }));
+                let notice = if verification_latch.last_verification_failed {
+                    finish_verification_defer_message(test_command, true)
+                } else {
+                    verification_nudge_text(test_command)
+                };
+                messages.push(msg("user", notice));
+                continue;
+            }
+
             final_text = completion_text(&completion);
 
             if ceiling_hit {
@@ -1911,13 +2065,28 @@ pub async fn run_session(
                 .get(&idx)
                 .map(|start| start.elapsed().as_millis().min(u64::MAX as u128) as u64)
                 .unwrap_or(0);
-            record_verification_state(
-                &mut unverified_code_edit,
+            let verification_update = record_verification_state(
+                &mut verification_latch,
                 break_after_turn,
                 tc,
                 outcome.is_error,
                 test_command,
             );
+            if verification_update != VerificationUpdate::Unchanged {
+                verification_latch.save(verification_state, session_id);
+                if test_command.is_some()
+                    && matches!(
+                        verification_update,
+                        VerificationUpdate::Verified | VerificationUpdate::Failed
+                    )
+                {
+                    let _ = logger.append(serde_json::json!({
+                        "type": "verification_result",
+                        "turn": turns,
+                        "ok": verification_update == VerificationUpdate::Verified,
+                    }));
+                }
+            }
 
             let (raw_tool_content, image_attachment) =
                 if outcome.text.starts_with("[IMAGE_ATTACHMENT:") {
@@ -2162,28 +2331,33 @@ impasse, state your findings and ask for alignment rather than continuing to re-
                 if ct.trim().is_empty() { None } else { Some(ct) }
             });
 
-            if unverified_code_edit && !has_bash && !verification_nudge_sent {
-                // One-shot verification intercept: verifiable code changed this
-                // turn without a `bash` verification command. Defer `finish`
-                // with a tool result telling the model to verify first; set the
-                // latch so the duplicate end-of-turn advisory (below) is
-                // skipped.
-                verification_nudge_sent = true;
+            let must_wait_for_verification =
+                verification_latch.finish_must_wait(test_command)
+                    && (test_command.is_some() || !has_bash);
+            let defer_finish_for_verification = must_wait_for_verification
+                && (test_command.is_some() || !verification_latch.advisory_sent);
+            if defer_finish_for_verification {
+                // Verification intercept: with `test_command` configured this
+                // fires on every finish attempt until the exact command passes
+                // after the latest code edit (an unrelated bash call on the
+                // same turn never bypasses it, and a resumed run keeps the
+                // latch). Without `test_command` it remains one-shot.
+                let reason = if verification_latch.last_verification_failed {
+                    "failed_verification"
+                } else {
+                    "unverified_code_edit"
+                };
+                verification_latch.advisory_sent = true;
+                verification_latch.save(verification_state, session_id);
                 let _ = logger.append(serde_json::json!({
                     "type": "finish_deferred",
                     "turn": turns,
-                    "reason": "unverified_code_edit",
+                    "reason": reason,
                 }));
-                let defer_msg = match test_command {
-                    Some(cmd) => format!(
-                        "Finish deferred: verifiable code was modified without running the \
-                         required verification command `{cmd}` via bash. Run `{cmd}` now \
-                         (and confirm clean output), then call finish(summary)."
-                    ),
-                    None => "Finish deferred: verifiable code was modified without running \
-                     verification via bash. Run verification now, then call finish(summary)."
-                        .to_string(),
-                };
+                let defer_msg = finish_verification_defer_message(
+                    test_command,
+                    verification_latch.last_verification_failed,
+                );
                 append_finish_results(&mut messages, logger, turns, &phase4_finish, &defer_msg);
                 push_image_attachments(&mut messages, pending_image_attachments);
                 persist_and_record_turn(options, session_id, &messages, &mut pending_save);
@@ -2231,16 +2405,23 @@ impasse, state your findings and ask for alignment rather than continuing to re-
 
         if let Some(advisory) = deferred_advisory {
             messages.push(msg("user", advisory));
-        } else if unverified_code_edit && !has_bash && !verification_nudge_sent {
-            // One-shot latch: set the instant the advisory is injected, so it
-            // fires at most once per session even if the model keeps making
-            // unverified code edits on subsequent turns.
-            verification_nudge_sent = true;
+        } else if verification_latch.unverified_code_edit && !verification_latch.advisory_sent {
+            // One-shot advisory: set the instant it is injected, so it fires
+            // at most once per session even if the model keeps making
+            // unverified code edits on subsequent turns. An unrelated bash
+            // call on the same turn no longer suppresses it.
+            verification_latch.advisory_sent = true;
+            verification_latch.save(verification_state, session_id);
             let _ = logger.append(serde_json::json!({
                 "type": "verification_advisory",
                 "turn": turns,
             }));
-            messages.push(msg("user", verification_nudge_text(test_command)));
+            let nudge = if verification_latch.last_verification_failed {
+                finish_verification_defer_message(test_command, true)
+            } else {
+                verification_nudge_text(test_command)
+            };
+            messages.push(msg("user", nudge));
         }
 
         // End of turn: persist the sanitized history so a later dispatch can
@@ -3010,15 +3191,12 @@ mod tests {
     }
 
     // (A2) With a dispatch-supplied `test_command`, an unrelated `bash` call
-    // does NOT disarm the verification latch, and the end-of-turn nudge names
-    // the exact command.
+    // on the finish turn does NOT disarm the latch or bypass the finish
+    // guard; only the exact command clears it.
     #[tokio::test]
     async fn test_command_latch_requires_exact_verification_command() {
         let (state, _guard) = tmp_state();
         let logger = EventLogger::new(&state, "sess_tc_latch");
-        // Turn 1: verifiable code edit. Turn 2: an unrelated bash call
-        // (does NOT verify). The nudge must fire at the end of turn 2 naming
-        // the exact command.
         let engine = Arc::new(RecordingEngine::new(vec![
             comp(
                 "Editing the module.",
@@ -3030,15 +3208,31 @@ mod tests {
                 None,
             ),
             comp(
-                "Ran something unrelated.",
-                vec![tc("b1", "bash", r#"{"command":"echo hi"}"#)],
+                "Ran something unrelated and stopped.",
+                vec![
+                    tc("b1", "bash", r#"{"command":"echo hi"}"#),
+                    tc("f1", FINISH_TOOL_NAME, r#"{"summary":"Done."}"#),
+                ],
                 None,
             ),
-            comp("Applied the change.", Vec::new(), None),
+            comp(
+                "Verified and stopping.",
+                vec![
+                    tc("b2", "bash", r#"{"command":"cargo test --lib"}"#),
+                    tc(
+                        "f2",
+                        FINISH_TOOL_NAME,
+                        r#"{"summary":"Verified and done."}"#,
+                    ),
+                ],
+                None,
+            ),
         ]));
         let engine_handle: Arc<dyn ChatEngine> = engine.clone();
         let executor = MockExecutor {
-            results: tokio::sync::Mutex::new(vec!["ok".to_string(), "hi".to_string()].into()),
+            results: tokio::sync::Mutex::new(
+                vec!["ok".to_string(), "hi".to_string(), "test ok".to_string()].into(),
+            ),
         };
 
         let mut options = SessionOptions::with_state(state.clone());
@@ -3050,23 +3244,41 @@ mod tests {
             &logger,
             "sys",
             "work",
-            &[tool_schema("edit_file"), tool_schema("bash")],
+            &[
+                tool_schema("edit_file"),
+                tool_schema("bash"),
+                tool_schema(FINISH_TOOL_NAME),
+            ],
             Some(&options),
         )
         .await
         .unwrap();
         assert_eq!(res.status, "completed");
+        assert_eq!(
+            res.turns, 3,
+            "edit, refused unrelated-bash finish, verified finish"
+        );
 
         let events = logger.read_all();
-        let advisory_count = events
-            .iter()
-            .filter(|e| e["type"] == "verification_advisory")
-            .count();
         assert_eq!(
-            advisory_count, 1,
+            events
+                .iter()
+                .filter(|e| e["type"] == "verification_advisory")
+                .count(),
+            1,
             "an unrelated bash call must NOT disarm the latch: {events:?}"
         );
-        // The injected nudge names the exact required command.
+        let deferred: Vec<_> = events
+            .iter()
+            .filter(|e| e["type"] == "finish_deferred")
+            .collect();
+        assert_eq!(
+            deferred.len(),
+            1,
+            "the unrelated-bash finish must be deferred exactly once: {events:?}"
+        );
+        assert_eq!(deferred[0]["reason"], "unverified_code_edit");
+
         let calls = engine.calls.lock().await;
         let nudge = calls
             .iter()
@@ -3077,6 +3289,14 @@ mod tests {
             nudge.content.contains("cargo test --lib"),
             "the nudge must name the exact test_command: {}",
             nudge.content
+        );
+        assert!(
+            calls[2]
+                .messages
+                .iter()
+                .any(|m| m.content.contains("Finish deferred")),
+            "the retry turn must carry the finish deferral: {:?}",
+            calls[2]
         );
 
         let _ = std::fs::remove_dir_all(state.root());
@@ -3140,6 +3360,275 @@ mod tests {
             "the edit-turn nudge fires once; running the exact test_command \
              must not re-arm it: {events:?}"
         );
+
+        let _ = std::fs::remove_dir_all(state.root());
+    }
+
+    // (A4) With `test_command` configured, a plain-text completion is also a
+    // finish attempt: an unverified edit refuses to land until the exact
+    // verification command succeeds. An unrelated bash call in the edit turn
+    // does not suppress the advisory.
+    #[tokio::test]
+    async fn plain_text_final_cannot_bypass_required_verification() {
+        let (state, _guard) = tmp_state();
+        let logger = EventLogger::new(&state, "sess_tc_plain");
+        let engine = Arc::new(RecordingEngine::new(vec![
+            comp(
+                "Editing and running something unrelated.",
+                vec![
+                    tc(
+                        "e1",
+                        "edit_file",
+                        r#"{"path":"src/lib.rs","content":"fn x(){}"}"#,
+                    ),
+                    tc("b1", "bash", r#"{"command":"echo hi"}"#),
+                ],
+                None,
+            ),
+            comp("Done without verification.", Vec::new(), None),
+            comp(
+                "Verifying.",
+                vec![tc("b2", "bash", r#"{"command":"cargo test --lib"}"#)],
+                None,
+            ),
+            comp("Verified and done.", Vec::new(), None),
+        ]));
+        let engine_handle: Arc<dyn ChatEngine> = engine.clone();
+        let executor = MockExecutor {
+            results: tokio::sync::Mutex::new(
+                vec!["ok".to_string(), "hi".to_string(), "test ok".to_string()].into(),
+            ),
+        };
+
+        let mut options = SessionOptions::with_state(state.clone());
+        options.test_command = Some("cargo test --lib".to_string());
+
+        let res = run_session(
+            &engine_handle,
+            &executor,
+            &logger,
+            "sys",
+            "work",
+            &[tool_schema("edit_file"), tool_schema("bash")],
+            Some(&options),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.status, "completed");
+        assert_eq!(res.turns, 4);
+        assert_eq!(res.final_text, "Verified and done.");
+
+        let events = logger.read_all();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e["type"] == "verification_advisory")
+                .count(),
+            1,
+            "unrelated bash on the edit turn must not suppress the advisory: {events:?}"
+        );
+        let plain_defer = events
+            .iter()
+            .find(|e| e["type"] == "finish_deferred" && e["mode"] == "plain_text")
+            .expect("plain-text finish must be deferred");
+        assert_eq!(plain_defer["reason"], "unverified_code_edit");
+
+        let _ = std::fs::remove_dir_all(state.root());
+    }
+
+    // (A5) The verification latch is durable: an unverified edit from an
+    // earlier run (which ended on an engine error) still blocks finish in a
+    // resumed run of the same session until test_command succeeds there.
+    #[tokio::test]
+    async fn verification_latch_persists_across_resumed_runs() {
+        let (state, _guard) = tmp_state();
+        let logger = EventLogger::new(&state, "sess_tc_resume");
+
+        let engine1 = Arc::new(RecordingEngine::new(vec![comp(
+            "Editing then failing.",
+            vec![tc(
+                "e1",
+                "edit_file",
+                r#"{"path":"src/lib.rs","content":"fn x(){}"}"#,
+            )],
+            None,
+        )]));
+        let engine1_handle: Arc<dyn ChatEngine> = engine1.clone();
+        let executor1 = MockExecutor {
+            results: tokio::sync::Mutex::new(vec!["ok".to_string()].into()),
+        };
+        let mut options = SessionOptions::with_state(state.clone());
+        options.test_command = Some("cargo test --lib".to_string());
+
+        let first = run_session(
+            &engine1_handle,
+            &executor1,
+            &logger,
+            "sys",
+            "work",
+            &[tool_schema("edit_file"), tool_schema("bash")],
+            Some(&options),
+        )
+        .await;
+        assert!(first.is_err(), "first run ends on engine error");
+        assert!(
+            state
+                .sessions()
+                .join("sess_tc_resume")
+                .join("verification_state.json")
+                .is_file(),
+            "verification latch must persist to session state"
+        );
+
+        let engine2 = Arc::new(RecordingEngine::new(vec![
+            comp(
+                "Trying to finish on resume.",
+                vec![tc(
+                    "f1",
+                    FINISH_TOOL_NAME,
+                    r#"{"summary":"Resumed without verification."}"#,
+                )],
+                None,
+            ),
+            comp(
+                "Verified on resume.",
+                vec![
+                    tc("b1", "bash", r#"{"command":"cargo test --lib"}"#),
+                    tc(
+                        "f2",
+                        FINISH_TOOL_NAME,
+                        r#"{"summary":"Verified on resume."}"#,
+                    ),
+                ],
+                None,
+            ),
+        ]));
+        let engine2_handle: Arc<dyn ChatEngine> = engine2.clone();
+        let executor2 = MockExecutor {
+            results: tokio::sync::Mutex::new(vec!["test ok".to_string()].into()),
+        };
+
+        let res = run_session(
+            &engine2_handle,
+            &executor2,
+            &logger,
+            "sys",
+            "continue",
+            &[
+                tool_schema("edit_file"),
+                tool_schema("bash"),
+                tool_schema(FINISH_TOOL_NAME),
+            ],
+            Some(&options),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.status, "completed");
+        assert_eq!(res.turns, 2, "deferred finish, then verified finish");
+
+        let events = logger.read_all();
+        let deferred: Vec<_> = events
+            .iter()
+            .filter(|e| e["type"] == "finish_deferred")
+            .collect();
+        assert_eq!(
+            deferred.len(),
+            1,
+            "resumed run must inherit the pending verification latch: {events:?}"
+        );
+        assert_eq!(deferred[0]["reason"], "unverified_code_edit");
+
+        let _ = std::fs::remove_dir_all(state.root());
+    }
+
+    // (A6) A failed run of the configured test_command is never silently
+    // finishable: the finish is refused until a later run succeeds.
+    #[tokio::test]
+    async fn failed_test_command_blocks_finish_until_success() {
+        let (state, _guard) = tmp_state();
+        let logger = EventLogger::new(&state, "sess_tc_fail");
+        let engine = Arc::new(RecordingEngine::new(vec![
+            comp(
+                "Editing the module.",
+                vec![tc(
+                    "e1",
+                    "edit_file",
+                    r#"{"path":"src/lib.rs","content":"fn x(){}"}"#,
+                )],
+                None,
+            ),
+            comp(
+                "Running tests.",
+                vec![tc("b1", "bash", r#"{"command":"cargo test --lib"}"#)],
+                None,
+            ),
+            comp(
+                "Finishing despite failure.",
+                vec![tc(
+                    "f1",
+                    FINISH_TOOL_NAME,
+                    r#"{"summary":"Ignored failure."}"#,
+                )],
+                None,
+            ),
+            comp(
+                "Fixing and re-verifying.",
+                vec![
+                    tc("b2", "bash", r#"{"command":"cargo test --lib"}"#),
+                    tc("f2", FINISH_TOOL_NAME, r#"{"summary":"Tests pass."}"#),
+                ],
+                None,
+            ),
+        ]));
+        let engine_handle: Arc<dyn ChatEngine> = engine.clone();
+        let executor = MockExecutor {
+            results: tokio::sync::Mutex::new(
+                vec![
+                    "ok".to_string(),
+                    "Error: test failed".to_string(),
+                    "test ok".to_string(),
+                ]
+                .into(),
+            ),
+        };
+        let mut options = SessionOptions::with_state(state.clone());
+        options.test_command = Some("cargo test --lib".to_string());
+
+        let res = run_session(
+            &engine_handle,
+            &executor,
+            &logger,
+            "sys",
+            "work",
+            &[
+                tool_schema("edit_file"),
+                tool_schema("bash"),
+                tool_schema(FINISH_TOOL_NAME),
+            ],
+            Some(&options),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.status, "completed");
+        assert_eq!(res.turns, 4);
+
+        let events = logger.read_all();
+        let deferred: Vec<_> = events
+            .iter()
+            .filter(|e| e["type"] == "finish_deferred")
+            .collect();
+        assert_eq!(
+            deferred.len(),
+            1,
+            "failed verification must defer finish: {events:?}"
+        );
+        assert_eq!(deferred[0]["reason"], "failed_verification");
+        let results: Vec<bool> = events
+            .iter()
+            .filter(|e| e["type"] == "verification_result")
+            .map(|e| e["ok"].as_bool().unwrap())
+            .collect();
+        assert_eq!(results, vec![false, true]);
 
         let _ = std::fs::remove_dir_all(state.root());
     }

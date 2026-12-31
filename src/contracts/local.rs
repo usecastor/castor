@@ -260,17 +260,20 @@ times in a row. Change your approach or synthesize your findings. If the \
 loop persists after this advisory, the session is flagged LoopDetected and \
 terminates.";
 
-/// The one-shot verification nudge (fires at most once per session).
+/// The durable verification nudge and finish gate.
 const VERIFICATION_NUDGE_CONTRACT: &str = "\
 Post-mutation verification latch: a successful edit_file/write_file/\
-ast_replace on a source-code extension arms it; only a `bash` invocation \
-containing the dispatch-supplied test_command exactly disarms it (any bash \
-call when no test_command is configured). When the latch is armed at turn \
-end, the worker injects — at most once per session — [System: Code modified \
-without running the required verification command. Run `{cmd}` via `bash` \
-(and confirm clean output) before concluding.], or the generic form naming \
-no command. An unverified `finish` call is deferred once with the same \
-instruction.";
+ast_replace on a source-code extension arms it; when test_command is \
+configured, only a successful `bash` invocation containing that exact \
+command disarms it (an unrelated bash call never does, and a failed run \
+keeps it armed with a recorded failure); the latch persists in \
+`sessions/<id>/verification_state.json` across resumed runs. When armed at \
+turn end, the worker injects [System: Code modified without running the \
+required verification command. Run `{cmd}` via `bash` (and confirm clean \
+output) before concluding.] once per session (or the generic form when no \
+test_command is configured). With test_command configured, any unverified \
+or failed-verification `finish` call or plain-text completion is refused \
+until the exact command succeeds after the latest code edit.";
 
 /// Watchdog retry contract: zero-invalidation single retry on stall.
 const WATCHDOG_RETRY_CONTRACT: &str = "\

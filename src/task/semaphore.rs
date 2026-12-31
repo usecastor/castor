@@ -846,6 +846,7 @@ mod tests {
         let holder = gate.acquire("holder").await.unwrap();
         // Create the waiting task's record as `queued`.
         let rec = crate::task::registry::TaskRecord {
+            serving_context: None,
             id: "waiter".into(),
             status: crate::task::registry::TaskStatus::Queued,
             reason: None,

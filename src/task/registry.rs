@@ -194,6 +194,11 @@ pub struct TaskRecord {
     /// session-ledger recomputation (see `mcp::receipt::render_task_output`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receipt: Option<TaskReceipt>,
+    /// Once-per-session engine-serving context captured from the first
+    /// `session_start` (profile, launch command, base URL, model, build
+    /// identity, calibration, Castor build). Visible through status/wait.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serving_context: Option<serde_json::Value>,
 }
 
 /// Errors from registry operations.
@@ -484,6 +489,7 @@ impl TaskRegistry {
         }
 
         let rec = TaskRecord {
+            serving_context: None,
             id: id.clone(),
             status: TaskStatus::Queued,
             reason: None,
@@ -657,6 +663,7 @@ impl TaskRegistry {
             id = generate_task_id(&session_id_str, &prompt_str);
         }
         let rec = TaskRecord {
+            serving_context: None,
             id: id.clone(),
             status: TaskStatus::Queued,
             reason: None,
@@ -1619,6 +1626,7 @@ mod tests {
             &state,
             &id,
             &TaskRecord {
+                serving_context: None,
                 id: id.clone(),
                 status: TaskStatus::Queued,
                 reason: None,
@@ -1670,6 +1678,7 @@ mod tests {
             &state,
             &id,
             &TaskRecord {
+                serving_context: None,
                 id: id.clone(),
                 status: TaskStatus::Queued,
                 reason: None,
@@ -1726,6 +1735,7 @@ mod tests {
             &state,
             &id,
             &TaskRecord {
+                serving_context: None,
                 id: id.clone(),
                 status: TaskStatus::Queued,
                 reason: None,
@@ -1787,6 +1797,7 @@ mod tests {
             &state,
             &a,
             &TaskRecord {
+                serving_context: None,
                 id: a.clone(),
                 status: TaskStatus::Executing,
                 reason: None,
@@ -1815,6 +1826,7 @@ mod tests {
             &state,
             &b,
             &TaskRecord {
+                serving_context: None,
                 id: b.clone(),
                 status: TaskStatus::Queued,
                 reason: None,
@@ -1843,6 +1855,7 @@ mod tests {
             &state,
             &c,
             &TaskRecord {
+                serving_context: None,
                 id: c.clone(),
                 status: TaskStatus::Queued,
                 reason: None,
@@ -1871,6 +1884,7 @@ mod tests {
             &state,
             &d,
             &TaskRecord {
+                serving_context: None,
                 id: d.clone(),
                 status: TaskStatus::Executing,
                 reason: None,
@@ -1899,6 +1913,7 @@ mod tests {
             &state,
             &e,
             &TaskRecord {
+                serving_context: None,
                 id: e.clone(),
                 status: TaskStatus::Completed,
                 reason: None,
@@ -1993,6 +2008,7 @@ mod tests {
             &state,
             &task_id,
             &TaskRecord {
+                serving_context: None,
                 id: task_id.clone(),
                 status: TaskStatus::Executing,
                 reason: None,
@@ -2029,6 +2045,7 @@ mod tests {
             &state,
             &task_id,
             &TaskRecord {
+                serving_context: None,
                 id: task_id.clone(),
                 status: TaskStatus::Executing,
                 reason: None,

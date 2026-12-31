@@ -710,6 +710,7 @@ pub async fn run_job(spec: &JobSpec, baseline: &receipt::Baseline) -> Result<Str
     // unpinned and always adopt the profile's effective context window, which
     // caps a configured `max_context` at the engine-reported ceiling.
     let mut effective_config = config.clone();
+    let mut discovered_profile: Option<crate::engine::EngineProfile> = None;
     if let Ok(profile) = lc.profile().await {
         if effective_config.model.is_none() {
             effective_config.model = Some(profile.model_id.clone());
@@ -717,6 +718,7 @@ pub async fn run_job(spec: &JobSpec, baseline: &receipt::Baseline) -> Result<Str
         if let Some(max_context) = profile.max_context {
             effective_config.max_context = Some(max_context);
         }
+        discovered_profile = Some(profile);
     }
 
     let engine: Arc<dyn ChatEngine> = match EngineClient::from_config(&effective_config) {
@@ -741,6 +743,7 @@ pub async fn run_job(spec: &JobSpec, baseline: &receipt::Baseline) -> Result<Str
         &effective_config,
         &engine,
         Some(boot),
+        discovered_profile,
         baseline,
         acquired,
     )
@@ -836,6 +839,7 @@ pub async fn run_job_with_engine(
         config,
         engine,
         boot,
+        None,
         baseline,
         acquired,
     )
@@ -855,12 +859,14 @@ fn dgi_calibration_failure_fails_closed(
 
 /// Core runner with the slot already acquired. Steps: DGI, prompt build,
 /// Executing stamp, executor, session.
+#[allow(clippy::too_many_arguments)] // each argument is a distinct worker dependency
 pub async fn run_job_with_engine_core(
     spec: &JobSpec,
     state: &StateDir,
     config: &Config,
     engine: &Arc<dyn ChatEngine>,
     boot: Option<BootTimings>,
+    engine_profile: Option<crate::engine::EngineProfile>,
     baseline: &receipt::Baseline,
     acquired: AcquiredSlot,
 ) -> Result<String, String> {
@@ -1355,19 +1361,45 @@ pub async fn run_job_with_engine_core(
         session_start["role"] = json!(role);
         session_start["depth"] = json!(rec.depth);
     }
-    // Engine provenance is stamped exactly once per session: only when the
-    // ledger has no `engine_provenance` key yet, so warm dispatches to the
-    // same session never re-record (and never overwrite) the first record.
-    let ledger_has_provenance = logger
+    // Engine-serving context is stamped exactly once per session: only when
+    // the ledger has no `engine_provenance` key yet, so warm dispatches to
+    // the same session never re-record (and never overwrite) the first
+    // record. The same first record is mirrored onto the task record so
+    // status/wait readers see the exact serving context.
+    let existing_provenance = logger
         .read_all()
-        .iter()
-        .any(|e| e.get("engine_provenance").is_some());
+        .into_iter()
+        .find_map(|e| e.get("engine_provenance").cloned())
+        .filter(|v| !v.is_null());
+    let ledger_has_provenance = existing_provenance.is_some();
+    let serving_context = match existing_provenance {
+        Some(recorded) => recorded,
+        None => {
+            let calibration_identity = dgi_calibration
+                .as_ref()
+                .map(|c| c.identity_json());
+            let provenance = runner::provenance::engine_provenance_from_config_with(
+                config,
+                engine_profile.as_ref(),
+                effective_effort.as_deref(),
+                calibration_identity.as_ref(),
+                dgi_calibration.as_ref().map(|c| c.margin),
+            );
+            serde_json::to_value(&provenance).unwrap_or(serde_json::Value::Null)
+        }
+    };
     if !ledger_has_provenance {
-        let provenance = runner::provenance::engine_provenance_from_config(config);
-        session_start["engine_provenance"] =
-            serde_json::to_value(&provenance).unwrap_or(serde_json::Value::Null);
+        session_start["engine_provenance"] = serving_context.clone();
     }
     let _ = logger.append(session_start);
+    let context_for_record = serving_context.clone();
+    let _ = registry
+        .update(&spec.task_id, |r| {
+            if r.serving_context.is_none() {
+                r.serving_context = Some(context_for_record);
+            }
+        })
+        .await;
     if let Some(ref dgi) = dgi_telemetry {
         // Ambiguous outcomes already logged their policy-resolved event above;
         // never relabel them as an ordinary ADMIT/REJECT statistic.
@@ -2301,6 +2333,7 @@ mod tests {
         // renderer identically for both output-present and empty-final cases.
         let (state, dir, _guard) = tmp_state();
         let base = crate::task::registry::TaskRecord {
+            serving_context: None,
             id: "t_salvage_parity".into(),
             status: TaskStatus::CompletedWithSalvage,
             reason: None,
@@ -2803,6 +2836,185 @@ mod tests {
             1,
             "engine_provenance is recorded exactly once per session"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn session_start_serving_context_is_complete_once_and_visible_on_status() {
+        let _lock = state_dir_env_lock().lock().await;
+        let (state, dir, _guard) = tmp_state();
+        let registry = TaskRegistry::new(&state);
+        let task_id = registry
+            .create("serving context", dir.to_str().unwrap(), "sess_ctx_once")
+            .await
+            .unwrap();
+        let spec = JobSpec {
+            task_id: task_id.clone(),
+            prompt: "p".to_string(),
+            cwd: dir.to_string_lossy().to_string(),
+            session_id: "sess_ctx_once".to_string(),
+            reasoning_effort: Some("low".to_string()),
+            extensions: None,
+            skills: None,
+            test_command: None,
+            timeout_ms: None,
+            overrides: Default::default(),
+        };
+        let engine = ScriptedEngine {
+            responses: tokio::sync::Mutex::new(VecDeque::from(vec![finish_completion("ok")])),
+        };
+        let mut config = hermetic_non_dgi_config(&dir);
+        config.active_profile = Some("custom-profile".to_string());
+        config.model = Some("served-alias".to_string());
+        config.max_context = Some(32768);
+        config.max_slots = Some(4);
+        config.launch_command =
+            Some("C:\\engines\\engine.exe --api-key sk-super-secret --ctx 32768".to_string());
+        config.reasoning_effort = "high".to_string();
+
+        run_job_with_engine(
+            &spec,
+            &state,
+            &config,
+            &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>),
+            None,
+            &receipt::Baseline::default(),
+        )
+        .await
+        .unwrap();
+
+        let logger = EventLogger::new(&state, "sess_ctx_once");
+        let events = logger.read_all();
+        let start = events
+            .iter()
+            .find(|e| e["type"] == "session_start")
+            .expect("session_start present");
+        let prov = &start["engine_provenance"];
+        assert_eq!(prov["profile_name"], "custom-profile");
+        assert_eq!(prov["base_url"], config.base_url.clone().unwrap());
+        assert_eq!(prov["model"], "served-alias");
+        assert_eq!(prov["served_model"], "served-alias");
+        assert_eq!(prov["max_context"], 32768);
+        assert_eq!(prov["max_slots"], 4);
+        assert_eq!(
+            prov["max_concurrent_tasks"],
+            config.max_concurrent_tasks as u64
+        );
+        assert_eq!(prov["reasoning_effort"], "low");
+        assert_eq!(prov["castor_version"], crate::CASTOR_VERSION);
+        assert!(prov["castor_binary_sha256_prefix"].is_string());
+        assert_eq!(prov["dgi_enabled"], false);
+        assert!(prov["dgi_calibration"].is_null());
+        assert_eq!(
+            prov["cli_flags"],
+            json!(["--api-key", "[REDACTED]", "--ctx", "32768"])
+        );
+        let ledger_text = serde_json::to_string(&events).unwrap();
+        assert!(
+            !ledger_text.contains("sk-super-secret"),
+            "api key leaked into ledger: {ledger_text}"
+        );
+
+        // Mirrored once onto the task record and its status/wait body.
+        let rec = registry.get(&task_id).await.unwrap();
+        assert_eq!(rec.serving_context.as_ref(), Some(prov));
+        let body = crate::task::wait::task_body(&state, &rec);
+        assert_eq!(&body["serving_context"], prov);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn run_job_records_engine_reported_build_and_model_in_serving_context() {
+        use axum::routing::{get, post};
+        let _lock = state_dir_env_lock().lock().await;
+        let (state, dir, _guard) = tmp_state();
+        let app = axum::Router::new()
+            .route(
+                "/v1/models",
+                get(|| async {
+                    axum::Json(json!({
+                        "object": "list",
+                        "data": [{"id": "engine-reported-model"}]
+                    }))
+                }),
+            )
+            .route(
+                "/version",
+                get(|| async { axum::Json(json!({"version": "1.2.3"})) }),
+            )
+            .route(
+                "/props",
+                get(|| async { axum::Json(json!({"max_slots": 2})) }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(|axum::Json(body): axum::Json<serde_json::Value>| async move {
+                    let stream = body
+                        .get("stream")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    mock_finish_chat_response("ok", stream)
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        std::fs::write(
+            dir.join("config.json"),
+            json!({
+                "base_url": format!("http://{addr}/v1"),
+                "dgi_enabled": false,
+                "active_profile": "audit-profile",
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let registry = TaskRegistry::new(&state);
+        let task_id = registry
+            .create("engine reported", dir.to_str().unwrap(), "sess_engine_reported")
+            .await
+            .unwrap();
+        let spec = JobSpec {
+            task_id: task_id.clone(),
+            prompt: "p".to_string(),
+            cwd: dir.to_string_lossy().to_string(),
+            session_id: "sess_engine_reported".to_string(),
+            reasoning_effort: None,
+            extensions: None,
+            skills: None,
+            test_command: None,
+            timeout_ms: None,
+            overrides: Default::default(),
+        };
+        let prev = std::env::var("CASTOR_STATE_DIR").ok();
+        // SAFETY: held under `state_dir_env_lock`; no concurrent env access.
+        unsafe { std::env::set_var("CASTOR_STATE_DIR", &dir) };
+        let result = run_job(&spec, &receipt::Baseline::default()).await;
+        match prev {
+            Some(v) => unsafe { std::env::set_var("CASTOR_STATE_DIR", v) },
+            None => unsafe { std::env::remove_var("CASTOR_STATE_DIR") },
+        }
+        assert_eq!(result.unwrap(), "ok");
+
+        let logger = EventLogger::new(&state, "sess_engine_reported");
+        let events = logger.read_all();
+        let prov = &events
+            .iter()
+            .find(|e| e["type"] == "session_start")
+            .expect("session_start present")["engine_provenance"];
+        assert_eq!(prov["profile_name"], "audit-profile");
+        assert_eq!(prov["engine_reported_model"], "engine-reported-model");
+        assert_eq!(prov["served_model"], "engine-reported-model");
+        assert_eq!(prov["engine_version"], "1.2.3");
+        assert_eq!(prov["max_slots"], 2);
+
+        let rec = registry.get(&task_id).await.unwrap();
+        assert_eq!(rec.serving_context.as_ref(), Some(prov));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
