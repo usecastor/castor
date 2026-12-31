@@ -282,7 +282,12 @@ pub async fn acquire_slot(
             .update(&spec.task_id, |r| r.queue_reason = Some(reason.to_string()))
             .await;
     }
-    let gate = TaskGate::new(state, cwnd);
+    // Live-AIMD gate: `cwnd` is only the admission snapshot for the
+    // queue-reason stamp above. The gate re-reads the persisted `cwnd`
+    // on each wait, so a `set_concurrency` raise wakes this worker and
+    // admits it on a newly opened slot instead of leaving it queued
+    // until a holder releases slot 0.
+    let gate = TaskGate::new_live_aimd(state, cwnd);
     let slot_start = std::time::Instant::now();
     let guard = match gate.acquire(&spec.task_id).await {
         Ok(guard) => guard,
@@ -594,25 +599,72 @@ fn final_event(task_id: &str, status: &str, reason: &str) -> serde_json::Value {
     crate::runner::events::final_event(task_id, status, reason)
 }
 
+/// Whether `logger`'s ledger already carries a `final` event for `task_id`
+/// (e.g. the MCP cancel handler's tombstone, appended before the worker
+/// observed the terminal record). Full scan of the whole ledger, not just
+/// the last event: a `final` buried under a later event (e.g. a reused
+/// session's `session_start`) still counts. Shared with
+/// `crate::mcp::append_cancelled_tombstone` so every caller agrees on
+/// whether a task already has its one `final`. Callers that would
+/// otherwise append a second `final` for the same task must check this
+/// first: a terminal ledger must carry exactly one `final` per task.
+pub(crate) fn ledger_has_final_for_task(logger: &EventLogger, task_id: &str) -> bool {
+    logger
+        .read_all()
+        .into_iter()
+        .any(|e| {
+            e.get("type").and_then(|t| t.as_str()) == Some("final")
+                && e.get("taskId").and_then(|t| t.as_str()) == Some(task_id)
+        })
+}
+
 /// Transition a non-terminal task to `failed` and append a `taskId`-bearing
-/// `final` event recording the resulting status. When the record is already
-/// terminal (for example cancelled while queued), the terminal status is
-/// preserved and reported verbatim.
+/// `final` event recording the resulting status. The `final` event is
+/// appended only when the transition succeeds: when the record is already
+/// terminal (for example cancelled while queued, or a racing failure path
+/// already failed it), the terminal status and reason are preserved and no
+/// duplicate `final` event is appended. Other transition errors (not
+/// found / io) likewise append nothing.
 pub(crate) async fn fail_task_with_final_event(
     registry: &TaskRegistry,
     logger: &EventLogger,
     task_id: &str,
     reason: &str,
 ) {
-    let status = match registry
+    let Ok(rec) = registry
         .transition(task_id, TaskStatus::Failed, Some(reason.to_string()))
         .await
-    {
-        Ok(rec) => rec.status,
-        Err(crate::task::registry::RegistryError::AlreadyTerminal { status, .. }) => status,
-        Err(_) => TaskStatus::Failed,
+    else {
+        return;
     };
-    let _ = logger.append(final_event(task_id, &status.to_string(), reason));
+    let _ = logger.append(final_event(task_id, &rec.status.to_string(), reason));
+}
+
+/// Close the ledger of an already-terminal task with exactly one `final`
+/// when none exists yet. `fail_task_with_final_event` deliberately emits
+/// nothing when the transition fails because the record is already
+/// terminal (its own unit test pins that), which would leave a
+/// queued-then-cancelled task with 0 finals when the tombstone step
+/// never ran. This helper only fills that gap: it appends one `final`
+/// carrying the record's preserved terminal status, and only when the
+/// full-scan ledger check finds no `final` for the task. Non-terminal
+/// or missing records are left to `fail_task_with_final_event`.
+async fn ensure_terminal_final_if_missing(
+    registry: &TaskRegistry,
+    logger: &EventLogger,
+    task_id: &str,
+    reason: &str,
+) {
+    if ledger_has_final_for_task(logger, task_id) {
+        return;
+    }
+    let Some(rec) = registry.get(task_id).await else {
+        return;
+    };
+    if !rec.status.is_terminal() {
+        return;
+    }
+    let _ = logger.append(final_event(task_id, &rec.status.to_string(), reason));
 }
 
 /// Best-effort refresh of `<state>/telemetry/stats.json` after a terminal
@@ -777,6 +829,7 @@ pub async fn run_job(spec: &JobSpec, baseline: &receipt::Baseline) -> Result<Str
         Ok(acquired) => acquired,
         Err(e) => {
             fail_task_with_final_event(&registry, &boot_logger, &spec.task_id, &e).await;
+            ensure_terminal_final_if_missing(&registry, &boot_logger, &spec.task_id, &e).await;
             refresh_telemetry_stats(&state).await;
             return Err(e);
         }
@@ -812,15 +865,18 @@ pub async fn run_job(spec: &JobSpec, baseline: &receipt::Baseline) -> Result<Str
                     ));
                     let err_msg =
                         format!("Engine auto-boot failed: {e}; wedge heal failed: {heal_err}");
-                    let _ = boot_logger.append(json!({
-                        "type": "final",
-                        "taskId": spec.task_id,
-                        "status": "failed",
-                        "reason": err_msg,
-                    }));
-                    let _ = registry
+                    if registry
                         .transition(&spec.task_id, TaskStatus::Failed, Some(err_msg.clone()))
-                        .await;
+                        .await
+                        .is_ok()
+                    {
+                        let _ = boot_logger.append(json!({
+                            "type": "final",
+                            "taskId": spec.task_id,
+                            "status": "failed",
+                            "reason": err_msg,
+                        }));
+                    }
                     refresh_telemetry_stats(&state).await;
                     return Err(err_msg);
                 }
@@ -829,15 +885,18 @@ pub async fn run_job(spec: &JobSpec, baseline: &receipt::Baseline) -> Result<Str
             boot.recompute_total();
             let _ = boot_logger.append(dispatch_boot_event(&boot, &spec.session_id, &spec.task_id));
             let err_msg = format!("Engine auto-boot failed: {e}");
-            let _ = boot_logger.append(json!({
-                "type": "final",
-                "taskId": spec.task_id,
-                "status": "failed",
-                "reason": err_msg,
-            }));
-            let _ = registry
+            if registry
                 .transition(&spec.task_id, TaskStatus::Failed, Some(err_msg.clone()))
-                .await;
+                .await
+                .is_ok()
+            {
+                let _ = boot_logger.append(json!({
+                    "type": "final",
+                    "taskId": spec.task_id,
+                    "status": "failed",
+                    "reason": err_msg,
+                }));
+            }
             refresh_telemetry_stats(&state).await;
             return Err(err_msg);
         }
@@ -864,15 +923,18 @@ pub async fn run_job(spec: &JobSpec, baseline: &receipt::Baseline) -> Result<Str
         Ok(eng) => Arc::new(eng),
         Err(e) => {
             let err_msg = e.to_string();
-            let _ = boot_logger.append(json!({
-                "type": "final",
-                "taskId": spec.task_id,
-                "status": "failed",
-                "reason": err_msg,
-            }));
-            let _ = registry
+            if registry
                 .transition(&spec.task_id, TaskStatus::Failed, Some(err_msg.clone()))
-                .await;
+                .await
+                .is_ok()
+            {
+                let _ = boot_logger.append(json!({
+                    "type": "final",
+                    "taskId": spec.task_id,
+                    "status": "failed",
+                    "reason": err_msg,
+                }));
+            }
             refresh_telemetry_stats(&state).await;
             return Err(err_msg);
         }
@@ -969,6 +1031,7 @@ pub async fn run_job_with_engine(
             let registry = TaskRegistry::new(state);
             let logger = EventLogger::new(state, &spec.session_id);
             fail_task_with_final_event(&registry, &logger, &spec.task_id, &e).await;
+            ensure_terminal_final_if_missing(&registry, &logger, &spec.task_id, &e).await;
             refresh_telemetry_stats(state).await;
             terminal_guard.write();
             return Err(e);
@@ -1026,15 +1089,18 @@ pub async fn run_job_with_engine_core(
     ) {
         let err_msg = format!("Error: {lint_err}");
         let logger = EventLogger::new(state, &spec.session_id);
-        let _ = logger.append(json!({
-            "type": "final",
-            "taskId": spec.task_id,
-            "status": "failed",
-            "reason": err_msg,
-        }));
-        let _ = registry
+        if registry
             .transition(&spec.task_id, TaskStatus::Failed, Some(err_msg.clone()))
-            .await;
+            .await
+            .is_ok()
+        {
+            let _ = logger.append(json!({
+                "type": "final",
+                "taskId": spec.task_id,
+                "status": "failed",
+                "reason": err_msg,
+            }));
+        }
         terminal_guard.write();
         refresh_telemetry_stats(state).await;
         return Err(err_msg);
@@ -1096,20 +1162,23 @@ pub async fn run_job_with_engine_core(
                     "error": err_msg,
                 }));
                 if strict {
-                    let _ = logger.append(json!({
-                        "type": "final",
-                        "taskId": spec.task_id,
-                        "status": "failed",
-                        "reason": err_msg,
-                    }));
                     tracing::warn!(
                         session_id = %spec.session_id,
                         "[dgi] no serving model available; rejecting dispatch \
                          (dgi_require_calibration=true)"
                     );
-                    let _ = registry
+                    if registry
                         .transition(&spec.task_id, TaskStatus::Failed, Some(err_msg.clone()))
-                        .await;
+                        .await
+                        .is_ok()
+                    {
+                        let _ = logger.append(json!({
+                            "type": "final",
+                            "taskId": spec.task_id,
+                            "status": "failed",
+                            "reason": err_msg,
+                        }));
+                    }
                     terminal_guard.write();
                     refresh_telemetry_stats(state).await;
                     return Err(err_msg);
@@ -1194,19 +1263,22 @@ pub async fn run_job_with_engine_core(
                                         "calibration": calibration.identity_json(),
                                         "error": err,
                                     }));
-                                    let _ = logger.append(json!({
-                                        "type": "final",
-                                        "taskId": spec.task_id,
-                                        "status": "failed",
-                                        "reason": err_msg,
-                                    }));
-                                    let _ = registry
+                                    if registry
                                         .transition(
                                             &spec.task_id,
                                             TaskStatus::Failed,
                                             Some(err_msg.clone()),
                                         )
-                                        .await;
+                                        .await
+                                        .is_ok()
+                                    {
+                                        let _ = logger.append(json!({
+                                            "type": "final",
+                                            "taskId": spec.task_id,
+                                            "status": "failed",
+                                            "reason": err_msg,
+                                        }));
+                                    }
                                     terminal_guard.write();
                                     refresh_telemetry_stats(state).await;
                                     return Err(err_msg);
@@ -1243,19 +1315,22 @@ pub async fn run_job_with_engine_core(
                                 "[dgi] calibration error; rejecting dispatch \
                                  (strict={strict}, missing_record={missing_record})"
                             );
-                            let _ = logger.append(json!({
-                                "type": "final",
-                                "taskId": spec.task_id,
-                                "status": "failed",
-                                "reason": err_msg,
-                            }));
-                            let _ = registry
+                            if registry
                                 .transition(
                                     &spec.task_id,
                                     TaskStatus::Failed,
                                     Some(err_msg.clone()),
                                 )
-                                .await;
+                                .await
+                                .is_ok()
+                            {
+                                let _ = logger.append(json!({
+                                    "type": "final",
+                                    "taskId": spec.task_id,
+                                    "status": "failed",
+                                    "reason": err_msg,
+                                }));
+                            }
                             terminal_guard.write();
                             refresh_telemetry_stats(state).await;
                             return Err(err_msg);
@@ -1301,15 +1376,18 @@ pub async fn run_job_with_engine_core(
                     "[dgi] AMBIGUOUS probe outcome; rejecting dispatch \
                      (dgi_require_calibration=true strict fail-closed mode)"
                 );
-                let _ = logger.append(json!({
-                    "type": "final",
-                    "taskId": spec.task_id,
-                    "status": "failed",
-                    "reason": ambiguous_msg,
-                }));
-                let _ = registry
+                if registry
                     .transition(&spec.task_id, TaskStatus::Failed, Some(ambiguous_msg.clone()))
-                    .await;
+                    .await
+                    .is_ok()
+                {
+                    let _ = logger.append(json!({
+                        "type": "final",
+                        "taskId": spec.task_id,
+                        "status": "failed",
+                        "reason": ambiguous_msg,
+                    }));
+                }
                 terminal_guard.write();
                 refresh_telemetry_stats(state).await;
                 return Err(ambiguous_msg);
@@ -1343,19 +1421,22 @@ pub async fn run_job_with_engine_core(
                 "source": dgi.source,
                 "calibration": dgi_calibration.as_ref().map(|c| c.identity_json()),
             }));
-            let _ = logger.append(json!({
-                "type": "final",
-                "taskId": spec.task_id,
-                "status": "rejected_decomposition",
-                "reason": reject_msg,
-            }));
-            let _ = registry
+            if registry
                 .transition(
                     &spec.task_id,
                     TaskStatus::RejectedDecomposition,
                     Some(reject_msg.clone()),
                 )
-                .await;
+                .await
+                .is_ok()
+            {
+                let _ = logger.append(json!({
+                    "type": "final",
+                    "taskId": spec.task_id,
+                    "status": "rejected_decomposition",
+                    "reason": reject_msg,
+                }));
+            }
             terminal_guard.write();
             refresh_telemetry_stats(state).await;
             return Err(reject_msg);
@@ -1469,15 +1550,16 @@ pub async fn run_job_with_engine_core(
     let _ = logger.append(dispatch_boot_event(&boot, &spec.session_id, &spec.task_id));
 
     // 4. Transition status to Executing and stamp worker PID — but never
-    //    resurrect a cancelled task: a cancel that lands while this worker
-    //    waits for its slot (or during boot) must stay terminal. If the
-    //    on-disk record is already `cancelled`, release the slot just
-    //    claimed and exit without touching the record.
+    //    resurrect a terminal task: a terminal state that lands while this
+    //    worker waits for its slot (or during boot) must stay terminal,
+    //    whether it is `cancelled`, `failed`, `completed`, or any other
+    //    terminal status. If the on-disk record is already terminal,
+    //    release the slot just claimed and exit without touching it.
     {
         let now = now_epoch_ms();
-        let cancelled = registry
+        let terminal = registry
             .update(&spec.task_id, |r| {
-                if r.status != TaskStatus::Cancelled {
+                if !r.status.is_terminal() {
                     r.status = TaskStatus::Executing;
                     r.pid = Some(std::process::id());
                     r.pid_scope = Some(crate::platform::host_scope().to_string());
@@ -1487,16 +1569,34 @@ pub async fn run_job_with_engine_core(
                 }
             })
             .await
-            .map(|r| r.status == TaskStatus::Cancelled)
-            .unwrap_or(false);
-        if cancelled {
-            let reason = "Task was cancelled before the worker started.";
-            let _ = logger.append(final_event(&spec.task_id, "cancelled", reason));
+            .ok()
+            .filter(|r| r.status.is_terminal());
+        if let Some(rec) = terminal {
+            let reason = if rec.status == TaskStatus::Cancelled {
+                "Task was cancelled before the worker started.".to_string()
+            } else {
+                rec.reason.clone().unwrap_or_else(|| {
+                    format!(
+                        "Task reached terminal state '{}' before the worker started.",
+                        rec.status
+                    )
+                })
+            };
+            // The terminal handler may already have persisted a `final`
+            // for this task; never duplicate it, but close the ledger
+            // with exactly one `final` if none exists yet.
+            if !ledger_has_final_for_task(&logger, &spec.task_id) {
+                let _ = logger.append(final_event(
+                    &spec.task_id,
+                    &rec.status.to_string(),
+                    &reason,
+                ));
+            }
             terminal_guard.write();
             guard.release();
             let _ = gate.reap_slots();
             refresh_telemetry_stats(state).await;
-            return Err(reason.to_string());
+            return Err(reason);
         }
     }
 
@@ -1534,14 +1634,22 @@ pub async fn run_job_with_engine_core(
     // the same session never re-record (and never overwrite) the first
     // record. The same first record is mirrored onto the task record so
     // status/wait readers see the exact serving context.
+    // Only a non-empty JSON object counts as recorded provenance: a poisoned
+    // `engine_provenance: null`, `{}`, or any non-object entry in the ledger
+    // must not satisfy the once-per-session check, and must not be mirrored
+    // onto the task record. Such an entry is treated as absent so this
+    // dispatch records a real object and repairs the session.
+    // Scan for the first *non-empty object* provenance entry, skipping any
+    // null, empty-object, or non-object entries ahead of it.
+    let is_valid_provenance = |v: &serde_json::Value| v.as_object().is_some_and(|m| !m.is_empty());
     let existing_provenance = logger
         .read_all()
         .into_iter()
-        .find_map(|e| e.get("engine_provenance").cloned())
-        .filter(|v| !v.is_null());
+        .find(|e| e.get("engine_provenance").is_some_and(is_valid_provenance))
+        .and_then(|e| e.get("engine_provenance").cloned());
     let ledger_has_provenance = existing_provenance.is_some();
-    let serving_context = match existing_provenance {
-        Some(recorded) => recorded,
+    let serving_context: Option<serde_json::Value> = match existing_provenance {
+        Some(recorded) => Some(recorded),
         None => {
             let calibration_identity = dgi_calibration
                 .as_ref()
@@ -1553,21 +1661,25 @@ pub async fn run_job_with_engine_core(
                 calibration_identity.as_ref(),
                 dgi_calibration.as_ref().map(|c| c.margin),
             );
-            serde_json::to_value(&provenance).unwrap_or(serde_json::Value::Null)
+            // Never stamp `Null` or `{}` into the ledger or task record.
+            serde_json::to_value(&provenance)
+                .ok()
+                .filter(is_valid_provenance)
         }
     };
-    if !ledger_has_provenance {
-        session_start["engine_provenance"] = serving_context.clone();
+    if !ledger_has_provenance && let Some(ref ctx) = serving_context {
+        session_start["engine_provenance"] = ctx.clone();
     }
     let _ = logger.append(session_start);
-    let context_for_record = serving_context.clone();
-    let _ = registry
-        .update(&spec.task_id, |r| {
-            if r.serving_context.is_none() {
-                r.serving_context = Some(context_for_record);
-            }
-        })
-        .await;
+    if let Some(context_for_record) = serving_context {
+        let _ = registry
+            .update(&spec.task_id, |r| {
+                if r.serving_context.is_none() {
+                    r.serving_context = Some(context_for_record);
+                }
+            })
+            .await;
+    }
     if let Some(ref dgi) = dgi_telemetry {
         // Ambiguous outcomes already logged their policy-resolved event above;
         // never relabel them as an ordinary ADMIT/REJECT statistic.
@@ -1662,19 +1774,21 @@ pub async fn run_job_with_engine_core(
         }
         Err(e) => {
             let err_msg = format!("failed to initialize executor: {e}");
-            // Terminal event guarantee: `session_start` was already logged
-            // above, so append a `final` / `failed` event here too — the
-            // event ledger must never end without a terminal event on an
-            // error exit.
-            let _ = logger.append(json!({
-                "type": "final",
-                "taskId": spec.task_id,
-                "status": "failed",
-                "reason": err_msg.clone(),
-            }));
-            let _ = registry
+            // Terminal event guarantee: only append a `final` / `failed`
+            // event when this transition actually wins (never duplicate an
+            // already-terminal task's final event).
+            if registry
                 .transition(&spec.task_id, TaskStatus::Failed, Some(err_msg.clone()))
-                .await;
+                .await
+                .is_ok()
+            {
+                let _ = logger.append(json!({
+                    "type": "final",
+                    "taskId": spec.task_id,
+                    "status": "failed",
+                    "reason": err_msg.clone(),
+                }));
+            }
             terminal_guard.write();
             // The RAII guard releases the slot on scope exit; sweep any
             // other stale slot this crash may have left behind.
@@ -1747,15 +1861,18 @@ pub async fn run_job_with_engine_core(
                     "Task exceeded the {ms} ms wall-clock timeout; the session was terminated \
                      and the execution slot released."
                 );
-                let _ = logger.append(json!({
-                    "type": "final",
-                    "taskId": spec.task_id,
-                    "status": "failed",
-                    "reason": reason.clone(),
-                }));
-                let _ = registry
+                if registry
                     .transition(&spec.task_id, TaskStatus::Failed, Some(reason.clone()))
-                    .await;
+                    .await
+                    .is_ok()
+                {
+                    let _ = logger.append(json!({
+                        "type": "final",
+                        "taskId": spec.task_id,
+                        "status": "failed",
+                        "reason": reason.clone(),
+                    }));
+                }
                 terminal_guard.write();
                 // Explicit release: the guard would release on scope exit too,
                 // but sweeping now hands the FIFO slot to the next waiter
@@ -1876,23 +1993,24 @@ pub async fn run_job_with_engine_core(
         }
         Err(e) => {
             let err_msg = e.to_string();
-            // Terminal event guarantee: a `run_session` error exit returns
-            // before its own `final` event is written, so append a
-            // `final` / `failed` event here — the event ledger must never end
-            // without a terminal event. Written before `derive_stats` so the
-            // stats rollup sees it.
-            let mut failed_final = final_event(&spec.task_id, "failed", &err_msg);
-            if let Some(ev) = crate::task::verification::derive_verification_evidence(
-                state,
-                &spec.session_id,
-                spec.test_command.as_deref(),
-            ) {
-                ev.insert_into(&mut failed_final);
-            }
-            let _ = logger.append(failed_final);
-            let _ = registry
+            // Terminal event guarantee: transition first and only emit a
+            // `final` / `failed` event when this worker owns the terminal
+            // transition. Written before `derive_stats` so the rollup sees it.
+            if registry
                 .transition(&spec.task_id, TaskStatus::Failed, Some(err_msg.clone()))
-                .await;
+                .await
+                .is_ok()
+            {
+                let mut failed_final = final_event(&spec.task_id, "failed", &err_msg);
+                if let Some(ev) = crate::task::verification::derive_verification_evidence(
+                    state,
+                    &spec.session_id,
+                    spec.test_command.as_deref(),
+                ) {
+                    ev.insert_into(&mut failed_final);
+                }
+                let _ = logger.append(failed_final);
+            }
             terminal_guard.write();
             // The RAII guard releases the slot on scope exit; sweep any
             // other stale slot this worker left behind.
@@ -1977,8 +2095,9 @@ mod tests {
         assert_eq!(final_ev["status"], "failed");
         assert_eq!(final_ev["reason"], "baseline capture failed");
 
-        // An already-terminal task keeps its status, and the final event
-        // records that preserved status for this task id.
+        // An already-terminal task keeps its status and reason, and NO
+        // duplicate `final` event is appended: only a successful transition
+        // in `fail_task_with_final_event` may emit a final.
         let cancelled = registry
             .create(
                 "pre-spawn failure after cancel",
@@ -1997,17 +2116,31 @@ mod tests {
             .unwrap();
         let logger2 = EventLogger::new(&state, "sess_prespawn_cancelled");
         fail_task_with_final_event(&registry, &logger2, &cancelled, "launch stamp failed").await;
+        // A second racing failure must also append nothing.
+        fail_task_with_final_event(&registry, &logger2, &cancelled, "launch stamp failed again")
+            .await;
         let rec2 = registry.get(&cancelled).await.unwrap();
         assert_eq!(rec2.status, TaskStatus::Cancelled);
-        let final_ev2 = logger2
-            .read_all()
-            .into_iter()
-            .rev()
-            .find(|e| e["type"] == "final")
-            .expect("already-terminal task still logs a final event");
-        assert_eq!(final_ev2["taskId"], cancelled);
-        assert_eq!(final_ev2["status"], "cancelled");
-        assert_eq!(final_ev2["reason"], "launch stamp failed");
+        assert_eq!(rec2.reason.as_deref(), Some("Cancelled by request."));
+        assert!(
+            !logger2
+                .read_all()
+                .iter()
+                .any(|e| e["type"] == "final"),
+            "already-terminal task must not get a duplicate final event"
+        );
+        // The first successful transition above emitted exactly one final.
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e["type"] == "final")
+                .count(),
+            1
+        );
+        // Unknown task: no transition, no final event, no panic.
+        let logger3 = EventLogger::new(&state, "sess_missing");
+        fail_task_with_final_event(&registry, &logger3, "task_missing", "boom").await;
+        assert!(logger3.read_all().is_empty());
     }
 
     #[test]
@@ -2850,7 +2983,94 @@ mod tests {
         assert_eq!(rec.status, TaskStatus::Cancelled);
         assert!(rec.ended_at.is_some());
         assert_eq!(rec.reason.as_deref(), Some("Cancelled by request."));
+        // Never emit a duplicate `final` event for an already-cancelled task.
+        let final_event_count = EventLogger::new(&state, "sess_cancel_race")
+            .read_all()
+            .into_iter()
+            .filter(|e| e["type"] == "final")
+            .count();
+        assert!(
+            final_event_count <= 1,
+            "cancelled task must not accumulate duplicate final events: {final_event_count}"
+        );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A model whose calibration record falls below the holdout quality floor
+    /// must bypass the DGI probe without making any HTTP call (proven with a
+    /// bound local TCP listener asserting zero accepted connections).
+    #[tokio::test]
+    async fn below_holdout_quality_floor_bypasses_dgi_without_http_call() {
+        let _lock = state_dir_env_lock().lock().await;
+        let (state, dir, _guard) = tmp_state();
+        let registry = TaskRegistry::new(&state);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        let accept_task = tokio::spawn(async move {
+            while let Ok((_stream, _)) = listener.accept().await {
+                hits_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+
+        let task_id = registry
+            .create("dgi floor bypass", dir.to_str().unwrap(), "sess_dgi_floor")
+            .await
+            .unwrap();
+        let spec = JobSpec {
+            task_id: task_id.clone(),
+            prompt: "dgi floor bypass".to_string(),
+            cwd: dir.to_str().unwrap().to_string(),
+            session_id: "sess_dgi_floor".to_string(),
+            reasoning_effort: None,
+            extensions: None,
+            skills: None,
+            test_command: None,
+            timeout_ms: None,
+            overrides: Default::default(),
+        };
+
+        let mut config = default_test_config(&dir);
+        config.dgi_enabled = true;
+        config.dgi_require_calibration = false;
+        config.dgi_reject_margin = f64::NAN;
+        config.base_url = Some(format!("http://{addr}/v1"));
+        config.model = Some("muse-glimmer-1.5-30b".to_string());
+        config.ports.engine = 0;
+
+        let engine = ScriptedEngine {
+            responses: tokio::sync::Mutex::new(VecDeque::from(vec![finish_completion(
+                "bypassed cleanly",
+            )])),
+        };
+        let out = run_job_with_engine(
+            &spec,
+            &state,
+            &config,
+            &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>),
+            None,
+            &receipt::Baseline::default(),
+        )
+        .await
+        .expect("below-floor model must bypass DGI and complete");
+        assert!(out.contains("bypassed cleanly"), "unexpected output: {out}");
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "below-floor DGI bypass must not make any HTTP call"
+        );
+        let events = EventLogger::new(&state, "sess_dgi_floor").read_all();
+        let dgi_ev = events
+            .iter()
+            .find(|e| e["type"] == "dgi")
+            .expect("dgi bypass event must be recorded");
+        assert_eq!(dgi_ev["verdict"], "CALIBRATION_MISSING");
+        assert_eq!(dgi_ev["policy"], "fail_open");
+
+        accept_task.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3032,9 +3252,15 @@ mod tests {
         assert!(prov.get("base_url").is_some());
         assert!(prov.get("cli_flags").is_some());
 
-        // Warm dispatch to the same session: `session_start` is emitted again
-        // (one per dispatch), but it must NOT carry `engine_provenance` —
-        // the ledger already recorded it on the first dispatch.
+        // Warm dispatch to the same session: a *new* task on the same
+        // session (the first task is `completed` / terminal and must never
+        // be resurrected). `session_start` is emitted again (one per
+        // dispatch), but it must NOT carry `engine_provenance` — the
+        // ledger already recorded it on the first dispatch.
+        spec.task_id = registry
+            .create("second turn", dir.to_str().unwrap(), "sess_prov_once")
+            .await
+            .unwrap();
         spec.prompt = "second turn".to_string();
         let engine = ScriptedEngine {
             responses: tokio::sync::Mutex::new(VecDeque::from(vec![finish_completion("ok")])),
@@ -3066,6 +3292,90 @@ mod tests {
                 .count(),
             1,
             "engine_provenance is recorded exactly once per session"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn session_start_null_provenance_in_ledger_does_not_defeat_once_per_session() {
+        let _lock = state_dir_env_lock().lock().await;
+        let (state, dir, _guard) = tmp_state();
+        let registry = TaskRegistry::new(&state);
+        let task_id = registry
+            .create("provenance null repair", dir.to_str().unwrap(), "sess_prov_null")
+            .await
+            .unwrap();
+        // Poison the ledger with a null provenance entry (the pre-fix bug
+        // emitted exactly this). It must not count as recorded provenance.
+        let logger = EventLogger::new(&state, "sess_prov_null");
+        logger
+            .append(json!({"type": "session_start", "engine_provenance": null}))
+            .unwrap();
+
+        let mut spec = JobSpec {
+            task_id: task_id.clone(),
+            prompt: "p".to_string(),
+            cwd: dir.to_string_lossy().to_string(),
+            session_id: "sess_prov_null".to_string(),
+            reasoning_effort: None,
+            extensions: None,
+            skills: None,
+            test_command: None,
+            timeout_ms: None,
+            overrides: Default::default(),
+        };
+        let run_once = |spec: &JobSpec, state: &StateDir, config: &crate::config::Config| {
+            let spec = spec.clone();
+            let state = state.clone();
+            let config = config.clone();
+            async move {
+                let engine = ScriptedEngine {
+                    responses: tokio::sync::Mutex::new(VecDeque::from(vec![finish_completion("ok")])),
+                };
+                run_job_with_engine(
+                    &spec,
+                    &state,
+                    &config,
+                    &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>),
+                    None,
+                    &receipt::Baseline::default(),
+                )
+                .await
+            }
+        };
+        let config = hermetic_non_dgi_config(&dir);
+        run_once(&spec, &state, &config).await.unwrap();
+        // Warm dispatch: a *new* task on the same session (the first
+        // task is terminal and must never be resurrected); the repaired
+        // object provenance must now suppress re-recording.
+        spec.task_id = registry
+            .create("provenance null repair warm", dir.to_str().unwrap(), "sess_prov_null")
+            .await
+            .unwrap();
+        run_once(&spec, &state, &config).await.unwrap();
+
+        let starts: Vec<_> = logger
+            .read_all()
+            .into_iter()
+            .filter(|e| e["type"] == "session_start")
+            .collect();
+        assert_eq!(starts.len(), 3, "seed + two dispatches: {starts:?}");
+        assert!(starts[1]["engine_provenance"].is_object(), "first dispatch must stamp an object provenance, not null: {starts:?}");
+        assert!(starts[2].get("engine_provenance").is_none(), "warm dispatch must not re-record provenance after repair: {starts:?}");
+        assert_eq!(
+            starts
+                .iter()
+                .filter(|e| e["engine_provenance"].is_object())
+                .count(),
+            1,
+            "exactly one non-null object provenance per session: {starts:?}"
+        );
+        let rec = registry.get(&task_id).await.unwrap();
+        assert!(
+            rec.serving_context.as_ref().is_some_and(|v| v.is_object()),
+            "mirrored serving_context must be a non-null object: {:?}",
+            rec.serving_context
         );
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -5034,6 +5344,46 @@ mod tests {
         assert_eq!(queue_reason_for_wait(4, 4, 4), Some(QUEUE_REASON_SLOT_CAP));
         assert_eq!(queue_reason_for_wait(4, 2, 2), Some(QUEUE_REASON_AIMD_KV_PRESSURE));
         assert_eq!(queue_reason_for_wait(4, 2, 1), None);
+    }
+
+    /// A queued worker must wake when `set_concurrency` raises capacity
+    /// (here `reset_aimd`, the write `set_concurrency_live` performs)
+    /// instead of staying queued until a holder releases a slot: with
+    /// `cwnd` 1 -> 5 and slot 0 still held, the queued acquire must be
+    /// admitted on a newly opened slot, with no release from the holder.
+    #[tokio::test]
+    async fn queued_slot_wakes_when_set_concurrency_raises_capacity() {
+        let (state, dir, _guard) = tmp_state();
+        // Initial capacity 1, as a dispatch-time `max_concurrent_tasks: 1`.
+        crate::task::semaphore::reset_aimd(&state, 1);
+        let gate = crate::task::semaphore::TaskGate::with_poll_interval_live_aimd(&state, 1, 25);
+        let holder = gate.acquire("holder").await.unwrap();
+        assert_eq!(holder.index(), 0);
+
+        let queued_gate = gate.clone();
+        let queued = tokio::spawn(async move { queued_gate.acquire("queued").await });
+        // Let the queued acquire enqueue behind the sole slot.
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        assert!(
+            !queued.is_finished(),
+            "queued task must wait while cwnd is 1 and slot 0 is held"
+        );
+
+        // `set_concurrency` raises the cap 1 -> 5 (persisted via
+        // `reset_aimd`, as in `cli::set_concurrency_live`).
+        crate::task::semaphore::reset_aimd(&state, 5);
+        crate::task::semaphore::wake_queued_slots();
+
+        let guard = tokio::time::timeout(std::time::Duration::from_secs(2), queued)
+            .await
+            .expect("queued task must wake on the capacity raise")
+            .expect("queued acquire task must not panic")
+            .expect("queued task must acquire without the holder releasing");
+        assert_eq!(guard.task_id(), "queued");
+        assert_ne!(guard.index(), holder.index(), "queued task takes a newly opened slot");
+        drop(guard);
+        holder.release();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// `resolve_deadline` maps a configured `timeout_ms` to a wall-clock

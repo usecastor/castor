@@ -107,6 +107,79 @@ impl StatusServer {
         false
     }
 
+    /// One heartbeat tick: refresh the `"status"` lock, retrying
+    /// transient IO failures with bounded backoff, then — if the lock
+    /// is no longer refreshable — attempt a clean exclusive
+    /// re-acquisition. Returns `true` only when the lock is known to be
+    /// held by this process after the tick.
+    ///
+    /// A refresh error is never silently swallowed: after the bounded
+    /// retries, both `Err` and `Ok(false)` fall through to the
+    /// re-acquire attempt, and every unrecovered outcome logs its
+    /// specific cause. `HeldBy` with our own pid means the lock is
+    /// still ours (refresh failed for another reason), so it is not
+    /// reported as lost; `HeldBy` with a foreign pid is a genuine loss.
+    /// The total retry budget (refresh retries plus backoff) stays
+    /// well inside the 10 s tick / 30 s TTL cadence.
+    async fn refresh_status_lock_with_recovery(&self) -> bool {
+        let mut last_refresh_err: Option<std::io::Error> = None;
+        for attempt in 0..3 {
+            match self.inner.locks.refresh("status", 30_000) {
+                Ok(true) => return true,
+                Ok(false) => break,
+                Err(e) => {
+                    last_refresh_err = Some(e);
+                    if attempt + 1 < 3 {
+                        tokio::time::sleep(Duration::from_millis(50 << attempt)).await;
+                    }
+                }
+            }
+        }
+        // `acquire` is exclusive (O_EXCL/hardlink plus dead-pid/expired
+        // reclaim), so it either wins a fresh lock or reports the live
+        // holder — it never steals a live holder's lock.
+        match self.try_acquire_lock_result() {
+            Ok(AcquireResult::Acquired) => true,
+            Ok(AcquireResult::HeldBy { pid }) if pid == std::process::id() => {
+                // Still ours; refresh failed for a reason `acquire`
+                // alone cannot fix. One final refresh, then report
+                // honestly rather than claiming a loss.
+                match self.inner.locks.refresh("status", 30_000) {
+                    Ok(true) => true,
+                    Ok(false) => {
+                        eprintln!(
+                            "[castor-status] status lock lost: re-acquisition reported it held by this process, but refresh no longer recognises ownership; the singleton lock is not reliably held"
+                        );
+                        false
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "[castor-status] status lock refresh failed persistently: {e}; lock still reported held by this process (pid {pid}), will retry next heartbeat"
+                        );
+                        false
+                    }
+                }
+            }
+            Ok(AcquireResult::HeldBy { pid }) => {
+                eprintln!(
+                    "[castor-status] status lock lost: 'status' lock is now held by pid {pid}; this server no longer owns the singleton lock"
+                );
+                false
+            }
+            Err(e) => {
+                match last_refresh_err {
+                    Some(refresh_err) => eprintln!(
+                        "[castor-status] status lock refresh failed persistently: {refresh_err}; re-acquisition also failed: {e}"
+                    ),
+                    None => eprintln!(
+                        "[castor-status] status lock re-acquisition failed after refresh reported not owned: {e}"
+                    ),
+                }
+                false
+            }
+        }
+    }
+
     /// Release the singleton lock (best-effort).
     pub fn release_lock(&self) {
         let _ = self.inner.locks.release("status");
@@ -165,15 +238,11 @@ impl StatusServer {
                 ticker.tick().await; // skip the first (immediate) tick
                 loop {
                     ticker.tick().await;
-                    match server.inner.locks.refresh("status", 30_000) {
-                        Ok(true) => {}
-                        Ok(false) => {
-                            let _ = server.try_acquire_lock();
-                        }
-                        Err(e) => {
-                            eprintln!("[castor-status] lock refresh error: {e}");
-                        }
-                    }
+                    // Retries transient refresh failures and attempts a
+                    // clean re-acquisition when the lock is no longer
+                    // refreshable; it logs the specific cause whenever
+                    // the lock is not recovered.
+                    server.refresh_status_lock_with_recovery().await;
                 }
             })
         };
@@ -3240,6 +3309,71 @@ mod tests {
         assert!(server.try_acquire_lock());
         assert!(!server.try_acquire_lock_with_retry(2, 1).await);
         server.release_lock();
+    }
+
+    #[tokio::test]
+    async fn heartbeat_refresh_recovers_missing_lock_via_reacquire() {
+        let (state, _guard) = tmp_state();
+        let server = StatusServer::new(&state);
+        // No lock yet: refresh reports `Ok(false)`, recovery must
+        // re-acquire it cleanly rather than log-and-ignore.
+        assert!(server.refresh_status_lock_with_recovery().await);
+        assert!(server.inner.locks.path("status").exists());
+        // Now owned: the refresh path must succeed.
+        assert!(server.refresh_status_lock_with_recovery().await);
+        server.release_lock();
+    }
+
+    #[tokio::test]
+    async fn heartbeat_refresh_reports_foreign_live_holder_as_lost() {
+        #[cfg(windows)]
+        let mut child = std::process::Command::new("cmd")
+            .args(["/c", "ping", "-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        #[cfg(not(windows))]
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let holder_pid = child.id();
+        for _ in 0..200 {
+            if crate::platform::pid_alive(holder_pid) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            crate::platform::pid_alive(holder_pid),
+            "live-holder fixture must be alive"
+        );
+
+        let (state, _guard) = tmp_state();
+        let server = StatusServer::new(&state);
+        let locks = Locks::from_state(&state);
+        std::fs::create_dir_all(locks.dir()).unwrap();
+        let held = serde_json::json!({
+            "pid": holder_pid,
+            "held_at": crate::platform::now_epoch_ms(),
+            "ttl": 30_000,
+            "scope": crate::platform::host_scope(),
+        })
+        .to_string();
+        std::fs::write(locks.path("status"), held).unwrap();
+
+        assert!(
+            !server.refresh_status_lock_with_recovery().await,
+            "a foreign live holder must be reported lost, not stolen"
+        );
+        let body = std::fs::read_to_string(locks.path("status")).unwrap();
+        assert!(
+            body.contains(&holder_pid.to_string()),
+            "foreign lockfile must remain intact: {body}"
+        );
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     /// The wait handler's in-memory fast paths: an already-terminal record

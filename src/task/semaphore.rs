@@ -27,7 +27,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -90,6 +90,54 @@ struct Waiters {
     wakes: HashMap<u64, Arc<Notify>>,
 }
 
+/// Process-wide FIFO waiter queues, keyed by slots directory. Separate
+/// `TaskGate` instances over the same state dir (as `acquire_slot` builds
+/// per worker) share one queue, so a latecomer on a fresh gate cannot
+/// barge past a waiter that queued earlier on another gate instance.
+fn shared_waiters_for(slots_dir: &Path) -> Arc<Mutex<Waiters>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<Waiters>>>>> = OnceLock::new();
+    let registry = REGISTRY.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = registry.lock().unwrap_or_else(|e| e.into_inner());
+    map.entry(slots_dir.to_path_buf())
+        .or_insert_with(|| Arc::new(Mutex::new(Waiters::default())))
+        .clone()
+}
+
+/// Process-wide unique waiter id (per-gate counters would collide in the
+/// shared queue's `wakes` map once distinct gates share it).
+fn next_waiter_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::SeqCst)
+}
+
+/// Generation of `reset_aimd` (the `set_concurrency` path) calls for
+/// `state`. A gate snapshots this at construction: a persisted `aimd.json`
+/// written before the gate exists is stale and must not raise capacity
+/// above the gate's cap snapshot, while a `reset_aimd` after construction
+/// is a live raise the gate may follow. Keyed by the `aimd.json` path.
+fn aimd_reset_generations() -> &'static Mutex<HashMap<PathBuf, u64>> {
+    static GENERATIONS: OnceLock<Mutex<HashMap<PathBuf, u64>>> = OnceLock::new();
+    GENERATIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn aimd_reset_generation(state: &StateDir) -> u64 {
+    aimd_reset_generations()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&aimd_path(state))
+        .copied()
+        .unwrap_or(0)
+}
+
+fn bump_aimd_reset_generation(state: &StateDir) {
+    let generations = aimd_reset_generations();
+    *generations
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(aimd_path(state))
+        .or_insert(0) += 1;
+}
+
 /// RAII queue position for one [`TaskGate::acquire`] call. Dropping it removes
 /// the waiter from the FIFO queue and wakes the new head, so a cancelled
 /// acquire future (timeout, abort, task terminal) can never leave a stale head
@@ -118,16 +166,47 @@ impl Drop for QueueEntry<'_> {
     }
 }
 
+/// Process-wide wake for queued slot waiters.
+///
+/// `Notify::notify_waiters` only releases waiters currently blocked in
+/// `acquire`'s select, but that is exactly the population a capacity
+/// increase must reach: a waiter that has not entered the select yet
+/// claims on its first loop pass, before it ever waits, so the wake is
+/// never lost. Waking waiters whose capacity has not changed is a
+/// spurious re-check, not an error: `acquire` re-validates headship and
+/// claims atomically via O_EXCL slot files.
+fn slot_wake_notify() -> &'static Notify {
+    static WAKE: OnceLock<Notify> = OnceLock::new();
+    WAKE.get_or_init(Notify::new)
+}
+
+/// Wake every queued in-process slot waiter so it re-reads the live
+/// capacity immediately instead of sleeping until its poll interval (or
+/// until another holder releases a slot). Cross-process waiters pick the
+/// new capacity up on their next poll. Called by `reset_aimd` (the
+/// `set_concurrency` path) and by the MCP `set_concurrency` handler.
+pub fn wake_queued_slots() {
+    slot_wake_notify().notify_waiters();
+}
+
 struct Inner {
     slots_dir: PathBuf,
     state: StateDir,
     max_slots: usize,
+    /// Live-AIMD gates re-read the persisted `cwnd` on every wait
+    /// iteration instead of fixing capacity at construction time, so a
+    /// `set_concurrency` raise is admitted without waiting for a holder
+    /// to release. Fixed gates (`new` / `with_poll_interval`) keep the
+    /// capacity they were built with.
+    live_aimd: bool,
     poll_interval: Duration,
     /// Zero-byte-slot staleness threshold (ms) for [`TaskGate::reap_slots`].
     /// Tests shorten it; production always uses [`ZERO_BYTE_SLOT_STALE_MS`].
     zero_byte_stale_ms: u64,
-    waiters: Mutex<Waiters>,
-    next_id: AtomicU64,
+    waiters: Arc<Mutex<Waiters>>,
+    /// `reset_aimd` generation observed at construction; see
+    /// [`aimd_reset_generation`].
+    aimd_generation_at_creation: u64,
 }
 
 impl TaskGate {
@@ -140,17 +219,65 @@ impl TaskGate {
     /// Build with an explicit poll interval (tests use short intervals to keep
     /// cross-process hand-offs tight).
     pub fn with_poll_interval(state: &StateDir, max_slots: usize, poll_ms: u64) -> Self {
+        Self::with_options(state, max_slots, poll_ms, false)
+    }
+
+    /// Build a gate whose capacity is the live persisted AIMD `cwnd`,
+    /// re-read on every wait iteration. `initial_slots` is the fallback
+    /// only when no `aimd.json` is persisted yet; a later
+    /// `reset_aimd` (via `set_concurrency`) can raise or lower the
+    /// effective capacity above or below it.
+    pub fn with_poll_interval_live_aimd(state: &StateDir, initial_slots: usize, poll_ms: u64) -> Self {
+        Self::with_options(state, initial_slots, poll_ms, true)
+    }
+
+    /// Live-AIMD gate with the default poll interval.
+    pub fn new_live_aimd(state: &StateDir, initial_slots: usize) -> Self {
+        Self::with_poll_interval_live_aimd(state, initial_slots, DEFAULT_POLL_MS)
+    }
+
+    fn with_options(state: &StateDir, max_slots: usize, poll_ms: u64, live_aimd: bool) -> Self {
+        let slots_dir = state.task_slots();
         Self {
             inner: Arc::new(Inner {
-                slots_dir: state.task_slots(),
+                waiters: shared_waiters_for(&slots_dir),
+                aimd_generation_at_creation: aimd_reset_generation(state),
+                slots_dir,
                 state: state.clone(),
                 max_slots: max_slots.max(1),
+                live_aimd,
                 poll_interval: Duration::from_millis(poll_ms.max(1)),
                 zero_byte_stale_ms: ZERO_BYTE_SLOT_STALE_MS,
-                waiters: Mutex::new(Waiters::default()),
-                next_id: AtomicU64::new(0),
             }),
         }
+    }
+
+    /// Effective claimable slot count right now. Fixed gates report the
+    /// capacity they were built with; live-AIMD gates read the persisted
+    /// `aimd.json` directly. The re-read window is clamped to the gate's
+    /// cap snapshot (`max_slots`, as passed at construction) unless a
+    /// `reset_aimd` has run since construction: a stale `aimd.json`
+    /// persisted under an earlier, higher cap must never admit above
+    /// the cap this gate was built with, while a live `set_concurrency`
+    /// raise (which bumps the reset generation) is admitted at once.
+    /// Lowering via AIMD is always honoured, since the clamp is an
+    /// upper bound only.
+    fn effective_slots(&self) -> usize {
+        if !self.inner.live_aimd {
+            return self.inner.max_slots;
+        }
+        fs::read_to_string(aimd_path(&self.inner.state))
+            .ok()
+            .and_then(|raw| serde_json::from_str::<AimdState>(&raw).ok())
+            .map_or(self.inner.max_slots, |aimd| {
+                if aimd_reset_generation(&self.inner.state)
+                    > self.inner.aimd_generation_at_creation
+                {
+                    aimd.cwnd.clamp(1, aimd.max_cap.max(1))
+                } else {
+                    aimd.cwnd.clamp(1, self.inner.max_slots)
+                }
+            })
     }
 
     pub fn max_slots(&self) -> usize {
@@ -170,7 +297,7 @@ impl TaskGate {
     /// on-disk record reaches a terminal state while waiting; on that path no
     /// slot is held.
     pub async fn acquire(&self, task_id: &str) -> Result<SlotGuard, GateError> {
-        let id = self.inner.next_id.fetch_add(1, Ordering::SeqCst);
+        let id = next_waiter_id();
         let wake = Arc::new(Notify::new());
         {
             let mut w = self.inner.waiters.lock().unwrap_or_else(|e| e.into_inner());
@@ -180,15 +307,31 @@ impl TaskGate {
         let entry = QueueEntry { gate: self, id };
 
         loop {
+            // Terminal check before any claim attempt (including the
+            // first): a pre-cancelled / pre-failed task must never claim
+            // a free slot, even when it is the queue head.
+            if self.task_is_terminal(task_id) {
+                drop(entry);
+                return Err(GateError::TaskTerminal {
+                    task_id: task_id.to_string(),
+                });
+            }
             let is_head = {
                 let w = self.inner.waiters.lock().unwrap_or_else(|e| e.into_inner());
                 w.queue.front() == Some(&id)
             };
             if is_head {
-                for i in 0..self.inner.max_slots {
-                    if let Some(guard) = self.try_claim(i, task_id) {
-                        drop(entry);
-                        return Ok(guard);
+                let effective = self.effective_slots();
+                // Count live holders across ALL slot files, not just
+                // `0..effective`: if `cwnd` shrank below the active
+                // count, a free low index must not admit a new holder
+                // while active holders still meet/exceed `effective`.
+                if self.active_holder_count() < effective {
+                    for i in 0..effective {
+                        if let Some(guard) = self.try_claim(i, task_id) {
+                            drop(entry);
+                            return Ok(guard);
+                        }
                     }
                 }
             }
@@ -213,6 +356,9 @@ impl TaskGate {
                 };
                 tokio::select! {
                     _ = wake.notified() => false,
+                    // `set_concurrency` / AIMD changes wake waiters here so
+                    // a capacity raise is admitted at once, not on poll.
+                    _ = slot_wake_notify().notified() => false,
                     _ = sleep(self.inner.poll_interval) => false,
                     done = cancelled => done,
                 }
@@ -250,6 +396,38 @@ impl TaskGate {
             .ok()
             .and_then(|raw| serde_json::from_str::<crate::task::registry::TaskRecord>(&raw).ok())
             .is_some_and(|rec| !rec.status.is_terminal())
+    }
+
+    /// Whether `slot` is held by a live tenant: a foreign pid namespace
+    /// cannot be probed (conservatively live), otherwise a live pid or a
+    /// still-active bound task. Mirrors the refusal conditions in
+    /// [`Self::try_claim`] / [`Self::reap_slots`].
+    fn is_live_holder(&self, slot: &Slot) -> bool {
+        if !crate::platform::pid_scope_is_local(slot.pid_scope.as_deref()) {
+            return true;
+        }
+        pid_alive(slot.tenant) || self.task_is_active(&slot.task_id)
+    }
+
+    /// Count live holders across ALL slot files in the slots dir, not
+    /// just `0..effective_slots()`. Admission is gated on this total so
+    /// shrinking `cwnd` below the active count pauses new admission
+    /// until holders drain back under the window. Unreadable / zero-byte
+    /// files (in-flight or corrupt claims) do not parse as holders.
+    fn active_holder_count(&self) -> usize {
+        let Ok(entries) = fs::read_dir(&self.inner.slots_dir) else {
+            return 0;
+        };
+        entries
+            .flatten()
+            .filter(|entry| {
+                let file_name = entry.file_name();
+                let name = file_name.to_string_lossy();
+                name.starts_with("slot_") && name.ends_with(".json")
+            })
+            .filter_map(|entry| read_slot(&entry.path()))
+            .filter(|slot| self.is_live_holder(slot))
+            .count()
     }
 
     /// Try to claim slot `i` in one step: reclaim if stale, then O_EXCL create
@@ -531,6 +709,10 @@ impl SlotGuard {
         if let Some(wake) = head_wake {
             wake.notify_one();
         }
+        // Also wake every queued waiter (all gate instances share the
+        // queue): only the head can claim, so this is a safe re-check
+        // and covers waiters whose per-waiter notify was not yet armed.
+        wake_queued_slots();
     }
 }
 
@@ -634,6 +816,10 @@ fn apply_aimd(state: &StateDir, max_cap: usize, new_cwnd: usize, reason: &str) -
     aimd.last_update_ms = now_ms();
     aimd.last_reason = reason.to_string();
     let _ = write_aimd(state, &aimd);
+    // The persisted window changed (this is the `reset_aimd` path behind
+    // `set_concurrency`): wake queued waiters so a raise is admitted
+    // immediately instead of on their poll interval / next release.
+    wake_queued_slots();
     aimd
 }
 
@@ -726,7 +912,13 @@ pub fn should_soft_pause_turn(state: &StateDir, effective_max_ctx: Option<u32>) 
 /// when `max_concurrent_tasks` changes so admission follows the new cap
 /// immediately instead of clamping a stale window down.
 pub fn reset_aimd(state: &StateDir, max_cap: usize) -> AimdState {
-    apply_aimd(state, max_cap.max(1), max_cap.max(1), "concurrency_reset")
+    let result = apply_aimd(state, max_cap.max(1), max_cap.max(1), "concurrency_reset");
+    // Mark the write as a live reset *after* the file is persisted, then
+    // wake again so woken gates observe the new generation and may
+    // follow the raised cap instead of their construction snapshot.
+    bump_aimd_reset_generation(state);
+    wake_queued_slots();
+    result
 }
 
 /// Read-only snapshot: `config_cap` hard-clamped by engine slots (unknown

@@ -213,7 +213,8 @@ pub fn clamp_task_list_limit(limit: usize) -> usize {
 
 /// Generate a collision-resistant default session id using the single
 /// process-wide generator shared with delegated child tasks, so top-level
-/// dispatch and delegation can never collide on `castor_session_{ms}_{seq}`.
+/// dispatch and delegation can never collide on
+/// `castor_session_{ms}_{pid}_{seq}_{nonce}`.
 pub fn generate_default_session_id() -> String {
     crate::task::registry::generate_session_id()
 }
@@ -490,6 +491,16 @@ impl CastorMcpServer {
         Self::reject_legacy_coworker_fields(&v)?;
         let mut params: CoworkerParams =
             serde_json::from_value(v).map_err(|e| format!("Invalid coworker arguments: {e}"))?;
+        // A caller-supplied `session_id` names a directory under
+        // `state/sessions`; validate it with the same strict validator
+        // `create_child` uses (rejects `..`, separators, drive prefixes,
+        // NUL/control chars, whitespace, Windows reserved names, empty and
+        // over-long ids) before any dispatch shape is accepted.
+        if let Some(session_id) = &params.session_id {
+            crate::tools::delegate::validate_session_id(session_id).map_err(|reason| {
+                format!("Error: invalid 'session_id' '{session_id}': {reason}")
+            })?;
+        }
         if let Some(tasks) = &mut params.tasks {
             if tasks.is_empty() {
                 return Err(
@@ -503,6 +514,11 @@ impl CastorMcpServer {
                 ));
             }
             for (i, item) in tasks.iter_mut().enumerate() {
+                if let Some(session_id) = &item.session_id {
+                    crate::tools::delegate::validate_session_id(session_id).map_err(|reason| {
+                        format!("Error: tasks[{i}]: invalid 'session_id' '{session_id}': {reason}")
+                    })?;
+                }
                 if item.prompt.trim().is_empty() {
                     return Err(format!("Error: tasks[{i}] prompt cannot be empty."));
                 }
@@ -613,6 +629,16 @@ impl CastorMcpServer {
 
         let mut dispatched: Vec<(String, String)> = Vec::with_capacity(rows.len());
         for row in rows {
+            // Defensive re-validation at the dispatch boundary: `parse_coworker_args`
+            // already validates, but never mint a ledger directory from an
+            // unchecked user-supplied id on this path either.
+            if let Some(session_id) = &row.session_id
+                && let Err(reason) = crate::tools::delegate::validate_session_id(session_id)
+            {
+                return CallToolResult::error(vec![ContentBlock::text(format!(
+                    "Error: invalid 'session_id' '{session_id}': {reason}"
+                ))]);
+            }
             let session_id = row
                 .session_id
                 .unwrap_or_else(generate_default_session_id);
@@ -1014,9 +1040,17 @@ impl CastorMcpServer {
                     )]);
                 };
                 match crate::cli::set_concurrency_live(n as u32, &loaded.config, &state).await {
-                    Ok(snapshot) => CallToolResult::success(vec![ContentBlock::text(
-                        crate::cli::render_concurrency_snapshot(&snapshot),
-                    )]),
+                    Ok(snapshot) => {
+                        // `reset_aimd` inside `set_concurrency_live` already
+                        // wakes queued waiters; wake again explicitly so a
+                        // capacity raise admits queued tasks even if that
+                        // reset path changes, instead of stranding them
+                        // until a holder releases a slot.
+                        crate::task::semaphore::wake_queued_slots();
+                        CallToolResult::success(vec![ContentBlock::text(
+                            crate::cli::render_concurrency_snapshot(&snapshot),
+                        )])
+                    }
                     Err(msg) => CallToolResult::error(vec![ContentBlock::text(msg)]),
                 }
             }
@@ -1050,24 +1084,23 @@ fn kill_task_tree_if_local(pid: Option<u32>, scope: Option<&str>) {
 /// so Trace UI and `castor stats` never see a cancelled session left open.
 ///
 /// Creates the ledger when none exists. Idempotent per task: the tombstone is
-/// appended unless the ledger already ends with a `final` event carrying this
-/// exact `taskId` (a reused session may end with another task's `final`, which
-/// must not be mistaken for this task's terminal event).
+/// appended unless the ledger already carries a `final` event for this exact
+/// `taskId` *anywhere* (full scan via the shared
+/// `worker::ledger_has_final_for_task`, not just the last event: a `final`
+/// buried under a later event must still suppress a duplicate, while a
+/// trailing `final` belonging to another task must not).
 pub(crate) fn append_cancelled_tombstone(state: &StateDir, task_id: &str, session_id: &str) {
-    let session_dir = state.sessions().join(session_id);
-    if let Some(raw) = events::read_session_ledger(&session_dir) {
-        let ends_with_own_final = raw
-            .lines()
-            .rev()
-            .filter(|line| !line.trim().is_empty())
-            .find_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .is_some_and(|ev| {
-                ev.get("type").and_then(|t| t.as_str()) == Some("final")
-                    && ev.get("taskId").and_then(|t| t.as_str()) == Some(task_id)
-            });
-        if ends_with_own_final {
-            return;
-        }
+    if let Err(reason) = crate::tools::delegate::validate_session_id(session_id) {
+        tracing::warn!(
+            task_id = %task_id,
+            session_id = %session_id,
+            "refusing to append cancelled tombstone for invalid session_id: {reason}"
+        );
+        return;
+    }
+    let logger = events::EventLogger::new(state, session_id);
+    if crate::mcp::worker::ledger_has_final_for_task(&logger, task_id) {
+        return;
     }
     events::append_final_event(state, session_id, task_id, "cancelled", "Cancelled by request");
 }
@@ -1290,6 +1323,14 @@ pub fn format_live_turn_status(
     let start_ms = rec.started_at.unwrap_or(rec.created_at);
     let elapsed_s = now_ms.saturating_sub(start_ms) / 1000;
 
+    if let Err(reason) = crate::tools::delegate::validate_session_id(&rec.session_id) {
+        tracing::warn!(
+            task_id = %rec.id,
+            session_id = %rec.session_id,
+            "refusing to read session ledger for invalid session_id: {reason}"
+        );
+        return None;
+    }
     let dir = state.sessions().join(&rec.session_id);
     let path = events::session_ledger_path(&dir)?;
     // For huge session ledgers, read only the last 64 KiB of the decoded
@@ -1616,13 +1657,82 @@ mod tests {
             a.starts_with("castor_session_") && b.starts_with("castor_session_"),
             "ids keep the castor_session_ prefix: {a}, {b}"
         );
-        // Format: castor_session_{ms}_{seq}
+        // Format: castor_session_{ms}_{pid}_{seq}_{nonce} — the pid and
+        // nonce segments keep ids distinct across concurrent processes
+        // minting in the same millisecond with the same starting seq.
         for id in [&a, &b] {
             let parts: Vec<&str> = id.split('_').collect();
-            assert_eq!(parts.len(), 4, "unexpected id shape: {id}");
+            assert_eq!(parts.len(), 6, "unexpected id shape: {id}");
             assert!(parts[2].parse::<u64>().is_ok(), "ms slot: {id}");
-            assert!(parts[3].parse::<u64>().is_ok(), "seq slot: {id}");
+            assert_eq!(parts[3], std::process::id().to_string(), "pid slot: {id}");
+            assert!(parts[4].parse::<u64>().is_ok(), "seq slot: {id}");
+            assert_eq!(parts[5].len(), 16, "nonce slot: {id}");
+            assert!(
+                parts[5].chars().all(|c| c.is_ascii_hexdigit()),
+                "nonce slot must be hex: {id}"
+            );
+            assert!(
+                crate::tools::delegate::validate_session_id(id).is_ok(),
+                "generated id must pass the strict validator: {id}"
+            );
         }
+    }
+
+    #[test]
+    fn parse_coworker_args_rejects_unsafe_session_ids() {
+        let dir = std::env::temp_dir().to_string_lossy().into_owned();
+        let bad_ids = [
+            "",
+            ".",
+            "..",
+            "../escape",
+            "a/b",
+            "a\\b",
+            "/absolute",
+            "C:\\abs",
+            "C:drive",
+            "\\\\server\\share",
+            "bad id",
+            "bad\nid",
+            "bad\u{0}id",
+            "CON",
+            "con.txt",
+            "COM1",
+            "lpt9.log",
+            "x",
+        ];
+        // Single dispatch: every unsafe id is rejected and named.
+        for bad in bad_ids.iter().take(17) {
+            let err = CastorMcpServer::parse_coworker_args(Some(json!({
+                "prompt": "x", "cwd": dir, "session_id": bad,
+            }))).unwrap_err();
+            assert!(err.contains("session_id"), "error for '{bad}' must name session_id: {err}");
+        }
+        // Over-long single id.
+        let too_long = "x".repeat(crate::tools::delegate::MAX_SESSION_ID_BYTES + 1);
+        let err = CastorMcpServer::parse_coworker_args(Some(json!({
+            "prompt": "x", "cwd": dir, "session_id": too_long,
+        }))).unwrap_err();
+        assert!(err.contains("session_id"), "{err}");
+        // Batch item: the offending index is reported.
+        let err = CastorMcpServer::parse_coworker_args(Some(json!({
+            "cwd": dir,
+            "tasks": [{"prompt": "x"}, {"prompt": "y", "session_id": "../escape"}],
+        }))).unwrap_err();
+        assert!(err.contains("tasks[1]") && err.contains("session_id"), "{err}");
+        // Batch item with a reserved name is rejected too.
+        let err = CastorMcpServer::parse_coworker_args(Some(json!({
+            "cwd": dir,
+            "tasks": [{"prompt": "x", "session_id": "NUL"}],
+        }))).unwrap_err();
+        assert!(err.contains("tasks[0]") && err.contains("session_id"), "{err}");
+        // Valid ids still parse on both shapes.
+        assert!(CastorMcpServer::parse_coworker_args(Some(json!({
+            "prompt": "x", "cwd": dir, "session_id": "sess_ok-1.2",
+        }))).is_ok());
+        assert!(CastorMcpServer::parse_coworker_args(Some(json!({
+            "cwd": dir, "tasks": [{"prompt": "x", "session_id": "s1"}],
+        }))).is_ok());
     }
 
     #[test]

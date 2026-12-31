@@ -698,7 +698,21 @@ fn valid_record(model_id: &str, margin: f64, probe_shape: &str) -> Value {
         },
         "confusion": {
             "calibration": {"at_selected_margin": {}, "sweep": []},
-            "holdout": {"at_selected_margin": {}, "sweep": []},
+            "holdout": {
+                "at_selected_margin": {
+                    "split": CALIBRATION_EVAL_SPLIT,
+                    "margin": margin,
+                    "tp": 8,
+                    "fp": 2,
+                    "tn": 38,
+                    "fn": 2,
+                    "precision": 0.8,
+                    "recall": 0.8,
+                    "f1": 0.8,
+                    "false_reject_rate": 0.05,
+                },
+                "sweep": [],
+            },
         },
         "latency_ms": {"p50": 1, "p95": 1, "min": 1, "n": 25},
         "date": "2026-01-01T00:00:00Z",
@@ -1017,16 +1031,31 @@ fn embedded_registry_is_policy_valid_and_empty_or_calibrated() {
         );
     } else {
         // A real shipped record must match the current golden/rubric/probe
-        // identity and resolve through the runtime path.
+        // identity. It resolves only when its holdout quality meets the floor;
+        // a schema-valid below-floor record must bypass with
+        // `BelowHoldoutQualityFloor`.
         validate_calibration_registry_for_config(&raw, &golden_raw, &cfg)
             .expect("shipped calibration records must match current identity");
         let model_id = records[0]["model_id"]
             .as_str()
             .expect("record model_id");
-        let resolved =
-            resolve_calibration_from_json(&raw, &golden_raw, &cfg, model_id)
-                .expect("matching shipped record resolves");
-        assert_eq!(resolved.source, "calibration_record");
+        let margin = records[0]["selected_margin"]
+            .as_f64()
+            .expect("selected_margin");
+        let quality = castor::mcp::dgi::holdout_quality_at_selected_margin(&records[0], margin)
+            .expect("shipped record has valid holdout evidence");
+        if quality.meets_floor() {
+            let resolved = resolve_calibration_from_json(&raw, &golden_raw, &cfg, model_id)
+                .expect("above-floor shipped record resolves");
+            assert_eq!(resolved.source, "calibration_record");
+        } else {
+            let err = resolve_calibration_from_json(&raw, &golden_raw, &cfg, model_id)
+                .expect_err("below-floor shipped record must bypass DGI by default");
+            assert!(
+                matches!(err, CalibrationError::BelowHoldoutQualityFloor(_)),
+                "expected BelowHoldoutQualityFloor, got {err:?}"
+            );
+        }
     }
 }
 

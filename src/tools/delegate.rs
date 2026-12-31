@@ -98,24 +98,26 @@ pub fn delegation_enabled() -> bool {
 }
 
 /// Whether `name` matches a Windows reserved device name (`CON`, `PRN`,
-/// `AUX`, `NUL`, `COM1`..`COM9`, `LPT1`..`LPT9`), case-insensitively and
-/// ignoring any extension (e.g. `con.txt` or `COM1.log`).
+/// `AUX`, `NUL`, `COM1`..`COM9`, `LPT1`..`LPT9`), case-insensitively, on any
+/// dot-separated stem (e.g. `con.txt`, `COM1.log`, or `foo.CON`).
 pub fn is_windows_reserved_device_name(name: &str) -> bool {
-    let base = name.split('.').next().unwrap_or(name);
-    let upper = base.to_ascii_uppercase();
-    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
-        return true;
-    }
-    let bytes = upper.as_bytes();
-    bytes.len() == 4
-        && (upper.starts_with("COM") || upper.starts_with("LPT"))
-        && matches!(bytes[3], b'1'..=b'9')
+    name.split('.').any(|seg| {
+        let upper = seg.trim_end().to_ascii_uppercase();
+        if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+            return true;
+        }
+        let bytes = upper.as_bytes();
+        bytes.len() == 4
+            && (upper.starts_with("COM") || upper.starts_with("LPT"))
+            && matches!(bytes[3], b'1'..=b'9')
+    })
 }
 
 /// Validate a caller-supplied `session_id` as a path-safe token:
 /// `[A-Za-z0-9._-]` only, non-empty, at most [`MAX_SESSION_ID_BYTES`] bytes,
-/// never `.` or `..`, never a Windows reserved device name (with or without
-/// an extension), and never carrying path separators, drive prefixes,
+/// never `.`, `..`, leading `.` (`.foo`, `.CON`), trailing `.` or whitespace
+/// (`foo.`, `foo..`), never a Windows reserved device name on any
+/// dot-separated stem, and never carrying path separators, drive prefixes,
 /// UNC roots, whitespace, or control characters (all rejected by the charset).
 pub fn validate_session_id(session_id: &str) -> Result<(), String> {
     if session_id.is_empty() {
@@ -127,8 +129,20 @@ pub fn validate_session_id(session_id: &str) -> Result<(), String> {
             session_id.len()
         ));
     }
-    if session_id == "." || session_id == ".." {
-        return Err("must not be '.' or '..'".to_string());
+    if is_windows_reserved_device_name(session_id) {
+        return Err(
+            "must not be a Windows reserved device name (CON, PRN, AUX, NUL, COM1-COM9, LPT1-LPT9)"
+                .to_string(),
+        );
+    }
+    if session_id == "." || session_id == ".." || session_id.contains("..") {
+        return Err("must not be '.' or '..' or contain '..'".to_string());
+    }
+    if session_id.starts_with('.') {
+        return Err("must not start with '.'".to_string());
+    }
+    if session_id.ends_with('.') || session_id.ends_with(char::is_whitespace) {
+        return Err("must not end with '.' or whitespace".to_string());
     }
     if session_id.contains('/') || session_id.contains('\\') {
         return Err("must not contain path separators".to_string());
@@ -139,12 +153,6 @@ pub fn validate_session_id(session_id: &str) -> Result<(), String> {
     {
         return Err(
             "must contain only ASCII letters, digits, '.', '_' or '-' (no drive, UNC, or control characters)"
-                .to_string(),
-        );
-    }
-    if is_windows_reserved_device_name(session_id) {
-        return Err(
-            "must not be a Windows reserved device name (CON, PRN, AUX, NUL, COM1-COM9, LPT1-LPT9)"
                 .to_string(),
         );
     }
@@ -937,13 +945,19 @@ mod tests {
     #[test]
     fn validate_session_id_rejects_windows_reserved_device_names() {
         for bad in [
-            "CON", "con", "Con.txt", "CON.", "CON.tar.gz", "PRN", "prn.log", "AUX",
-            "aux.json", "NUL", "nul.txt", "COM1", "com9", "Com5.log", "LPT1", "lpt9.txt",
+            "CON", "con", "Con.txt", "CON.", "CON.tar.gz", ".CON", "foo.CON", "PRN", "prn.log",
+            "AUX", "aux.json", "NUL", "nul.txt", "COM1", "com9", "Com5.log", "LPT1", "lpt9.txt",
         ] {
             let err = validate_session_id(bad).unwrap_err();
             assert!(
                 err.contains("reserved device name"),
                 "'{bad}' must be rejected as a reserved device name: {err}"
+            );
+        }
+        for bad in [".foo", "foo.", "foo..", "a..b"] {
+            assert!(
+                validate_session_id(bad).is_err(),
+                "'{bad}' must be rejected as an NTFS-aliasing session_id"
             );
         }
         for ok in [
@@ -955,7 +969,6 @@ mod tests {
             "LPT10",
             "AUXILIARY",
             "null",
-            ".CON",
         ] {
             assert!(
                 validate_session_id(ok).is_ok(),

@@ -254,6 +254,12 @@ pub struct Config {
     /// Master switch for the DGI gatekeeper. When `false`, dispatches are
     /// admitted without probing (no `dgi` telemetry event is emitted).
     /// Default `true`. Env: `CASTOR_DGI_ENABLED`.
+    ///
+    /// `true` alone does not force the probe: when the effective model's
+    /// calibration record is missing or below the holdout quality floor
+    /// (recall `<` `MIN_HOLDOUT_RECALL` or false-reject rate `>`
+    /// `MAX_FALSE_REJECT_RATE` in `mcp::dgi`), the probe is bypassed by
+    /// default. An explicit `dgi_reject_margin` is the force-on override.
     pub dgi_enabled: bool,
     /// DGI gatekeeper log-odds reject margin: the binary gate rejects when
     /// `logP(OVERLOADED) - logP(ADMIT)` exceeds this.
@@ -269,15 +275,19 @@ pub struct Config {
     /// (`dgi_require_calibration == false`) it fails open with a loud warning
     /// and `CALIBRATION_MISSING` ledger event; with
     /// `dgi_require_calibration == true` it fails closed with
-    /// `DgiCalibrationError`. When an explicit override is set, the
-    /// calibration registry is not consulted or validated. When calibration
-    /// lookup runs, a malformed/invalid registry is always a hard
-    /// `DgiCalibrationError` (never fails open). Env:
+    /// `DgiCalibrationError`. A record below the holdout quality floor is
+    /// treated like a missing record for this policy.. When an explicit override is set, the
+    /// calibration registry is not consulted or validated and the holdout
+    /// quality floor is not enforced: the explicit margin forces the
+    /// probe on even for a missing or below-floor calibration record.
+    /// When calibration lookup runs, a malformed/invalid registry is always
+    /// a hard `DgiCalibrationError` (never fails open). Env:
     /// `CASTOR_DGI_REJECT_MARGIN`.
     pub dgi_reject_margin: f64,
     /// True when `dgi_reject_margin` came from an explicit env or config-file
     /// layer rather than the built-in default. Runtime treats it as an
-    /// explicit override of the per-model calibration lookup. Not a config
+    /// explicit override of the per-model calibration lookup -- the
+    /// force-on override for the holdout quality floor. Not a config
     /// key; skipped in serialized output.
     #[serde(skip)]
     pub dgi_reject_margin_explicit: bool,
@@ -414,6 +424,16 @@ pub struct Config {
 }
 
 impl Config {
+    /// True when an explicit `dgi_reject_margin` (env or config-file layer)
+    /// forces the DGI probe on. This is the only force-on override for the
+    /// holdout quality floor: calibration resolution returns the explicit
+    /// margin before consulting or validating the registry, so a missing
+    /// or below-floor record does not disable the probe. `dgi_enabled`
+    /// alone never overrides the floor.
+    pub fn dgi_force_calibration_override(&self) -> bool {
+        self.dgi_reject_margin_explicit
+    }
+
     /// Copy with the state dir replaced (test seam: pin the config to an
     /// isolated temp dir instead of the live user home).
     #[cfg(test)]
@@ -3602,6 +3622,21 @@ mod tests {
             parse_config_value("dgi_require_calibration", "true").unwrap(),
             serde_json::json!(true)
         );
+    }
+
+    #[test]
+    fn dgi_force_calibration_override_tracks_explicit_margin_only() {
+        let l = load_case(&[], None);
+        assert!(!l.config.dgi_force_calibration_override(), "default margin must not force the probe");
+        let l = load_case(
+            &[("CASTOR_DGI_REJECT_MARGIN", "-1.0")],
+            Some(r#"{"dgi_reject_margin": 2.5}"#),
+        );
+        assert!(l.config.dgi_force_calibration_override());
+        assert_eq!(l.config.dgi_reject_margin, -1.0);
+        let l = load_case(&[], Some(r#"{"dgi_reject_margin": 1.25}"#));
+        assert!(l.config.dgi_force_calibration_override());
+        assert_eq!(l.config.dgi_reject_margin, 1.25);
     }
 
     #[test]

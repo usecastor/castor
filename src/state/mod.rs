@@ -35,6 +35,14 @@ static LOCK_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 /// stale lock.
 const LOCK_CREATION_GRACE_MS: u64 = 5_000;
 
+/// Bounded rename attempts for [`Locks::refresh`] before the
+/// ownership-rechecked fallback overwrite is considered.
+const REFRESH_RENAME_ATTEMPTS: usize = 5;
+/// Bounded attempts to read a lockfile for a refresh ownership check.
+const REFRESH_INITIAL_READ_ATTEMPTS: usize = 3;
+/// Base delay for exponential refresh backoff: 10, 20, 40, 80, 160 ms.
+const REFRESH_RETRY_BASE_MS: u64 = 10;
+
 /// The castor state directory and its typed sub-paths.
 #[derive(Debug, Clone)]
 pub struct StateDir {
@@ -165,6 +173,57 @@ impl PartialEq for ReleaseError {
             _ => false,
         }
     }
+}
+
+/// Windows transient lockfile errors: `ERROR_ACCESS_DENIED` (5),
+/// `ERROR_SHARING_VIOLATION` (32) and `ERROR_LOCK_VIOLATION` (33) — a
+/// rename/read over a lock file briefly held open by a scanner or reader
+/// that clears by itself. Matched on the raw OS error only: `ErrorKind`
+/// alone is insufficient, since `PermissionDenied` also covers genuinely
+/// read-only destinations that must not be retried.
+fn is_transient_lock_error(err: &io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::InvalidData | io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        matches!(err.raw_os_error(), Some(5 | 32 | 33 | 24 | 170))
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        matches!(err.raw_os_error(), Some(4 | 11 | 16))
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        matches!(err.raw_os_error(), Some(4 | 16 | 35))
+    }
+    #[cfg(not(any(
+        windows,
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        false
+    }
+}
+
+/// Exponential refresh backoff: 10, 20, 40, 80, then capped at 160 ms.
+fn refresh_backoff(attempt: usize) -> std::time::Duration {
+    std::time::Duration::from_millis(REFRESH_RETRY_BASE_MS << attempt.min(4))
 }
 
 /// Exclusive lockfiles under `<state>/locks/`.
@@ -403,34 +462,104 @@ impl Locks {
     /// Refresh the `held_at` timestamp of lock `name` if owned by this
     /// process, keeping a long-lived daemon's lock fresh (never stale) so
     /// other instances' `acquire` never reclaim it while the
-    /// holder is alive. Returns `Ok(true)` when refreshed, or `Ok(false)` if
-    /// the lock is absent or currently owned by another pid.
+    /// holder is alive. Returns `Ok(true)` when refreshed (or when a
+    /// concurrent refresh by this same process already advanced
+    /// `held_at`), or `Ok(false)` if the lock is absent or currently owned
+    /// by another pid.
+    ///
+    /// Normal path is atomic: write a unique temp file, then rename it
+    /// over the lock. Transient read/rename failures (Windows sharing/access
+    /// violations, POSIX EAGAIN/EBUSY/EINTR, or torn InvalidData reads) are
+    /// retried with bounded exponential backoff. Never falls back to an
+    /// in-place truncating open (which risks TOCTOU foreign-lock clobbering
+    /// or zero-byte corruption). Non-transient errors are returned, and
+    /// every failure path removes the temp file.
     pub fn refresh(&self, name: &str, ttl_ms: u64) -> io::Result<bool> {
         let path = self.path(name);
-        let Some(info) = read_lock(&path)? else {
+        let my_pid = std::process::id();
+
+        // Ownership gate, retrying transient read failures. `Ok(_)` with
+        // a missing or foreign lock is a clean `Ok(false)`; only a lock
+        // stamped with our pid proceeds.
+        let initial = {
+            let mut initial = None;
+            for attempt in 0..REFRESH_INITIAL_READ_ATTEMPTS {
+                match read_lock(&path) {
+                    Ok(Some(info)) if info.pid == my_pid => {
+                        initial = Some(info);
+                        break;
+                    }
+                    Ok(_) => return Ok(false),
+                    Err(e)
+                        if is_transient_lock_error(&e)
+                            && attempt + 1 < REFRESH_INITIAL_READ_ATTEMPTS =>
+                    {
+                        std::thread::sleep(refresh_backoff(attempt));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            initial
+        };
+        let Some(initial) = initial else {
+            // Unreachable: the loop above either records ownership or
+            // returns. Keep the invariant explicit.
             return Ok(false);
         };
-        if info.pid != std::process::id() {
-            return Ok(false);
-        }
-        let seq = LOCK_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = self
-            .dir
-            .join(format!(".{name}.lock.refresh.{}.{seq}", std::process::id()));
-        let mut f = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
-        if let Err(err) = write_lock(&mut f, info.pid, now_millis(), ttl_ms) {
-            drop(f);
-            let _ = fs::remove_file(&tmp);
-            return Err(err);
-        }
-        drop(f);
-        match fs::rename(&tmp, &path) {
-            Ok(()) => Ok(true),
-            Err(e) => {
+
+        // Atomic temp-file + rename attempts, re-verifying identity
+        // before each commit so a lock reclaimed by another process
+        // between our read and the rename is never clobbered.
+        let mut last_rename_err: Option<io::Error> = None;
+        'rename: for attempt in 0..REFRESH_RENAME_ATTEMPTS {
+            match read_lock(&path) {
+                Ok(Some(info)) if info.pid == my_pid && info.held_at == initial.held_at => {}
+                Ok(Some(info)) if info.pid == my_pid => return Ok(true),
+                Ok(_) => return Ok(false),
+                Err(e) if is_transient_lock_error(&e) => {
+                    if attempt + 1 < REFRESH_RENAME_ATTEMPTS {
+                        std::thread::sleep(refresh_backoff(attempt));
+                        continue;
+                    }
+                    last_rename_err = Some(e);
+                    break 'rename;
+                }
+                Err(e) => return Err(e),
+            }
+
+            let seq = LOCK_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp = self
+                .dir
+                .join(format!(".{name}.lock.refresh.{my_pid}.{seq}"));
+            let mut f = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
+            if let Err(err) = write_lock(&mut f, my_pid, now_millis(), ttl_ms) {
+                drop(f);
                 let _ = fs::remove_file(&tmp);
-                Err(e)
+                return Err(err);
+            }
+            drop(f);
+
+            match fs::rename(&tmp, &path) {
+                Ok(()) => return Ok(true),
+                Err(e) if is_transient_lock_error(&e) => {
+                    let _ = fs::remove_file(&tmp);
+                    last_rename_err = Some(e);
+                    if attempt + 1 < REFRESH_RENAME_ATTEMPTS {
+                        std::thread::sleep(refresh_backoff(attempt));
+                    } else {
+                        break 'rename;
+                    }
+                }
+                Err(e) => {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(e);
+                }
             }
         }
+
+        Err(last_rename_err.unwrap_or_else(|| {
+            io::Error::other("lock refresh rename attempts exhausted without a transient error")
+        }))
     }
 
     /// Remove any tombstone files in the locks directory whose TTL has expired.
@@ -1049,6 +1178,93 @@ mod tests {
             info.pid, 999_999,
             "foreign lock must remain intact on failed refresh"
         );
+    }
+
+    #[test]
+    fn transient_windows_error_codes_are_recognised() {
+        for code in [5, 32, 33] {
+            assert!(
+                is_transient_lock_error(&io::Error::from_raw_os_error(code)),
+                "Windows error {code} must be transient"
+            );
+        }
+        for code in [1, 2, 13, 22] {
+            assert!(
+                !is_transient_lock_error(&io::Error::from_raw_os_error(code)),
+                "OS error {code} must not be treated as transient"
+            );
+        }
+        assert!(is_transient_lock_error(&io::Error::new(
+            io::ErrorKind::InvalidData,
+            "bad json"
+        )));
+        assert!(!is_transient_lock_error(&io::Error::other("synthetic")));
+        assert_eq!(refresh_backoff(0), std::time::Duration::from_millis(10));
+        assert_eq!(refresh_backoff(1), std::time::Duration::from_millis(20));
+        assert_eq!(
+            refresh_backoff(10),
+            std::time::Duration::from_millis(160),
+            "backoff must cap at 160 ms"
+        );
+    }
+
+    fn assert_no_stray_temp_files(dir: &Path) {
+        let stray: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".refresh.") || n.contains(".tmp."))
+            .collect();
+        assert!(
+            stray.is_empty(),
+            "refresh must clean up temp files: {stray:?}"
+        );
+    }
+
+    #[test]
+    fn refresh_leaves_no_stray_temp_files() {
+        let (dir, _guard) = tmp_dir();
+        let locks = Locks::new(&dir);
+        assert!(!locks.refresh("missing", 30_000).unwrap());
+        write_lock_file(&locks.path("foreign"), 999_999, now_millis(), 30_000).unwrap();
+        assert!(!locks.refresh("foreign", 30_000).unwrap());
+        write_lock_file(
+            &locks.path("status"),
+            std::process::id(),
+            now_millis(),
+            30_000,
+        )
+        .unwrap();
+        assert!(locks.refresh("status", 30_000).unwrap());
+        assert_no_stray_temp_files(&dir);
+    }
+
+    #[test]
+    fn concurrent_refreshes_keep_single_owner() {
+        let (dir, _guard) = tmp_dir();
+        let locks = Locks::new(&dir);
+        write_lock_file(
+            &locks.path("status"),
+            std::process::id(),
+            now_millis(),
+            30_000,
+        )
+        .unwrap();
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let locks = locks.clone();
+            handles.push(std::thread::spawn(move || locks.refresh("status", 30_000)));
+        }
+        for h in handles {
+            assert!(
+                h.join().unwrap().unwrap(),
+                "every same-process refresh must report success"
+            );
+        }
+        let info = read_lock(&locks.path("status")).unwrap().unwrap();
+        assert_eq!(info.pid, std::process::id());
+        assert_eq!(info.ttl_ms, 30_000);
+        assert_no_stray_temp_files(&dir);
     }
 
     #[tokio::test]

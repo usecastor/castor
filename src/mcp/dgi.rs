@@ -51,6 +51,19 @@
 //! `dgi_require_calibration == true` fails closed with `DgiCalibrationError`.
 //! When calibration lookup runs, a malformed/invalid registry is a hard
 //! `DgiCalibrationError` even under the default policy (it never fails open).
+//! A matching record is usable only when its holdout quality at
+//! `selected_margin` -- precision, recall, F1 and false-reject rate
+//! recomputed from the `confusion.holdout.at_selected_margin` counts, never
+//! trusted from stored floats -- meets the quantified floor: recall `>=`
+//! [`MIN_HOLDOUT_RECALL`] (0.50) and false-reject rate `<=`
+//! [`MAX_FALSE_REJECT_RATE`] (0.05). A missing record, a record without
+//! holdout evidence, and a record below the floor are all bypassed by
+//! default (no pre-dispatch inference call; a clear bypass status carrying
+//! the computed diagnostics) unless an explicit `dgi_reject_margin`
+//! override forces the probe on. Malformed holdout evidence (counts/metrics
+//! that do not recompute, or a margin/split that does not match
+//! `selected_margin`) is a hard `DgiCalibrationError` even under the
+//! default policy.
 //! `finish_reason` `"length"` or `"stop"` both accept. When a backend omits
 //! logprobs the decode falls back to a token-0 / `content` prefix scan,
 //! failing closed unless `dgi_fail_open` is set.
@@ -141,6 +154,15 @@ pub const CALIBRATION_RESULTS_PATH: &str = "evals/dgi/calibration_results.json";
 pub const CALIBRATION_REGISTRY_SCHEMA_VERSION: u64 = 2;
 pub const CALIBRATION_FIT_SPLIT: &str = "calibration";
 pub const CALIBRATION_EVAL_SPLIT: &str = "holdout";
+/// Minimum holdout recall (at `selected_margin`) a calibration record must
+/// achieve to be usable by default. A record catching only a small minority
+/// of overloaded dispatches (the shipped `muse-glimmer-1.5-30b` record at
+/// margin `-1.0` catches 1/10, recall 0.10) must not burn a pre-dispatch
+/// inference call per dispatch: resolution bypasses it by default.
+pub const MIN_HOLDOUT_RECALL: f64 = 0.50;
+/// Maximum holdout false-reject rate (at `selected_margin`) a calibration
+/// record may have to be usable by default, mirroring the calibration
+/// fit-split constraint.
 pub const MAX_FALSE_REJECT_RATE: f64 = 0.05;
 
 fn is_sha256_hex(value: &str) -> bool {
@@ -163,13 +185,40 @@ pub enum CalibrationError {
     NoMatchingRecord(String),
     /// Explicit `dgi_reject_margin` override is not a finite number.
     InvalidExplicitMargin(String),
+    /// A record matched the model and current identity, but its holdout
+    /// quality at `selected_margin` is missing or below the quantified
+    /// floor (recall `<` [`MIN_HOLDOUT_RECALL`] or false-reject rate `>`
+    /// [`MAX_FALSE_REJECT_RATE`]). The message carries the computed
+    /// precision/recall/F1/FRR diagnostics (or the no-evidence note).
+    BelowHoldoutQualityFloor(String),
 }
 
 impl CalibrationError {
-    /// True only for the policy-controlled missing-record case (default
-    /// fail-open; strict via `dgi_require_calibration`).
+    /// True for every "no usable calibration" case under the default
+    /// policy: no matching record, or a matching record whose holdout
+    /// quality at `selected_margin` is missing/below the floor (default
+    /// fail-open/bypass; strict via `dgi_require_calibration` fails
+    /// closed). The worker's `dgi_calibration_failure_fails_closed` treats
+    /// this exactly like a missing record, so a below-floor record never
+    /// burns a pre-dispatch inference call by default.
     pub fn is_missing_record(&self) -> bool {
-        matches!(self, Self::NoMatchingRecord(_))
+        matches!(
+            self,
+            Self::NoMatchingRecord(_) | Self::BelowHoldoutQualityFloor(_)
+        )
+    }
+
+    /// True only for the holdout quality-floor case.
+    pub fn is_below_holdout_quality_floor(&self) -> bool {
+        matches!(self, Self::BelowHoldoutQualityFloor(_))
+    }
+
+    /// True when the DGI probe must be bypassed by default rather than run
+    /// (missing record or below-floor record): no inference call is spent
+    /// on a probe whose calibration cannot be proven usable. An explicit
+    /// `dgi_reject_margin` override never reaches this variant.
+    pub fn is_bypassable(&self) -> bool {
+        self.is_missing_record()
     }
 }
 
@@ -180,16 +229,251 @@ impl std::fmt::Display for CalibrationError {
             Self::InvalidGoldenSet(msg) => write!(f, "{msg}"),
             Self::NoMatchingRecord(msg) => write!(f, "{msg}"),
             Self::InvalidExplicitMargin(msg) => write!(f, "{msg}"),
+            Self::BelowHoldoutQualityFloor(msg) => write!(f, "{msg}"),
         }
     }
 }
 
 impl std::error::Error for CalibrationError {}
 
-/// Validate the calibration registry document's schema and selection policy.
-/// This checks structure/policy only; it does not require records to exist
-/// (an empty registry is valid until the live sweep ships records).
+
+/// Holdout quality of one calibration record at its `selected_margin`,
+/// recomputed from the confusion counts (`tp`/`fp`/`tn`/`fn`) in
+/// `confusion.holdout.at_selected_margin`. Stored `precision`/`recall`/
+/// `f1`/`false_reject_rate` floats are only cross-checked against the
+/// recomputed values; a record whose stored metrics disagree with its
+/// counts is malformed, never trusted.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HoldoutQuality {
+    pub margin: f64,
+    pub tp: u64,
+    pub fp: u64,
+    pub tn: u64,
+    pub fn_: u64,
+    pub precision: f64,
+    pub recall: f64,
+    pub f1: f64,
+    pub false_reject_rate: f64,
+}
+
+impl HoldoutQuality {
+    /// Recompute all four metrics from raw confusion counts. An empty
+    /// denominator yields 0.0, so a holdout with no overloaded examples
+    /// cannot prove recall and fails the floor instead of dividing by
+    /// zero or passing vacuously.
+    pub fn from_counts(margin: f64, tp: u64, fp: u64, tn: u64, fn_: u64) -> Self {
+        // Totals in `u128` (not `u64::saturating_add`): two `u64::MAX`
+        // counts saturate a `u64` denominator to `u64::MAX`, collapsing
+        // e.g. recall `(MAX - 1) / MAX` to `1.0` and letting a holdout
+        // that is wrong on almost every positive example meet the floor.
+        // The `u128` sums convert to `f64` only after the addition, so
+        // the ratio reflects the true denominator.
+        let pred_pos = tp as u128 + fp as u128;
+        let actual_pos = tp as u128 + fn_ as u128;
+        let actual_neg = fp as u128 + tn as u128;
+        let precision = if pred_pos == 0 { 0.0 } else { tp as f64 / pred_pos as f64 };
+        let recall = if actual_pos == 0 { 0.0 } else { tp as f64 / actual_pos as f64 };
+        let f1 = if precision + recall == 0.0 { 0.0 } else { 2.0 * precision * recall / (precision + recall) };
+        let false_reject_rate = if actual_neg == 0 { 0.0 } else { fp as f64 / actual_neg as f64 };
+        Self { margin, tp, fp, tn, fn_, precision, recall, f1, false_reject_rate }
+    }
+
+    /// Exact integer form of `recall >= MIN_HOLDOUT_RECALL` (pinned at
+    /// 0.50 = 1/2). The `f64` recall cannot decide this: a ratio such as
+    /// `(u64::MAX - 1) / (2 * u64::MAX - 1)` is `0.5 - 1.4e-20` exactly,
+    /// but its nearest `f64` is `0.5`, so any `f64` comparison (with or
+    /// without a 1e-12 tolerance) would admit it. Cross-multiplying in
+    /// `u128` keeps the boundary exact.
+    fn recall_meets_floor(&self) -> bool {
+        2 * (self.tp as u128) >= self.tp as u128 + self.fn_ as u128
+    }
+
+    /// Exact integer form of `false_reject_rate <= MAX_FALSE_REJECT_RATE`
+    /// (pinned at 0.05 = 1/20), for the same reason as
+    /// [`Self::recall_meets_floor`].
+    fn false_reject_within_maximum(&self) -> bool {
+        20 * (self.fp as u128) <= self.fp as u128 + self.tn as u128
+    }
+
+    /// True when both positive and negative holdout classes are non-empty,
+    /// recall meets [`MIN_HOLDOUT_RECALL`], and the false-reject rate stays
+    /// within [`MAX_FALSE_REJECT_RATE`]. The threshold comparisons use
+    /// exact integer arithmetic on the counts, not the rounded `f64`
+    /// metrics, so ratios that merely *round* to the boundary fail.
+    pub fn meets_floor(&self) -> bool {
+        (self.tp as u128 + self.fn_ as u128) > 0
+            && (self.fp as u128 + self.tn as u128) > 0
+            && self.recall_meets_floor()
+            && self.false_reject_within_maximum()
+    }
+
+    /// Human-readable floor violations (empty when [`Self::meets_floor`]).
+    pub fn below_floor_reasons(&self) -> Vec<String> {
+        let mut reasons = Vec::new();
+        if (self.tp as u128 + self.fn_ as u128) == 0 {
+            reasons.push("holdout has no positive examples (tp + fn == 0)".to_string());
+        }
+        if (self.fp as u128 + self.tn as u128) == 0 {
+            reasons.push("holdout has no negative examples (fp + tn == 0)".to_string());
+        }
+        if !self.recall_meets_floor() {
+            reasons.push(format!("holdout recall {} < MIN_HOLDOUT_RECALL {}", self.recall, MIN_HOLDOUT_RECALL));
+        }
+        if !self.false_reject_within_maximum() {
+            reasons.push(format!("holdout false_reject_rate {} > MAX_FALSE_REJECT_RATE {}", self.false_reject_rate, MAX_FALSE_REJECT_RATE));
+        }
+        reasons
+    }
+
+    /// One-line diagnostic carrying every computed metric and the counts
+    /// they came from, for bypass/validation messages.
+    pub fn diagnostic(&self) -> String {
+        format!(
+            "holdout precision={} recall={} f1={} false_reject_rate={} (tp={} fp={} tn={} fn={} margin={})",
+            self.precision, self.recall, self.f1, self.false_reject_rate, self.tp, self.fp, self.tn, self.fn_, self.margin
+        )
+    }
+
+    /// Structured form attached to `DgiCalibration::identity_json`.
+    pub fn to_json(&self) -> serde_json::Value {
+        json!({
+            "margin": self.margin,
+            "tp": self.tp,
+            "fp": self.fp,
+            "tn": self.tn,
+            "fn": self.fn_,
+            "precision": self.precision,
+            "recall": self.recall,
+            "f1": self.f1,
+            "false_reject_rate": self.false_reject_rate,
+        })
+    }
+}
+
+enum HoldoutEvidence {
+    Pass(HoldoutQuality),
+    BelowFloor(HoldoutQuality),
+    /// No `confusion.holdout.at_selected_margin` entry (or an empty one):
+    /// no proof of quality. Resolution bypasses; bare schema validation
+    /// alone does not reject legacy evidence-less records.
+    NoEvidence,
+    /// Entry present but not a complete, self-consistent confusion
+    /// record at `selected_margin` for the holdout split.
+    Malformed(String),
+}
+
+fn holdout_evidence_from_record(record: &serde_json::Value, selected_margin: f64) -> HoldoutEvidence {
+    let Some(confusion) = record.get("confusion").and_then(|v| v.as_object()) else {
+        return HoldoutEvidence::NoEvidence;
+    };
+    let Some(holdout) = confusion.get(CALIBRATION_EVAL_SPLIT).and_then(|v| v.as_object()) else {
+        return HoldoutEvidence::NoEvidence;
+    };
+    let Some(at_selected) = holdout.get("at_selected_margin") else {
+        return HoldoutEvidence::NoEvidence;
+    };
+    let Some(at_selected) = at_selected.as_object() else {
+        return HoldoutEvidence::Malformed("confusion.holdout.at_selected_margin must be an object".to_string());
+    };
+    if at_selected.is_empty() {
+        return HoldoutEvidence::NoEvidence;
+    }
+    let malformed = |msg: String| HoldoutEvidence::Malformed(msg);
+    if at_selected.get("split").and_then(|v| v.as_str()) != Some(CALIBRATION_EVAL_SPLIT) {
+        return malformed(format!("confusion.holdout.at_selected_margin.split must be `{CALIBRATION_EVAL_SPLIT}`"));
+    }
+    let Some(entry_margin) = at_selected.get("margin").and_then(|v| v.as_f64()) else {
+        return malformed("confusion.holdout.at_selected_margin is missing a numeric margin".to_string());
+    };
+    if !entry_margin.is_finite()
+        || !selected_margin.is_finite()
+        || (entry_margin - selected_margin).abs() > 1e-12
+    {
+        return malformed(format!(
+            "confusion.holdout.at_selected_margin.margin {entry_margin} does not match selected_margin {selected_margin}"
+        ));
+    }
+    let count = |field: &str| -> Result<u64, HoldoutEvidence> {
+        at_selected
+            .get(field)
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| HoldoutEvidence::Malformed(format!(
+                "confusion.holdout.at_selected_margin.{field} must be a non-negative integer"
+            )))
+    };
+    let (tp, fp, tn, fn_) = match (count("tp"), count("fp"), count("tn"), count("fn")) {
+        (Ok(tp), Ok(fp), Ok(tn), Ok(fn_)) => (tp, fp, tn, fn_),
+        (Err(e), _, _, _) | (_, Err(e), _, _) | (_, _, Err(e), _) | (_, _, _, Err(e)) => return e,
+    };
+    let quality = HoldoutQuality::from_counts(selected_margin, tp, fp, tn, fn_);
+    // Stored floats, when present, must be finite, in [0, 1], and agree
+    // with the recomputed metrics: never trust them over the counts.
+    for (field, recomputed) in [
+        ("precision", quality.precision),
+        ("recall", quality.recall),
+        ("f1", quality.f1),
+        ("false_reject_rate", quality.false_reject_rate),
+    ] {
+        if let Some(stored) = at_selected.get(field) {
+            match stored.as_f64() {
+                Some(v) if v.is_finite() && (0.0..=1.0).contains(&v) && (v - recomputed).abs() <= 1e-9 => {}
+                _ => {
+                    return malformed(format!(
+                        "confusion.holdout.at_selected_margin.{field} {stored} does not match the value {recomputed} recomputed from tp/fp/tn/fn"
+                    ));
+                }
+            }
+        }
+    }
+    if quality.meets_floor() { HoldoutEvidence::Pass(quality) } else { HoldoutEvidence::BelowFloor(quality) }
+}
+
+/// Compute holdout quality at `selected_margin` from a record's
+/// `confusion.holdout.at_selected_margin` counts. `Err` when there is no
+/// usable holdout evidence or the evidence is malformed; `Ok` reports the
+/// computed metrics even when they fall below the floor -- callers must
+/// check [`HoldoutQuality::meets_floor`].
+pub fn holdout_quality_at_selected_margin(record: &serde_json::Value, selected_margin: f64) -> Result<HoldoutQuality, String> {
+    match holdout_evidence_from_record(record, selected_margin) {
+        HoldoutEvidence::Pass(q) | HoldoutEvidence::BelowFloor(q) => Ok(q),
+        HoldoutEvidence::NoEvidence => Err(format!(
+            "no holdout evidence at selected_margin {selected_margin} (confusion.holdout.at_selected_margin is missing or empty)"
+        )),
+        HoldoutEvidence::Malformed(msg) => Err(msg),
+    }
+}
+
+/// Validate the calibration registry document's schema, selection policy,
+/// and -- for every record carrying holdout evidence -- count/float
+/// consistency at `selected_margin`. Schema-valid records that fall below
+/// the holdout quality floor (or carry no holdout evidence yet) pass this
+/// check so historical records remain inspectable; runtime resolution
+/// (`resolve_calibration`) returns `BelowHoldoutQualityFloor` and bypasses
+/// the DGI probe by default.
 pub fn validate_calibration_registry_json(registry_json: &str) -> Result<(), String> {
+    validate_calibration_registry_schema(registry_json)?;
+    let registry: serde_json::Value =
+        serde_json::from_str(registry_json).map_err(|e| format!("malformed JSON: {e}"))?;
+    let Some(records) = registry.get("records").and_then(|v| v.as_array()) else {
+        return Ok(());
+    };
+    for (index, record) in records.iter().enumerate() {
+        let model_id = record.get("model_id").and_then(|v| v.as_str()).unwrap_or("<missing model_id>");
+        let Some(selected_margin) = record.get("selected_margin").and_then(|v| v.as_f64()) else {
+            continue; // schema validation already rejected a non-finite margin
+        };
+        if let HoldoutEvidence::Malformed(msg) = holdout_evidence_from_record(record, selected_margin) {
+            return Err(format!("record {index} (`{model_id}`): holdout quality evidence at selected_margin {selected_margin} is invalid: {msg}"));
+        }
+    }
+    Ok(())
+}
+
+/// Structural/policy validation only (no holdout quality floor): used by
+/// resolution, which enforces the floor per matching record so a
+/// below-floor record becomes a bypassable error rather than a hard
+/// invalid-registry error for unrelated models.
+fn validate_calibration_registry_schema(registry_json: &str) -> Result<(), String> {
     let registry: serde_json::Value =
         serde_json::from_str(registry_json).map_err(|e| format!("malformed JSON: {e}"))?;
     let obj = registry
@@ -429,6 +713,9 @@ pub struct DgiCalibration {
     pub probe_shape_sha256: String,
     /// Per-split SHA-256 pins of the current golden set.
     pub split_hashes: BTreeMap<String, String>,
+    /// Holdout quality at the effective margin when it came from a
+    /// calibration record (`None` for an explicit margin override).
+    pub holdout_quality: Option<HoldoutQuality>,
 }
 
 impl DgiCalibration {
@@ -441,6 +728,7 @@ impl DgiCalibration {
             "rubric_sha256": self.rubric_sha256,
             "probe_shape_sha256": self.probe_shape_sha256,
             "split_hashes": self.split_hashes,
+            "holdout_quality": self.holdout_quality.map(|q| q.to_json()),
         })
     }
 
@@ -452,7 +740,7 @@ impl DgiCalibration {
             .map(|(k, v)| format!("{k}={v}"))
             .collect::<Vec<_>>()
             .join(",");
-        format!(
+        let base = format!(
             "model_id={} source={} margin={} rubric_sha256={} probe_shape_sha256={} split_hashes=[{}]",
             self.model_id,
             self.source,
@@ -460,7 +748,11 @@ impl DgiCalibration {
             self.rubric_sha256,
             self.probe_shape_sha256,
             splits
-        )
+        );
+        match self.holdout_quality {
+            Some(q) => format!("{base} holdout_quality=[{}]", q.diagnostic()),
+            None => base,
+        }
     }
 }
 
@@ -495,7 +787,10 @@ pub fn resolve_calibration_from_json(
     let rubric = rubric_sha256();
     let probe = probe_shape_sha256(config);
 
-    if config.dgi_reject_margin_explicit {
+    // An explicit `dgi_reject_margin` is the force-on override: it wins
+    // before any calibration lookup, registry validation, or holdout
+    // quality-floor check (see `Config::dgi_force_calibration_override`).
+    if config.dgi_force_calibration_override() {
         if !config.dgi_reject_margin.is_finite() {
             return Err(CalibrationError::InvalidExplicitMargin(
                 "explicit dgi_reject_margin is not a finite number".to_string(),
@@ -508,10 +803,14 @@ pub fn resolve_calibration_from_json(
             rubric_sha256: rubric,
             probe_shape_sha256: probe,
             split_hashes,
+            holdout_quality: None,
         });
     }
 
-    validate_calibration_registry_json(registry_json).map_err(|e| {
+    // Schema/policy only here: the holdout floor is enforced per matching
+    // record below as a bypassable BelowHoldoutQualityFloor, not as a hard
+    // invalid-registry error for every model in the registry.
+    validate_calibration_registry_schema(registry_json).map_err(|e| {
         CalibrationError::InvalidRegistry(format!("calibration registry is invalid: {e}"))
     })?;
     let registry: serde_json::Value = serde_json::from_str(registry_json).map_err(|e| {
@@ -557,14 +856,47 @@ pub fn resolve_calibration_from_json(
                 "calibration record for model `{model_id}` has a non-finite selected_margin"
             )));
         }
-        return Ok(DgiCalibration {
-            model_id: model_id.to_string(),
-            margin,
-            source: "calibration_record".to_string(),
-            rubric_sha256: rubric,
-            probe_shape_sha256: probe,
-            split_hashes,
-        });
+        match holdout_evidence_from_record(record, margin) {
+            HoldoutEvidence::Pass(quality) => {
+                return Ok(DgiCalibration {
+                    model_id: model_id.to_string(),
+                    margin,
+                    source: "calibration_record".to_string(),
+                    rubric_sha256: rubric,
+                    probe_shape_sha256: probe,
+                    split_hashes,
+                    holdout_quality: Some(quality),
+                });
+            }
+            HoldoutEvidence::BelowFloor(quality) => {
+                tracing::warn!(
+                    model_id = %model_id,
+                    margin,
+                    diagnostic = %quality.diagnostic(),
+                    "[dgi] calibration record bypassed: holdout quality floor not met (recall < {MIN_HOLDOUT_RECALL} or false_reject_rate > {MAX_FALSE_REJECT_RATE}); probe disabled by default"
+                );
+                return Err(CalibrationError::BelowHoldoutQualityFloor(format!(
+                    "DGI probe bypassed for model `{model_id}`: holdout quality floor not met at selected_margin {margin} -- {}; requires recall >= {MIN_HOLDOUT_RECALL} and false_reject_rate <= {MAX_FALSE_REJECT_RATE} (below floor: {}); set dgi_reject_margin explicitly (CASTOR_DGI_REJECT_MARGIN) to force the probe, or regenerate evals/dgi/calibration_results.json",
+                    quality.diagnostic(),
+                    quality.below_floor_reasons().join("; ")
+                )));
+            }
+            HoldoutEvidence::NoEvidence => {
+                tracing::warn!(
+                    model_id = %model_id,
+                    margin,
+                    "[dgi] calibration record bypassed: no holdout evidence at selected_margin; quality floor cannot be verified, probe disabled by default"
+                );
+                return Err(CalibrationError::BelowHoldoutQualityFloor(format!(
+                    "DGI probe bypassed for model `{model_id}`: no holdout evidence at selected_margin {margin} (confusion.holdout.at_selected_margin missing or empty), so the holdout quality floor (recall >= {MIN_HOLDOUT_RECALL}, false_reject_rate <= {MAX_FALSE_REJECT_RATE}) cannot be verified; set dgi_reject_margin explicitly (CASTOR_DGI_REJECT_MARGIN) to force the probe, or regenerate evals/dgi/calibration_results.json"
+                )));
+            }
+            HoldoutEvidence::Malformed(msg) => {
+                return Err(CalibrationError::InvalidRegistry(format!(
+                    "calibration record for model `{model_id}` has invalid holdout evidence at selected_margin {margin}: {msg}"
+                )));
+            }
+        }
     }
 
     let stale_note = if stale_diagnostics.is_empty() {
@@ -575,8 +907,8 @@ pub fn resolve_calibration_from_json(
     Err(CalibrationError::NoMatchingRecord(format!(
         "no matching DGI calibration record for model `{model_id}` \
          (rubric_sha256={rubric}, probe_shape_sha256={probe}, splits={split_hashes:?}){stale_note}; \
-         set CASTOR_DGI_REJECT_MARGIN or dgi_reject_margin explicitly, or regenerate \
-         evals/dgi/calibration_results.json with tests/dgi_calibration.rs"
+         DGI probe is bypassed by default (no inference call) unless dgi_reject_margin is set explicitly, \
+         or regenerate evals/dgi/calibration_results.json with tests/dgi_calibration.rs"
     )))
 }
 
@@ -628,10 +960,13 @@ fn calibration_record_identity_mismatches(
     issues
 }
 
-/// Validate the registry's schema/selection policy AND that every record's
-/// rubric hash, probe-shape hash, and golden split hashes match the current
-/// runtime identity for `config` and `golden_json`. Stale records fail this
-/// check loudly; runtime resolution skips them and never applies their margin.
+/// Validate the registry's schema/selection policy, holdout evidence
+/// consistency, AND that every record's rubric hash, probe-shape hash,
+/// and golden split hashes match the current runtime identity for `config`
+/// and `golden_json`. Stale or malformed records fail this check loudly;
+/// schema-valid below-floor (or evidence-less) records pass identity
+/// validation while runtime resolution (`resolve_calibration`) returns
+/// `BelowHoldoutQualityFloor` and bypasses the probe by default.
 pub fn validate_calibration_registry_for_config(
     registry_json: &str,
     golden_json: &str,
@@ -660,6 +995,14 @@ pub fn validate_calibration_registry_for_config(
             return Err(format!(
                 "record {index} (`{model_id}`) is stale against the current golden/rubric/probe-shape identity: {}",
                 mismatches.join("; ")
+            ));
+        }
+        let Some(selected_margin) = record.get("selected_margin").and_then(|v| v.as_f64()) else {
+            continue;
+        };
+        if let HoldoutEvidence::Malformed(msg) = holdout_evidence_from_record(record, selected_margin) {
+            return Err(format!(
+                "record {index} (`{model_id}`) has invalid holdout evidence at selected_margin {selected_margin}: {msg}"
             ));
         }
     }
@@ -1235,7 +1578,31 @@ pub async fn evaluate_configured_model_probe_with_metrics(
     prompt: &str,
     http: &reqwest::Client,
 ) -> Result<DgiEvaluation, String> {
-    let calibration = resolve_calibration(config, model).map_err(|e| e.to_string())?;
+    let calibration = match resolve_calibration(config, model) {
+        Ok(calibration) => calibration,
+        Err(err) if err.is_bypassable() && !config.dgi_require_calibration => {
+            // Missing or below-floor calibration: bypass cleanly by
+            // default -- admit without spending a pre-dispatch inference
+            // call, with the computed diagnostics in the log. Strict
+            // mode (`dgi_require_calibration`) falls through to `Err`
+            // below and fails closed instead.
+            tracing::warn!(
+                model = %model,
+                error = %err,
+                "[dgi] calibration bypass: admitting dispatch without probing (no inference call); set dgi_reject_margin explicitly to force the probe"
+            );
+            return Ok(DgiEvaluation {
+                verdict: DgiVerdict::Admit,
+                margin: None,
+                source: if err.is_below_holdout_quality_floor() {
+                    "holdout_quality_floor_bypass"
+                } else {
+                    "calibration_missing_bypass"
+                },
+            });
+        }
+        Err(err) => return Err(err.to_string()),
+    };
     evaluate_configured_model_probe_with_margin(config, model, prompt, calibration.margin, http)
         .await
 }
@@ -2890,6 +3257,33 @@ mod tests {
                         "criterion": "maximize calibration recall subject to false_reject_rate <= max_false_reject_rate; tie-break lower margin",
                     })
                 });
+                // Honest default holdout evidence at this record's own
+                // selected_margin: tp=9, fp=1, tn=90, fn=1 gives
+                // precision=recall=f1=0.9 and FRR=1/91, above the floor.
+                let selected_margin = obj
+                    .get("selected_margin")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
+                let quality = HoldoutQuality::from_counts(selected_margin, 9, 1, 90, 1);
+                obj.entry("confusion".to_string()).or_insert_with(|| {
+                    json!({
+                        "holdout": {
+                            "at_selected_margin": {
+                                "split": CALIBRATION_EVAL_SPLIT,
+                                "margin": quality.margin,
+                                "tp": quality.tp,
+                                "fp": quality.fp,
+                                "tn": quality.tn,
+                                "fn": quality.fn_,
+                                "precision": quality.precision,
+                                "recall": quality.recall,
+                                "f1": quality.f1,
+                                "false_reject_rate": quality.false_reject_rate,
+                            },
+                            "sweep": [],
+                        }
+                    })
+                });
             }
         }
         serde_json::to_string(&json!({
@@ -2979,8 +3373,10 @@ mod tests {
         assert_ne!(splits["calibration"], splits["holdout"]);
 
         let cfg = calibration_test_config();
-        // No record is shipped until a live sweep runs; a foreign model is
-        // refused by default rather than silently inheriting a default margin.
+        // A foreign model is refused by default rather than silently
+        // inheriting a default margin (the shipped record, if any, is
+        // governed by the holdout quality floor -- see
+        // `embedded_shipped_record_fails_holdout_quality_floor`).
         let err = resolve_calibration(&cfg, "uncalibrated-model").unwrap_err();
         assert!(err.is_missing_record(), "{err}");
         assert!(
@@ -3018,4 +3414,177 @@ mod tests {
         assert_eq!(resolved.source, "explicit_override");
         assert_eq!(resolved.model_id, "model-a");
     }
+    fn record_with_holdout(model_id: &str, margin: f64, tp: u64, fp: u64, tn: u64, fn_: u64) -> serde_json::Value {
+        let q = HoldoutQuality::from_counts(margin, tp, fp, tn, fn_);
+        json!({
+            "model_id": model_id,
+            "selected_margin": margin,
+            "confusion": {
+                "holdout": {
+                    "at_selected_margin": {
+                        "split": CALIBRATION_EVAL_SPLIT,
+                        "margin": q.margin,
+                        "tp": q.tp, "fp": q.fp, "tn": q.tn, "fn": q.fn_,
+                        "precision": q.precision, "recall": q.recall, "f1": q.f1,
+                        "false_reject_rate": q.false_reject_rate,
+                    },
+                    "sweep": [],
+                }
+            },
+        })
+    }
+
+    #[test]
+    fn holdout_quality_is_recomputed_from_counts_not_stored_metrics() {
+        // The shipped muse-glimmer counts (tp=1, fp=6, tn=183, fn=9):
+        // recall 0.10, precision 1/7, F1 0.1176..., FRR 6/189.
+        let mut record = record_with_holdout("muse-glimmer-1.5-30b", -1.0, 1, 6, 183, 9);
+        // Lie in every stored float: the counts must win.
+        let entry = &mut record["confusion"]["holdout"]["at_selected_margin"];
+        entry["precision"] = json!(1.0);
+        entry["recall"] = json!(1.0);
+        entry["f1"] = json!(1.0);
+        entry["false_reject_rate"] = json!(0.0);
+        assert!(holdout_quality_at_selected_margin(&record, -1.0).is_err(), "stored-metric lies must be rejected, not trusted");
+        // With honest stored floats, computed metrics match and the floor fails on recall only.
+        let record = record_with_holdout("muse-glimmer-1.5-30b", -1.0, 1, 6, 183, 9);
+        let q = holdout_quality_at_selected_margin(&record, -1.0).unwrap();
+        assert!((q.precision - 1.0 / 7.0).abs() < 1e-12, "{q:?}");
+        assert!((q.recall - 0.1).abs() < 1e-12, "{q:?}");
+        assert!((q.f1 - 0.11764705882352941).abs() < 1e-12, "{q:?}");
+        assert!((q.false_reject_rate - 6.0 / 189.0).abs() < 1e-12, "{q:?}");
+        assert!(!q.meets_floor());
+        assert_eq!(q.below_floor_reasons().len(), 1);
+        assert!(q.below_floor_reasons()[0].contains("recall"));
+    }
+
+    #[test]
+    fn holdout_quality_floor_boundaries() {
+        assert_eq!(MIN_HOLDOUT_RECALL, 0.50);
+        assert_eq!(MAX_FALSE_REJECT_RATE, 0.05);
+        // Recall exactly at the floor and FRR exactly at the cap pass.
+        assert!(HoldoutQuality::from_counts(0.0, 5, 0, 95, 5).meets_floor()); // recall 0.5, FRR 0.0
+        assert!(HoldoutQuality::from_counts(0.0, 10, 5, 95, 0).meets_floor()); // recall 1.0, FRR 0.05
+        // Just below recall, or just above FRR, fails.
+        assert!(!HoldoutQuality::from_counts(0.0, 49, 0, 100, 51).meets_floor());
+        assert!(!HoldoutQuality::from_counts(0.0, 10, 6, 95, 0).meets_floor()); // FRR 6/101 > 0.05
+        // No overloaded examples cannot prove recall.
+        assert!(!HoldoutQuality::from_counts(0.0, 0, 0, 100, 0).meets_floor());
+    }
+
+    #[test]
+    fn resolve_bypasses_below_floor_record_by_default_and_explicit_margin_forces_it() {
+        let cfg = calibration_test_config();
+        let golden = mini_golden_json();
+        let golden_json = serde_json::to_string(&golden).unwrap();
+        let split_hashes = golden_split_hashes_from_value(&golden).unwrap();
+        let registry_json = test_registry_json(&cfg, &split_hashes, vec![record_with_holdout("model-a", -1.0, 1, 6, 183, 9)]);
+        let err = resolve_calibration_from_json(&registry_json, &golden_json, &cfg, "model-a").unwrap_err();
+        assert!(matches!(err, CalibrationError::BelowHoldoutQualityFloor(_)), "{err:?}");
+        assert!(err.is_below_holdout_quality_floor() && err.is_bypassable() && err.is_missing_record(), "{err}");
+        for needle in ["precision=", "recall=0.1", "f1=", "false_reject_rate=", "MIN_HOLDOUT_RECALL"] {
+            assert!(err.to_string().contains(needle), "{needle} in {err}");
+        }
+        // Schema validation accepts schema-valid below-floor records; runtime
+        // resolution enforces the floor and bypasses by default.
+        validate_calibration_registry_json(&registry_json)
+            .expect("schema-valid below-floor record must pass schema validation");
+        // The explicit margin override is the force-on path.
+        let mut override_cfg = cfg;
+        override_cfg.dgi_reject_margin_explicit = true;
+        override_cfg.dgi_reject_margin = -1.0;
+        let resolved = resolve_calibration_from_json(&registry_json, &golden_json, &override_cfg, "model-a").unwrap();
+        assert_eq!(resolved.source, "explicit_override");
+        assert_eq!(resolved.holdout_quality, None);
+    }
+
+    #[test]
+    fn resolve_bypasses_record_without_holdout_evidence_but_schema_allows_it() {
+        let cfg = calibration_test_config();
+        let golden = mini_golden_json();
+        let golden_json = serde_json::to_string(&golden).unwrap();
+        let split_hashes = golden_split_hashes_from_value(&golden).unwrap();
+        let mut registry: serde_json::Value = serde_json::from_str(
+            &test_registry_json(&cfg, &split_hashes, vec![json!({"model_id": "model-a", "selected_margin": 0.5})]),
+        )
+        .unwrap();
+        registry["records"][0].as_object_mut().unwrap().remove("confusion");
+        let registry_json = serde_json::to_string(&registry).unwrap();
+        // Bare schema validation does not require evidence...
+        validate_calibration_registry_json(&registry_json).expect("evidence-less record is schema-valid");
+        // ...but resolution cannot prove the floor, so it bypasses.
+        let err = resolve_calibration_from_json(&registry_json, &golden_json, &cfg, "model-a").unwrap_err();
+        assert!(err.is_below_holdout_quality_floor(), "{err}");
+        assert!(err.to_string().contains("no holdout evidence"), "{err}");
+        // ...and identity validation also accepts schema-valid records while
+        // resolution enforces the floor.
+        validate_calibration_registry_for_config(&registry_json, &golden_json, &cfg)
+            .expect("identity-valid evidence-less record passes schema/identity validation");
+    }
+
+    #[test]
+    fn resolve_rejects_malformed_holdout_evidence_as_invalid_registry() {
+        let cfg = calibration_test_config();
+        let golden = mini_golden_json();
+        let golden_json = serde_json::to_string(&golden).unwrap();
+        let split_hashes = golden_split_hashes_from_value(&golden).unwrap();
+        let mut bad = record_with_holdout("model-a", 0.5, 9, 1, 90, 1);
+        bad["confusion"]["holdout"]["at_selected_margin"]["margin"] = json!(0.25); // != selected_margin
+        let registry_json = test_registry_json(&cfg, &split_hashes, vec![bad]);
+        let err = resolve_calibration_from_json(&registry_json, &golden_json, &cfg, "model-a").unwrap_err();
+        assert!(matches!(err, CalibrationError::InvalidRegistry(_)), "{err:?}");
+        assert!(!err.is_bypassable());
+        assert!(validate_calibration_registry_json(&registry_json).is_err());
+    }
+
+    #[test]
+    fn embedded_shipped_record_fails_holdout_quality_floor() {
+        // The shipped registry's record (if any) must pass schema validation
+        // while runtime resolution enforces the holdout quality floor and
+        // bypasses a below-floor record by default.
+        let shipped: serde_json::Value = serde_json::from_str(EMBEDDED_CALIBRATION_RESULTS).unwrap();
+        let Some(records) = shipped.get("records").and_then(|v| v.as_array()) else {
+            panic!("embedded registry has no records array");
+        };
+        if records.is_empty() {
+            return; // no record to judge
+        }
+        validate_calibration_registry_json(EMBEDDED_CALIBRATION_RESULTS)
+            .expect("embedded shipped record must be schema-valid");
+        let cfg = calibration_test_config();
+        let model_id = records[0]["model_id"].as_str().unwrap();
+        let err = resolve_calibration(&cfg, model_id)
+            .expect_err("shipped below-floor record must bypass DGI by default");
+        assert!(
+            matches!(err, CalibrationError::BelowHoldoutQualityFloor(_)),
+            "expected BelowHoldoutQualityFloor, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("holdout quality floor")
+                || err.to_string().contains("holdout"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn evaluate_bypasses_missing_calibration_without_http_call() {
+        let _guard = CACHE_TEST_LOCK.lock().await;
+        reset_admit_cache_for_tests();
+        let (mut cfg, http, calls) = counting_server().await;
+        cfg.dgi_reject_margin_explicit = false;
+        cfg.dgi_require_calibration = false;
+        let eval = evaluate_configured_model_probe_with_metrics(&cfg, "uncalibrated-model", "task", &http)
+            .await
+            .unwrap();
+        assert_eq!(eval.verdict, DgiVerdict::Admit);
+        assert_eq!(eval.margin, None);
+        assert_eq!(eval.source, "calibration_missing_bypass");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0, "bypass must not spend a probe call");
+        // Strict mode still fails closed instead of bypassing.
+        cfg.dgi_require_calibration = true;
+        assert!(evaluate_configured_model_probe_with_metrics(&cfg, "uncalibrated-model", "task", &http).await.is_err());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        reset_admit_cache_for_tests();
+    }
+
 }

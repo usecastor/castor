@@ -308,11 +308,51 @@ static TASK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 /// within one millisecond.
 static SESSION_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Generate a collision-resistant session id: `castor_session_{epoch_ms}_{seq}`
-/// where `seq` is a process-local monotonic counter shared by every generator.
+/// Per-process entropy seed for session ids, initialised once from the
+/// high-resolution clock mixed with the process id. Two processes starting
+/// at the same millisecond therefore start from different seeds even before
+/// the pid segment is considered.
+static SESSION_NONCE_SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+
+/// SplitMix64 finaliser: a bijective integer mixer used to turn a
+/// process-unique seed plus a monotonic sequence into a nonce that differs
+/// for every distinct sequence value.
+fn splitmix64(mut state: u64) -> u64 {
+    state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+fn session_nonce_seed() -> u64 {
+    *SESSION_NONCE_SEED.get_or_init(|| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        splitmix64(
+            nanos ^ (std::process::id() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ^ 0x243F_6A88_85A3_08D3,
+        )
+    })
+}
+
+/// Generate a collision-resistant session id:
+/// `castor_session_{epoch_ms}_{pid}_{seq}_{nonce}` where `seq` is a
+/// process-wide monotonic counter shared by every generator, `pid` scopes
+/// the id to this process, and `nonce` is a SplitMix64 mix of a per-process
+/// entropy seed with `seq` (bijective in `seq`, so ids are distinct even
+/// when two concurrent processes mint in the same millisecond with the
+/// same starting sequence). The pid + nonce segments make a cross-process
+/// collision impossible without also colliding on process, seed, and
+/// sequence; `allocate_session_id` still claims the id atomically on disk
+/// as a final guard.
 pub fn generate_session_id() -> String {
     let seq = SESSION_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    format!("castor_session_{}_{}", now_ms(), seq)
+    let pid = std::process::id();
+    let nonce = splitmix64(session_nonce_seed() ^ seq.wrapping_add(0x9E37_79B9_7F4A_7C15));
+    format!("castor_session_{}_{pid}_{seq}_{nonce:016x}", now_ms())
 }
 
 /// Sanitize session_id or prompt into a clean, concise slug.
@@ -498,6 +538,19 @@ impl TaskRegistry {
         let prompt_str = prompt.into();
         let cwd_str = cwd.into();
         let session_id_str = session_id.into();
+
+        // Defensive validation at the registry boundary: a caller-supplied
+        // `session_id` names a directory under `state/sessions`, so reject
+        // traversal / separator / drive / reserved / control characters with
+        // the same strict validator `create_child` uses, before any id is
+        // minted or record persisted. This must not rely on the MCP layer
+        // having validated first.
+        crate::tools::delegate::validate_session_id(&session_id_str).map_err(|reason| {
+            RegistryError::InvalidSessionId {
+                session_id: session_id_str.clone(),
+                reason,
+            }
+        })?;
 
         // Guaranteed collision-proof: generate task ID and ensure disk uniqueness.
         let mut id = generate_task_id(&session_id_str, &prompt_str);
@@ -1361,6 +1414,74 @@ mod tests {
         // List contains it.
         let all = reg.list().await;
         assert!(all.iter().any(|r| r.id == id));
+    }
+
+    #[tokio::test]
+    async fn create_rejects_unsafe_session_ids() {
+        let (state, _guard) = tmp_state();
+        let reg = TaskRegistry::new(&state);
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../escape",
+            "a/b",
+            "a\\b",
+            "/absolute",
+            "C:\\abs",
+            "C:drive",
+            "\\\\server\\share",
+            "bad id",
+            "bad\nid",
+            "bad\u{0}id",
+            "CON",
+            "con.txt",
+            "COM1",
+            "lpt9.log",
+            &"x".repeat(crate::tools::delegate::MAX_SESSION_ID_BYTES + 1),
+        ] {
+            let err = reg.create("p", "/tmp", bad).await.unwrap_err();
+            match err {
+                RegistryError::InvalidSessionId { reason, .. } => {
+                    assert!(!reason.is_empty());
+                }
+                other => panic!("'{bad}' must be InvalidSessionId, got {other:?}"),
+            }
+        }
+        assert!(reg.list().await.is_empty(), "no rejected task may be persisted");
+    }
+
+    #[test]
+    fn generate_session_id_includes_pid_and_nonce_and_is_unique() {
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..1000 {
+            let id = generate_session_id();
+            assert!(
+                crate::tools::delegate::validate_session_id(&id).is_ok(),
+                "generated id must pass the strict validator: {id}"
+            );
+            let parts: Vec<&str> = id.split('_').collect();
+            assert_eq!(
+                parts.len(),
+                6,
+                "castor_session_{{ms}}_{{pid}}_{{seq}}_{{nonce}}: {id}"
+            );
+            assert!(parts[2].parse::<u64>().is_ok(), "ms slot: {id}");
+            assert_eq!(
+                parts[3],
+                std::process::id().to_string(),
+                "pid segment must scope the id to this process: {id}"
+            );
+            assert!(parts[4].parse::<u64>().is_ok(), "seq slot: {id}");
+            let nonce = parts[5];
+            assert_eq!(nonce.len(), 16, "nonce must be 16 hex chars: {id}");
+            assert!(
+                nonce.chars().all(|c| c.is_ascii_hexdigit()),
+                "nonce must be hex: {id}"
+            );
+            assert!(seen.insert(id), "duplicate generated session id");
+        }
+        assert_eq!(seen.len(), 1000);
     }
 
     #[tokio::test]
