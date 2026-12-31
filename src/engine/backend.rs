@@ -158,6 +158,25 @@ pub(crate) fn props_candidates(config: &Config) -> Vec<String> {
     out
 }
 
+/// Extract the effective engine version from a `/props` `build_info` string.
+/// Engines commonly report a product name plus version (for example
+/// `"glimmer-forge 0.3.10"`); the last whitespace-delimited token that looks
+/// like a version (`0.3.10`, `v0.3.10`, `1.2.3-rc1`) is adopted verbatim.
+fn version_from_build_info(build_info: &str) -> Option<String> {
+    for token in build_info.split_whitespace().rev() {
+        let token = token.trim_matches(|c| matches!(c, '(' | ')' | '[' | ']' | ',' | ';'));
+        let candidate = token
+            .strip_prefix('v')
+            .or_else(|| token.strip_prefix('V'))
+            .filter(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+            .unwrap_or(token);
+        if candidate.starts_with(|c: char| c.is_ascii_digit()) {
+            return Some(candidate.to_string());
+        }
+    }
+    None
+}
+
 /// Candidate URLs for the `/version` probe.
 fn version_candidates(config: &Config) -> Vec<String> {
     let base = match config
@@ -182,9 +201,9 @@ fn version_candidates(config: &Config) -> Vec<String> {
 /// Produced by [`EngineProfile::discover`]: every field is wire-observed
 /// evidence - the bound model id from `/v1/models`, the engine-reported
 /// context window (`max_model_len` or llama.cpp's `meta.n_ctx`), the
-/// `/version` string when published, and KV-cache facts parsed from
-/// `/metrics` when present. The model id binds to the engine's single served
-/// model when the config requests `None`/`"auto"`. A configured
+/// `/version` string when published (falling back to `/props` `build_info`),
+/// and KV-cache facts parsed from `/metrics` when present. The model id binds
+/// to the engine's single served model when the config requests `None`/`"auto"`. A configured
 /// `max_context` is capped by the engine-reported window so the budget gates
 /// never exceed the context the engine can actually serve.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -250,7 +269,8 @@ pub struct EngineProfile {
     /// Effective context window: the configured `max_context` capped by the
     /// engine-reported window, or whichever one is available.
     pub max_context: Option<u32>,
-    /// Engine-reported version string (`/version`), when present.
+    /// Engine-reported version string (`/version`, falling back to the
+    /// version parsed from `/props` `build_info`), when present.
     pub engine_version: Option<String>,
     /// Whether Castor manages the engine process: strictly whether a
     /// `launch_command` is configured — never an engine product name.
@@ -279,8 +299,8 @@ impl EngineProfile {
     ///
     /// The probe is universal: any OpenAI-compatible serving engine works
     /// identically. The model id binds from `/v1/models`; `max_model_len`
-    /// is adopted when reported; `/version` is an opportunistic telemetry
-    /// source that never gates discovery.
+    /// is adopted when reported; `/version` (then `/props` `build_info`) is
+    /// an opportunistic telemetry source that never gates discovery.
     ///
     /// Model binding: when `config.model` is `None` or `"auto"`, the profile
     /// binds to the single model reported by `/v1/models` (erroring when the
@@ -337,6 +357,21 @@ impl EngineProfile {
                     .and_then(Value::as_str)
                     .map(String::from);
                 break;
+            }
+        }
+        if version.is_none() {
+            // Engines without a `/version` endpoint (or one that omits the
+            // field) may still publish a build string on `/props`, e.g.
+            // `{"build_info": "glimmer-forge 0.3.10"}`.
+            for url in props_candidates(config) {
+                if let Ok(json) = fetch_json(client, config, &url).await
+                    && let Some(build_info) =
+                        json.get("build_info").and_then(Value::as_str)
+                    && let Some(parsed) = version_from_build_info(build_info)
+                {
+                    version = Some(parsed);
+                    break;
+                }
             }
         }
 
@@ -582,6 +617,90 @@ mod tests {
         assert_eq!(profile.model_id, "m1");
         assert_eq!(profile.max_context, None);
         assert_eq!(profile.engine_version, None);
+    }
+
+    #[test]
+    fn version_from_build_info_extracts_version_token() {
+        assert_eq!(
+            version_from_build_info("glimmer-forge 0.3.10").as_deref(),
+            Some("0.3.10")
+        );
+        assert_eq!(version_from_build_info("0.3.10").as_deref(), Some("0.3.10"));
+        assert_eq!(
+            version_from_build_info("glimmer-forge v0.3.10-rc1").as_deref(),
+            Some("0.3.10-rc1")
+        );
+        assert_eq!(version_from_build_info("glimmer-forge"), None);
+        assert_eq!(version_from_build_info("  "), None);
+    }
+
+    #[tokio::test]
+    async fn discover_falls_back_to_props_build_info_for_version() {
+        let base = serve(
+            Router::new()
+                .route("/v1/models", get(|| async { Json(models_json()) }))
+                .route(
+                    "/props",
+                    get(|| async {
+                        Json(json!({
+                            "total_slots": 8,
+                            "build_info": "glimmer-forge 0.3.10"
+                        }))
+                    }),
+                ),
+        )
+        .await;
+        let cfg = test_config(Some(format!("{base}/v1")), Some("qwen3.8-27b".into()));
+        let profile = EngineProfile::discover(&cfg, &reqwest::Client::new())
+            .await
+            .unwrap();
+        assert_eq!(profile.engine_version.as_deref(), Some("0.3.10"));
+        assert_eq!(profile.max_slots, Some(8));
+    }
+
+    #[tokio::test]
+    async fn discover_prefers_version_endpoint_over_props_build_info() {
+        let base = serve(
+            Router::new()
+                .route("/v1/models", get(|| async { Json(models_json()) }))
+                .route(
+                    "/version",
+                    get(|| async { Json(json!({"version": "0.31.0"})) }),
+                )
+                .route(
+                    "/props",
+                    get(|| async {
+                        Json(json!({"build_info": "glimmer-forge 0.3.10"}))
+                    }),
+                ),
+        )
+        .await;
+        let cfg = test_config(Some(format!("{base}/v1")), Some("qwen3.8-27b".into()));
+        let profile = EngineProfile::discover(&cfg, &reqwest::Client::new())
+            .await
+            .unwrap();
+        assert_eq!(profile.engine_version.as_deref(), Some("0.31.0"));
+    }
+
+    #[tokio::test]
+    async fn discover_falls_back_when_version_endpoint_omits_version_field() {
+        let base = serve(
+            Router::new()
+                .route("/v1/models", get(|| async { Json(models_json()) }))
+                .route("/version", get(|| async { Json(json!({"ok": true})) }))
+                .route(
+                    "/props",
+                    get(|| async {
+                        Json(json!({"build_info": "glimmer-forge 0.3.10"}))
+                    }),
+                ),
+        )
+        .await;
+        let cfg = test_config(Some(format!("{base}/v1")), Some("qwen3.8-27b".into()));
+        let profile = EngineProfile::discover(&cfg, &reqwest::Client::new())
+            .await
+            .unwrap();
+        assert_eq!(profile.engine_version.as_deref(), Some("0.3.10"));
     }
 
     #[tokio::test]

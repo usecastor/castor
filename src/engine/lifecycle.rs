@@ -1225,6 +1225,7 @@ pub fn foreign_command_hint(_cmd: &str) -> Option<String> {
 /// Windows port-ownership lookup via `GetExtendedTcpTable`.
 /// Effective engine port: the loopback port named by `base_url` when the URL
 /// parses to a loopback host, else `config.ports.engine`.
+#[cfg(any(windows, test))]
 pub(crate) fn effective_engine_port_for_config(config: &Config) -> u16 {
     if let Some(base) = config.base_url.as_deref()
         && let Ok(url) = reqwest::Url::parse(base)

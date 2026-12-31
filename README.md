@@ -51,7 +51,7 @@ Prefer no client? Run a task headless:
 ```bash
 export CASTOR_BASE_URL="http://127.0.0.1:11434/v1"   # any OpenAI-compatible endpoint
 export CASTOR_MODEL="your-served-model-id"
-castor run "Refactor the auth middleware to JWT and verify with cargo test"
+castor run "Refactor the auth middleware to JWT" --test-command "cargo test"
 ```
 
 The same settings can live in `~/.castor/config.json`:
@@ -108,7 +108,7 @@ Writes from `write_file` and `edit_file` pass an AST syntax gate before they rea
 | Command | Purpose |
 |---|---|
 | `castor mcp` | stdio MCP server (default when no subcommand is given) |
-| `castor run "<task>"` | one headless agent task; prints the result |
+| `castor run "<task>" [--test-command <cmd>]` | one headless agent task; prints the result. `--test-command` sets the required verification command enforced by the post-edit latch and recorded in task evidence |
 | `castor status` | status / long-poll HTTP server (singleton) |
 | `castor wait <task-id>` | long-poll a background task to completion |
 | `castor trace` | interactive trace viewer on port 18022 |

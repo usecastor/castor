@@ -200,6 +200,11 @@ pub struct RunArgs {
     /// tier, `high`; `none` sends no override)
     #[arg(long, value_parser = ["none", "low", "medium", "high", "xhigh"])]
     pub reasoning_effort: Option<String>,
+    /// Required verification command for the run: injected into the worker's
+    /// prompt, enforced by the post-edit verification latch, and recorded in
+    /// the task evidence
+    #[arg(long)]
+    pub test_command: Option<String>,
     /// Wall-clock timeout for the whole run, in seconds
     #[arg(long)]
     pub timeout_secs: Option<u64>,
@@ -631,7 +636,7 @@ async fn build_run_spec(args: &RunArgs) -> Result<(state::StateDir, mcp::worker:
     if prompt.trim().is_empty() {
         return Err("the prompt is empty".to_string());
     }
-    crate::task::preflight::lint_verification_contract(&prompt, None)
+    crate::task::preflight::lint_verification_contract(&prompt, args.test_command.as_deref())
         .map_err(|e| format!("prompt preflight: {e}"))?;
     let cwd = match &args.cwd {
         Some(c) => crate::platform::to_host_path(c),
@@ -683,7 +688,7 @@ async fn build_run_spec(args: &RunArgs) -> Result<(state::StateDir, mcp::worker:
         reasoning_effort: args.reasoning_effort.clone(),
         extensions: None,
         skills: None,
-        test_command: None,
+        test_command: args.test_command.clone(),
         timeout_ms: args.timeout_secs.map(|s| s.saturating_mul(1000)),
         overrides,
     };
@@ -2575,6 +2580,8 @@ mod tests {
             "--no-dgi",
             "--reasoning-effort",
             "high",
+            "--test-command",
+            "cargo test --lib",
             "--timeout-secs",
             "120",
             "--sandbox",
@@ -2593,6 +2600,7 @@ mod tests {
         assert_eq!(args.api_key.as_deref(), Some("k"));
         assert!(args.no_dgi);
         assert_eq!(args.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(args.test_command.as_deref(), Some("cargo test --lib"));
         assert_eq!(args.timeout_secs, Some(120));
         assert_eq!(args.sandbox.as_deref(), Some("strict"));
         assert_eq!(args.format, "json");
@@ -2611,6 +2619,7 @@ mod tests {
         // No `--reasoning-effort` flag: the run inherits the configured
         // session tier (default `high`) instead of pinning a CLI value.
         assert_eq!(args.reasoning_effort, None);
+        assert_eq!(args.test_command, None);
 
         let cli = Cli::parse_from(["castor", "run", "--ephemeral", "x"]);
         let Some(Command::Run(args)) = cli.command else {
@@ -4260,6 +4269,16 @@ mod tests {
         usage: Option<(u64, u64)>,
         stream: bool,
     ) -> axum::response::Response {
+        mock_cli_tool_response_with_id("call_finish", name, arguments, usage, stream)
+    }
+
+    fn mock_cli_tool_response_with_id(
+        id: &str,
+        name: &str,
+        arguments: &serde_json::Value,
+        usage: Option<(u64, u64)>,
+        stream: bool,
+    ) -> axum::response::Response {
         use axum::response::IntoResponse;
         let arguments = arguments.to_string();
         if stream {
@@ -4279,7 +4298,7 @@ mod tests {
                         "delta": {
                             "tool_calls": [{
                                 "index": 0,
-                                "id": "call_finish",
+                                "id": id,
                                 "type": "function",
                                 "function": {"name": name, "arguments": arguments}
                             }]
@@ -4303,7 +4322,7 @@ mod tests {
                         "role": "assistant",
                         "content": "",
                         "tool_calls": [{
-                            "id": "call_finish",
+                            "id": id,
                             "type": "function",
                             "function": {"name": name, "arguments": arguments}
                         }]
@@ -4417,6 +4436,82 @@ mod tests {
         format!("http://{addr}/v1")
     }
 
+    /// Mock engine for the required-verification CLI flow: edits a source file,
+    /// prematurely calls `finish` (deferred by the latch), runs the exact
+    /// verification command via `bash`, then finishes.
+    async fn start_test_command_mock_engine(
+        test_command: &str,
+    ) -> String {
+        use axum::routing::{get, post};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let command = test_command.to_string();
+        let turn = std::sync::Arc::new(AtomicUsize::new(0));
+        let app = axum::Router::new()
+            .route(
+                "/v1/models",
+                get(|| async {
+                    axum::Json(serde_json::json!({
+                        "object": "list",
+                        "data": [{"id": "test-model"}]
+                    }))
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                    let turn = turn.clone();
+                    let command = command.clone();
+                    async move {
+                        let idx = turn.fetch_add(1, Ordering::SeqCst);
+                        let stream = body
+                            .get("stream")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(false);
+                        match idx {
+                            0 => mock_cli_tool_response_with_id(
+                                "call_tc_edit",
+                                "edit_file",
+                                &serde_json::json!({
+                                    "path": "src/lib.rs",
+                                    "old_string": "pub fn value() -> i32 { 1 }",
+                                    "new_string": "pub fn value() -> i32 { 2 }"
+                                }),
+                                None,
+                                stream,
+                            ),
+                            1 => mock_cli_tool_response_with_id(
+                                "call_tc_premature_finish",
+                                "finish",
+                                &serde_json::json!({"summary": "done before verification"}),
+                                None,
+                                stream,
+                            ),
+                            2 => mock_cli_tool_response_with_id(
+                                "call_tc_bash",
+                                "bash",
+                                &serde_json::json!({"command": command}),
+                                None,
+                                stream,
+                            ),
+                            _ => mock_cli_tool_response_with_id(
+                                "call_tc_finish",
+                                "finish",
+                                &serde_json::json!({"summary": "verified done"}),
+                                None,
+                                stream,
+                            ),
+                        }
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}/v1")
+    }
+
     async fn start_parallel_cli_mock_engine(tasks: u64) -> String {
         use axum::routing::{get, post};
         let app = axum::Router::new()
@@ -4518,6 +4613,7 @@ mod tests {
             api_key: None,
             no_dgi: true,
             reasoning_effort: None,
+            test_command: None,
             timeout_secs: Some(60),
             sandbox: None,
             ephemeral: false,
@@ -4543,6 +4639,179 @@ mod tests {
         let rec = registry.get(&outcome.task_id).await.expect("task record");
         assert!(rec.receipt.is_some(), "receipt must be persisted");
         assert_eq!(rec.session_id, summary["session_id"].as_str().unwrap());
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "mcp")]
+    async fn cli_run_build_spec_threads_test_command_and_rejects_contradiction() {
+        use crate::config::ENV_LOCK;
+        let _lock = ENV_LOCK.lock().await;
+        let prev_state = std::env::var_os("CASTOR_STATE_DIR");
+        let (state_dir, _guard) = clean_tmp_dir();
+        state::StateDir::new(&state_dir).ensure().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let cwd = workspace.path().to_string_lossy().into_owned();
+
+        // SAFETY: ENV_LOCK serializes every test that mutates CASTOR_STATE_DIR.
+        unsafe { std::env::set_var("CASTOR_STATE_DIR", &state_dir) };
+        let contradictory = build_run_spec(&RunArgs {
+            prompt: Some("Fix the bug. Do not run `echo verify-ok`.".into()),
+            prompt_file: None,
+            cwd: Some(cwd.clone()),
+            model: None,
+            base_url: None,
+            api_key: None,
+            no_dgi: true,
+            reasoning_effort: None,
+            test_command: Some("echo verify-ok".into()),
+            timeout_secs: Some(60),
+            sandbox: None,
+            ephemeral: false,
+            format: "json".into(),
+        })
+        .await;
+        let ok = build_run_spec(&RunArgs {
+            prompt: Some("Fix the bug".into()),
+            prompt_file: None,
+            cwd: Some(cwd),
+            model: None,
+            base_url: None,
+            api_key: None,
+            no_dgi: true,
+            reasoning_effort: None,
+            test_command: Some("echo verify-ok".into()),
+            timeout_secs: Some(60),
+            sandbox: None,
+            ephemeral: false,
+            format: "json".into(),
+        })
+        .await;
+        // SAFETY: still under ENV_LOCK.
+        unsafe {
+            match prev_state {
+                Some(v) => std::env::set_var("CASTOR_STATE_DIR", v),
+                None => std::env::remove_var("CASTOR_STATE_DIR"),
+            }
+        }
+
+        let err = contradictory.expect_err("contradictory prompt must be rejected");
+        assert!(err.contains("prompt preflight"), "{err}");
+        assert!(err.contains("contradicts"), "{err}");
+        let (_, spec) = ok.expect("valid run spec");
+        assert_eq!(spec.test_command.as_deref(), Some("echo verify-ok"));
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "mcp")]
+    async fn cli_run_test_command_flows_through_latch_evidence_and_summary() {
+        use crate::config::ENV_LOCK;
+        let _lock = ENV_LOCK.lock().await;
+        let prev_state = std::env::var_os("CASTOR_STATE_DIR");
+        let (state_dir, _guard) = clean_tmp_dir();
+        state::StateDir::new(&state_dir).ensure().unwrap();
+
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(workspace.path().join("src")).unwrap();
+        std::fs::write(
+            workspace.path().join("src").join("lib.rs"),
+            "pub fn value() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let test_command = "echo verify-ok";
+        let base_url = start_test_command_mock_engine(test_command).await;
+        std::fs::write(
+            state_dir.join("config.json"),
+            serde_json::json!({
+                "launch_command": null,
+                "base_url": base_url,
+                "model": "test-model",
+                "dgi_enabled": false,
+                "ports": {"engine": 0, "status": 0}
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // SAFETY: ENV_LOCK serializes every test that mutates CASTOR_STATE_DIR.
+        unsafe { std::env::set_var("CASTOR_STATE_DIR", &state_dir) };
+        let args = RunArgs {
+            prompt: Some("update the value".into()),
+            prompt_file: None,
+            cwd: Some(workspace.path().to_string_lossy().into_owned()),
+            model: Some("test-model".into()),
+            base_url: None,
+            api_key: None,
+            no_dgi: true,
+            reasoning_effort: None,
+            test_command: Some(test_command.into()),
+            timeout_secs: Some(60),
+            sandbox: None,
+            ephemeral: false,
+            format: "json".into(),
+        };
+        let outcome = execute_headless_run(&args).await;
+        // SAFETY: still under ENV_LOCK.
+        unsafe {
+            match prev_state {
+                Some(v) => std::env::set_var("CASTOR_STATE_DIR", v),
+                None => std::env::remove_var("CASTOR_STATE_DIR"),
+            }
+        }
+        let outcome = outcome.expect("headless run must complete");
+        assert_eq!(outcome.exit_code, 0, "{:?}", outcome.result);
+        let summary = outcome.summary.expect("json summary");
+        assert_eq!(summary["test_command"], serde_json::json!(test_command));
+        assert_eq!(summary["test_summary"], serde_json::json!("passed"), "{summary}");
+        assert_eq!(summary["verification"], serde_json::json!("verified"), "{summary}");
+        assert_eq!(summary["edited_paths"], serde_json::json!(["src/lib.rs"]), "{summary}");
+        let commands = summary["commands_run"]
+            .as_array()
+            .expect("commands_run array");
+        assert!(
+            commands
+                .iter()
+                .any(|c| c["command"] == serde_json::json!(test_command) && c["exit_code"] == 0),
+            "{summary}"
+        );
+
+        let state = state::StateDir::new(&state_dir);
+        let session_id = summary["session_id"].as_str().unwrap();
+        let events = runner::events::EventLogger::new(&state, session_id).read_all();
+        let session_start = events
+            .iter()
+            .find(|e| e["type"] == "session_start")
+            .expect("session_start event");
+        assert_eq!(session_start["test_command"], serde_json::json!(test_command));
+        let deferred: Vec<_> = events
+            .iter()
+            .filter(|e| e["type"] == "finish_deferred")
+            .collect();
+        assert_eq!(deferred.len(), 1, "premature finish must be deferred once: {events:?}");
+        assert_eq!(deferred[0]["reason"], serde_json::json!("unverified_code_edit"));
+        let final_event = events
+            .iter()
+            .find(|e| e["type"] == "final")
+            .expect("final event");
+        assert_eq!(final_event["test_command"], serde_json::json!(test_command));
+        assert_eq!(final_event["test_summary"], serde_json::json!("passed"));
+        assert_eq!(final_event["verification"], serde_json::json!("verified"));
+
+        let latch_path = state
+            .sessions()
+            .join(session_id)
+            .join("verification_state.json");
+        let latch: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&latch_path).unwrap()).unwrap();
+        assert_eq!(latch["unverified_code_edit"], serde_json::json!(false));
+        assert_eq!(latch["last_verification_failed"], serde_json::json!(false));
+        assert_eq!(latch["advisory_sent"], serde_json::json!(true));
+
+        let registry = task::registry::TaskRegistry::new(&state);
+        let rec = registry.get(&outcome.task_id).await.expect("task record");
+        assert_eq!(rec.evidence.test_command.as_deref(), Some(test_command));
+        assert_eq!(rec.evidence.test_summary, "passed");
+        assert_eq!(rec.evidence.outcome, "verified");
+        assert_eq!(rec.evidence.edited_paths, vec!["src/lib.rs".to_string()]);
     }
 
     #[tokio::test]
@@ -4586,6 +4855,7 @@ mod tests {
                         api_key: None,
                         no_dgi: true,
                         reasoning_effort: None,
+                        test_command: None,
                         timeout_secs: Some(60),
                         sandbox: None,
                         ephemeral: false,
@@ -4701,6 +4971,7 @@ mod tests {
             api_key: None,
             no_dgi: true,
             reasoning_effort: None,
+            test_command: None,
             timeout_secs: Some(60),
             sandbox: None,
             ephemeral: false,
