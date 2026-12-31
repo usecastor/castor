@@ -9,11 +9,12 @@
 //! Semantics:
 //! - **Mutual exclusion**: at most `max_slots` live holders across all
 //!   processes; `max_slots == 1` is the default single-worker gate.
-//! - **FIFO**: in-process waiters queue in arrival order; a release wakes the
-//!   head waiter. Cross-process hand-offs are picked up by a poll timeout.
-//!   A new claimant may fast-path claim any slot that is already free before
-//!   its own turn at the queue head (barging), so ordering among competing
-//!   claimants is best-effort, not a strict FIFO hand-off.
+//! - **FIFO**: every claimant takes a queue position before attempting to
+//!   claim, and only the queue head may claim, so a new claimant can never
+//!   barge ahead of waiters already queued. A release wakes the head; when
+//!   the head claims it hands the wake to the next waiter so multi-slot gates
+//!   still fill in order. Cross-process hand-offs are picked up by a poll
+//!   timeout.
 //! - **Cancel-aware waiting**: while queued, the bound task's on-disk record
 //!   is polled; once it reaches a terminal state the waiter aborts with
 //!   [`GateError::TaskTerminal`] and never claims a slot (a cancel that lands
@@ -31,7 +32,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::sync::oneshot;
+use tokio::sync::Notify;
 use tokio::time::sleep;
 
 use crate::platform::now_epoch_ms as now_ms;
@@ -86,7 +87,35 @@ pub struct TaskGate {
 #[derive(Default)]
 struct Waiters {
     queue: VecDeque<u64>,
-    channels: HashMap<u64, oneshot::Sender<()>>,
+    wakes: HashMap<u64, Arc<Notify>>,
+}
+
+/// RAII queue position for one [`TaskGate::acquire`] call. Dropping it removes
+/// the waiter from the FIFO queue and wakes the new head, so a cancelled
+/// acquire future (timeout, abort, task terminal) can never leave a stale head
+/// that blocks every later claimant.
+struct QueueEntry<'a> {
+    gate: &'a TaskGate,
+    id: u64,
+}
+
+impl Drop for QueueEntry<'_> {
+    fn drop(&mut self) {
+        let next = {
+            let mut w = self
+                .gate
+                .inner
+                .waiters
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            w.queue.retain(|&q| q != self.id);
+            w.wakes.remove(&self.id);
+            w.queue.front().and_then(|head| w.wakes.get(head).cloned())
+        };
+        if let Some(wake) = next {
+            wake.notify_one();
+        }
+    }
 }
 
 struct Inner {
@@ -133,28 +162,39 @@ impl TaskGate {
         self.inner.slots_dir.join(format!("slot_{i}.json"))
     }
 
-    /// Acquire a slot for `task_id`, waiting (FIFO) until one is available.
+    /// Acquire a slot for `task_id`, waiting in strict FIFO order.
     ///
-    /// Aborts with [`GateError::TaskTerminal`] if the task's on-disk record
-    /// reaches a terminal state while waiting; on that path no slot is held.
+    /// Every claimant queues before attempting to claim, and only the queue
+    /// head may claim a slot: a newcomer can never barge ahead of waiters
+    /// already queued. Aborts with [`GateError::TaskTerminal`] if the task's
+    /// on-disk record reaches a terminal state while waiting; on that path no
+    /// slot is held.
     pub async fn acquire(&self, task_id: &str) -> Result<SlotGuard, GateError> {
+        let id = self.inner.next_id.fetch_add(1, Ordering::SeqCst);
+        let wake = Arc::new(Notify::new());
+        {
+            let mut w = self.inner.waiters.lock().unwrap_or_else(|e| e.into_inner());
+            w.queue.push_back(id);
+            w.wakes.insert(id, wake.clone());
+        }
+        let entry = QueueEntry { gate: self, id };
+
         loop {
-            // Fast path: try to claim any free (or stale) slot.
-            for i in 0..self.inner.max_slots {
-                if let Some(guard) = self.try_claim(i, task_id) {
-                    return Ok(guard);
+            let is_head = {
+                let w = self.inner.waiters.lock().unwrap_or_else(|e| e.into_inner());
+                w.queue.front() == Some(&id)
+            };
+            if is_head {
+                for i in 0..self.inner.max_slots {
+                    if let Some(guard) = self.try_claim(i, task_id) {
+                        drop(entry);
+                        return Ok(guard);
+                    }
                 }
             }
 
-            // Slow path: enqueue in FIFO order, then wait for a wake (release),
-            // the poll timeout, or the bound task turning terminal.
-            let (tx, rx) = oneshot::channel::<()>();
-            let id = self.inner.next_id.fetch_add(1, Ordering::SeqCst);
-            {
-                let mut w = self.inner.waiters.lock().unwrap_or_else(|e| e.into_inner());
-                w.queue.push_back(id);
-                w.channels.insert(id, tx);
-            }
+            // Wait for a wake (release/queue advance), the poll timeout
+            // (cross-process hand-off), or the bound task turning terminal.
             let result = {
                 let state = self.inner.state.clone();
                 let tid = task_id.to_string();
@@ -172,19 +212,13 @@ impl TaskGate {
                     }
                 };
                 tokio::select! {
-                    _ = rx => false,
+                    _ = wake.notified() => false,
                     _ = sleep(self.inner.poll_interval) => false,
                     done = cancelled => done,
                 }
             };
-
-            // Dequeue (idempotent) before re-checking the fast path.
-            {
-                let mut w = self.inner.waiters.lock().unwrap_or_else(|e| e.into_inner());
-                w.queue.retain(|&q| q != id);
-                w.channels.remove(&id);
-            }
             if result || self.task_is_terminal(task_id) {
+                drop(entry);
                 return Err(GateError::TaskTerminal {
                     task_id: task_id.to_string(),
                 });
@@ -480,26 +514,22 @@ impl SlotGuard {
         }
         let _ = fs::remove_file(&self.path);
 
-        // Wake the head in-process waiter (FIFO) so it can try to claim.
-        // Queued waiters whose bound task went terminal while they waited
-        // abort on their own task-record poll (the authoritative cancel
-        // detector); this wake only advances the FIFO head.
-        let woken = {
-            let mut w = self
+        // Wake the head in-process waiter (strict FIFO). The waiter keeps its
+        // queue position until it claims a slot or aborts, so a newcomer
+        // arriving now queues behind it instead of barging ahead. `Notify`
+        // stores a permit if the head has not polled yet, so the wake-up is
+        // never lost.
+        let head_wake = {
+            let w = self
                 .gate
                 .inner
                 .waiters
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if let Some(&head) = w.queue.front() {
-                w.queue.pop_front();
-                w.channels.remove(&head)
-            } else {
-                None
-            }
+            w.queue.front().and_then(|head| w.wakes.get(head).cloned())
         };
-        if let Some(tx) = woken {
-            let _ = tx.send(());
+        if let Some(wake) = head_wake {
+            wake.notify_one();
         }
     }
 }
@@ -793,6 +823,75 @@ mod tests {
         assert_eq!(c.task_id(), "c");
         b.release();
         c.release();
+        let _ = fs::remove_dir_all(state.root());
+    }
+
+    /// Strict FIFO: a new claimant must not barge into a free slot while an
+    /// earlier waiter is still queued ahead of it.
+    #[tokio::test]
+    async fn fifo_head_is_not_barged_by_new_claimant() {
+        let (state, _guard) = tmp_state("fifo_no_barge");
+        let gate = TaskGate::with_poll_interval(&state, 1, 25);
+        let holder = gate.acquire("holder").await.unwrap();
+
+        let (b_claimed_tx, b_claimed_rx) = tokio::sync::oneshot::channel::<()>();
+        let b_gate = gate.clone();
+        let b_task = tokio::spawn(async move {
+            let guard = b_gate.acquire("b").await.unwrap();
+            let _ = b_claimed_tx.send(());
+            // Hold long enough that a barging newcomer would win the slot.
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            drop(guard);
+        });
+        // Let B enqueue behind the holder.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        holder.release();
+        // C arrives while the released slot is free on disk but B has not been
+        // polled yet on this current-thread runtime. With barging, C would
+        // claim immediately; strict FIFO queues C behind B.
+        let c_fut = gate.acquire("c");
+        tokio::pin!(c_fut);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(60), &mut c_fut)
+                .await
+                .is_err(),
+            "C must not barge ahead of queued B"
+        );
+        tokio::time::timeout(Duration::from_secs(2), b_claimed_rx)
+            .await
+            .expect("B must be woken and claim the released slot")
+            .unwrap();
+        let c_guard = tokio::time::timeout(Duration::from_secs(2), &mut c_fut)
+            .await
+            .expect("C must acquire after B releases")
+            .unwrap();
+        assert_eq!(c_guard.task_id(), "c");
+        b_task.await.unwrap();
+        drop(c_guard);
+        let _ = fs::remove_dir_all(state.root());
+    }
+
+    /// Dropping a queued acquire future (e.g. a caller timeout) removes its
+    /// queue position; a stale head must never block later claimants.
+    #[tokio::test]
+    async fn dropped_queued_acquire_does_not_wedge_fifo() {
+        let (state, _guard) = tmp_state("fifo_drop");
+        let gate = TaskGate::with_poll_interval(&state, 1, 25);
+        let holder = gate.acquire("holder").await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_millis(50), gate.acquire("dropped")).await;
+
+        let c_gate = gate.clone();
+        let c = tokio::spawn(async move { c_gate.acquire("c").await });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        holder.release();
+        let c_guard = tokio::time::timeout(Duration::from_secs(2), c)
+            .await
+            .expect("C must not be blocked behind a dropped waiter")
+            .unwrap()
+            .unwrap();
+        assert_eq!(c_guard.task_id(), "c");
+        drop(c_guard);
         let _ = fs::remove_dir_all(state.root());
     }
 

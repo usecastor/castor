@@ -664,6 +664,76 @@ pub fn spawn_in_process_worker(
     handle
 }
 
+/// Base backoff (ms) before retrying a transient engine readiness failure
+/// during auto-boot. The schedule doubles per retry, capped at
+/// [`AUTO_BOOT_RETRY_MAX_DELAY_MS`].
+const AUTO_BOOT_RETRY_BASE_DELAY_MS: u64 = 250;
+/// Upper bound (ms) on any single auto-boot retry delay.
+const AUTO_BOOT_RETRY_MAX_DELAY_MS: u64 = 1_000;
+/// Number of retries (beyond the initial attempt) for transient readiness
+/// failures during auto-boot.
+const AUTO_BOOT_RETRY_ATTEMPTS: usize = 3;
+
+/// Bounded exponential backoff schedule for auto-boot readiness retries,
+/// with deterministic per-task jitter (up to half the delay) so workers
+/// dispatched in the same batch do not probe the engine in lockstep.
+fn auto_boot_retry_delays(task_id: &str) -> [std::time::Duration; AUTO_BOOT_RETRY_ATTEMPTS] {
+    // FNV-1a hash of the task id: stable across runs, distinct across the
+    // sibling tasks of a batch.
+    let hash = task_id.bytes().fold(1469598103934665603u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(1099511628211)
+    });
+    let mut delays = [std::time::Duration::ZERO; AUTO_BOOT_RETRY_ATTEMPTS];
+    for (attempt, delay) in delays.iter_mut().enumerate() {
+        let base = AUTO_BOOT_RETRY_BASE_DELAY_MS
+            .saturating_mul(1u64 << attempt.min(16))
+            .min(AUTO_BOOT_RETRY_MAX_DELAY_MS);
+        let jitter = hash
+            .wrapping_add((attempt as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+            % (base / 2 + 1);
+        *delay = std::time::Duration::from_millis(base + jitter);
+    }
+    delays
+}
+
+/// Only transient readiness failures are retried: a missing launcher, early
+/// launcher exit, boot timeout, or stop failure is a real error and must fail
+/// fast instead of being multiplied by retries.
+fn is_retryable_auto_boot_error(err: &crate::engine::LifecycleError) -> bool {
+    matches!(err, crate::engine::LifecycleError::Readiness(_))
+}
+
+/// Run the engine auto-boot readiness gate with bounded retries on transient
+/// readiness failures. `retry_delays` is the backoff before each retry; the
+/// total attempts are `1 + retry_delays.len()`. Non-retryable lifecycle errors
+/// return immediately.
+async fn ensure_running_with_retry(
+    lc: &crate::engine::EngineLifecycle,
+    task_id: &str,
+    retry_delays: &[std::time::Duration],
+) -> Result<(), crate::engine::LifecycleError> {
+    let mut retries = 0usize;
+    loop {
+        match lc.ensure_running().await {
+            Ok(()) => return Ok(()),
+            Err(e) if is_retryable_auto_boot_error(&e) && retries < retry_delays.len() => {
+                let delay = retry_delays[retries];
+                tracing::warn!(
+                    task_id = %task_id,
+                    retry = retries + 1,
+                    max_retries = retry_delays.len(),
+                    delay_ms = delay.as_millis() as u64,
+                    error = %e,
+                    "engine auto-boot readiness failed; retrying with backoff"
+                );
+                tokio::time::sleep(delay).await;
+                retries += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// Execute a job specification against the real local engine, loading the
 /// effective config and state dir for this dispatch (the in-process worker
 /// runs inside the MCP server, so there is no spawner-supplied context).
@@ -715,7 +785,8 @@ pub async fn run_job(spec: &JobSpec, baseline: &receipt::Baseline) -> Result<Str
 
     let lc = crate::engine::EngineLifecycle::new(&config, &state);
     let engine_start = std::time::Instant::now();
-    if let Err(e) = lc.ensure_running().await {
+    let retry_delays = auto_boot_retry_delays(&spec.task_id);
+    if let Err(e) = ensure_running_with_retry(&lc, &spec.task_id, &retry_delays).await {
         boot.canary_ms = engine_start.elapsed().as_millis() as u64;
         // Wedge-heal: the engine failed its readiness gate (dead, or wedged
         // behind a health endpoint that cannot serve the configured model).
@@ -3179,6 +3250,157 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Production delay schedule is bounded, doubles, caps, deterministic,
+    /// and staggers sibling tasks dispatched in the same batch.
+    #[test]
+    fn auto_boot_retry_delays_are_bounded_and_staggered() {
+        let a = auto_boot_retry_delays("task_a");
+        assert_eq!(a.len(), AUTO_BOOT_RETRY_ATTEMPTS);
+        for (attempt, delay) in a.iter().enumerate() {
+            let base = AUTO_BOOT_RETRY_BASE_DELAY_MS
+                .saturating_mul(1u64 << attempt)
+                .min(AUTO_BOOT_RETRY_MAX_DELAY_MS);
+            let ms = delay.as_millis() as u64;
+            assert!(
+                ms >= base && ms <= base + base / 2,
+                "attempt {attempt} delay {ms}ms outside [{base}, {}]",
+                base + base / 2
+            );
+        }
+        assert_eq!(a, auto_boot_retry_delays("task_a"));
+        let batch: std::collections::HashSet<[u64; AUTO_BOOT_RETRY_ATTEMPTS]> =
+            ["w2c_split_kinds", "w2c_other_kinds", "w2c_q8_q4_and_quant", "task_a"]
+                .into_iter()
+                .map(|id| auto_boot_retry_delays(id).map(|d| d.as_millis() as u64))
+                .collect();
+        assert!(
+            batch.len() > 1,
+            "sibling task ids must not all share one retry schedule"
+        );
+    }
+
+    #[test]
+    fn only_readiness_failures_are_retryable_for_auto_boot() {
+        use crate::engine::LifecycleError;
+        assert!(is_retryable_auto_boot_error(&LifecycleError::Readiness(
+            "connection refused".into()
+        )));
+        assert!(!is_retryable_auto_boot_error(
+            &LifecycleError::NoLaunchCommand
+        ));
+        assert!(!is_retryable_auto_boot_error(
+            &LifecycleError::LaunchExitedEarly {
+                detail: "exited".into()
+            }
+        ));
+        assert!(!is_retryable_auto_boot_error(
+            &LifecycleError::BootTimeout {
+                secs: 180,
+                detail: "timeout".into()
+            }
+        ));
+        assert!(!is_retryable_auto_boot_error(&LifecycleError::Stop(
+            "stop failed".into()
+        )));
+    }
+
+    /// A readiness probe that fails once then succeeds: the auto-boot retry
+    /// loop retries with its backoff schedule and returns Ok.
+    #[tokio::test]
+    async fn auto_boot_readiness_retries_until_engine_is_ready() {
+        use axum::response::IntoResponse;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (state, _dir, _guard) = tmp_state();
+        let model_hits = Arc::new(AtomicUsize::new(0));
+        let model_hits_handler = model_hits.clone();
+        let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+            let model_hits = model_hits_handler.clone();
+            async move {
+                if uri.path().ends_with("/models") {
+                    let n = model_hits.fetch_add(1, Ordering::SeqCst);
+                    // Two readiness probes run per unmanaged ensure_running
+                    // (canary + readiness), so fail the whole first attempt and
+                    // succeed on the second.
+                    if n >= 2 {
+                        return axum::Json(json!({
+                            "data": [{"id": "test-model"}]
+                        }))
+                        .into_response();
+                    }
+                }
+                (axum::http::StatusCode::SERVICE_UNAVAILABLE, "warming up").into_response()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut config = hermetic_non_dgi_config(state.root());
+        config.base_url = Some(format!("http://{addr}/v1"));
+        config.model = Some("test-model".into());
+        let lc = crate::engine::EngineLifecycle::new(&config, &state);
+        let delays = [
+            std::time::Duration::from_millis(10),
+            std::time::Duration::from_millis(10),
+        ];
+        ensure_running_with_retry(&lc, "retry_ok", &delays)
+            .await
+            .expect("readiness must retry through the warming-up probe");
+        assert_eq!(
+            model_hits.load(Ordering::SeqCst),
+            3,
+            "first ensure_running attempt fails (canary + readiness), retry succeeds"
+        );
+    }
+
+    /// Persistent readiness failure stops after the bounded schedule and
+    /// returns the readiness error (no unbounded retry loop).
+    #[tokio::test]
+    async fn auto_boot_readiness_retries_are_bounded() {
+        use axum::response::IntoResponse;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (state, _dir, _guard) = tmp_state();
+        let model_hits = Arc::new(AtomicUsize::new(0));
+        let model_hits_handler = model_hits.clone();
+        let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+            let model_hits = model_hits_handler.clone();
+            async move {
+                if uri.path().ends_with("/models") {
+                    model_hits.fetch_add(1, Ordering::SeqCst);
+                }
+                (axum::http::StatusCode::SERVICE_UNAVAILABLE, "down").into_response()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut config = hermetic_non_dgi_config(state.root());
+        config.base_url = Some(format!("http://{addr}/v1"));
+        config.model = Some("test-model".into());
+        let lc = crate::engine::EngineLifecycle::new(&config, &state);
+        let delays = [
+            std::time::Duration::from_millis(5),
+            std::time::Duration::from_millis(5),
+        ];
+        let err = ensure_running_with_retry(&lc, "retry_bounded", &delays)
+            .await
+            .expect_err("persistent readiness failure must surface");
+        assert!(
+            matches!(err, crate::engine::LifecycleError::Readiness(_)),
+            "expected a readiness error, got: {err}"
+        );
+        assert_eq!(
+            model_hits.load(Ordering::SeqCst),
+            2 * (delays.len() + 1),
+            "two readiness probes per attempt x (initial + bounded retries), then stop"
+        );
+    }
+
     #[tokio::test]
     async fn run_job_marks_task_failed_when_auto_boot_fails() {
         let _guard = crate::platform::TempDirGuard::new("test_boot_fail");
@@ -3232,6 +3454,24 @@ mod tests {
         let rec = registry.get(&task_id).await.expect("task record exists");
         assert_eq!(rec.status, TaskStatus::Failed);
         assert!(rec.reason.unwrap().contains("Engine auto-boot failed"));
+
+        // A failed auto-boot must leave a taskId-bearing final event in the
+        // session ledger (never a silent ledger with no terminal event).
+        let events = EventLogger::new(&state, "sess_boot_fail").read_all();
+        let final_ev = events
+            .iter()
+            .rev()
+            .find(|e| e["type"] == "final")
+            .expect("auto-boot failure must append a final event");
+        assert_eq!(final_ev["taskId"], task_id);
+        assert_eq!(final_ev["status"], "failed");
+        assert!(
+            final_ev["reason"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Engine auto-boot failed"),
+            "final reason must carry the auto-boot failure: {final_ev}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

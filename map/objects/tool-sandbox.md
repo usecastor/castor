@@ -45,11 +45,13 @@ scanner enforcement instead of trusting the Python worker
   `validate_with_context`, and only then spawns
   (`src/tools/shell/mod.rs:38`).
 - Scheduler read-lane classifier: `is_read_only_bash_command` classifies
-  provably read-only `bash` commands (`src/tools/shell/readonly.rs:341`)
-  so `is_readonly_bash_call` can route them to the concurrent Phase-1
-  read lane (`src/runner/session.rs:353`); background spawns stay on the
-  serialized barrier. This is a scheduling optimization, not an
-  authorization gate: mutations are governed by the sandbox policy.
+  provably read-only `bash` commands (`src/tools/shell/readonly.rs:496`),
+  including compound commands (`|`, `&&`, `||`, `;`) validated per
+  segment and fail-closed on unknown constructs, so `is_readonly_bash_call`
+  can route them to the concurrent Phase-1 read lane
+  (`src/runner/session.rs:376`); background spawns stay on the serialized
+  barrier. This is a scheduling optimization, not an authorization gate:
+  mutations are governed by the sandbox policy.
 - Code Mode exposes `PROXY_TOOLS` (`src/tools/codemode.rs:126`; `delegate` is deliberately not proxied - it is a native worker tool) and
   routes every proxy call through the Rust executor; the Python worker
   installs an audit hook before user code runs, enforcing writes,
@@ -74,8 +76,8 @@ scanner enforcement instead of trusting the Python worker
 - Every file, shell, and `execute` call path; a policy change is
   never a per-task bypass (`src/tools/sandbox/mod.rs:95`).
 - Scheduler read-lane classification: `is_read_only_bash_command`
-  (`src/tools/shell/readonly.rs:341`) and `is_readonly_bash_call`
-  (`src/runner/session.rs:353`) must stay aligned.
+  (`src/tools/shell/readonly.rs:496`) and `is_readonly_bash_call`
+  (`src/runner/session.rs:376`) must stay aligned.
 
 ### Does not hit
 
