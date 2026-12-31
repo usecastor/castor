@@ -59,8 +59,48 @@ pub fn spill_tool_output(
         return (output.to_string(), None);
     };
     let file_path = scratch_dir.join(format!("tool_out_{safe_scope}_{safe_id}.txt"));
+    // Leaf safety: never write through an existing symlink / reparse point
+    // at the target leaf (the `.scratch` root itself was already validated
+    // by `safe_scratch_dir`). Keep the payload inline, like an unsafe root.
+    if let Ok(meta) = fs::symlink_metadata(&file_path)
+        && is_link_or_reparse(&meta)
+    {
+        return (output.to_string(), None);
+    }
 
-    match fs::write(&file_path, output) {
+    // Atomic temp-file + rename write: breaks any pre-existing hardlink at
+    // `file_path` so an outside inode is never truncated or overwritten.
+    static SPILL_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tmp_path = scratch_dir.join(format!(
+        ".spill.{safe_scope}.{safe_id}.{}.{}.tmp",
+        std::process::id(),
+        SPILL_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let write_res = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp_path)?;
+        f.write_all(output.as_bytes())?;
+        drop(f);
+        // Re-check right before rename so a symlink/reparse planted during
+        // the write is never accepted.
+        if let Ok(meta) = fs::symlink_metadata(&file_path)
+            && is_link_or_reparse(&meta)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "target leaf is a symlink or reparse point",
+            ));
+        }
+        fs::rename(&tmp_path, &file_path)
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+
+    match write_res {
         Ok(()) => {
             let reported = dunce::canonicalize(&file_path).unwrap_or(file_path);
             let head: String = output.chars().take(1024).collect();
@@ -539,6 +579,46 @@ mod tests {
         assert!(
             fs::read_dir(&target).unwrap().next().is_none(),
             "nothing may be written through a linked .scratch"
+        );
+    }
+
+    #[test]
+    fn spill_tool_output_refuses_symlinked_leaf_and_keeps_payload_inline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("ws");
+        let outside = tmp.path().join("outside.txt");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::create_dir_all(workspace.join(".scratch")).unwrap();
+        fs::write(&outside, "keep").unwrap();
+        let leaf = workspace
+            .join(".scratch")
+            .join("tool_out_sess_call_leaf.txt");
+        let link_ok = {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&outside, &leaf).is_ok()
+            }
+            #[cfg(windows)]
+            {
+                std::os::windows::fs::symlink_file(&outside, &leaf).is_ok()
+            }
+            #[cfg(not(any(unix, windows)))]
+            {
+                false
+            }
+        };
+        if !link_ok {
+            return; // Platform cannot create file symlinks; leaf check is untestable here.
+        }
+        let payload = "y".repeat(200);
+        let (out, spilled) =
+            spill_tool_output(&payload, "sess", "call_leaf", Some(&workspace), Some(100));
+        assert_eq!(out, payload, "symlinked leaf must stay inline: {out:?}");
+        assert!(spilled.is_none());
+        assert_eq!(
+            fs::read_to_string(&outside).unwrap(),
+            "keep",
+            "must not write through a symlinked leaf"
         );
     }
 

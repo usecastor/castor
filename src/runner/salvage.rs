@@ -65,6 +65,17 @@ pub(crate) fn write_salvage_report(
         )
     })?;
     let path = scratch.join(format!("salvage_{session_id}.md"));
+    // Leaf safety: never write through an existing symlink / reparse point
+    // at the target leaf (the `.scratch` root itself was already validated
+    // by `safe_scratch_dir`).
+    if let Ok(meta) = fs::symlink_metadata(&path)
+        && crate::scratch::is_link_or_reparse(&meta)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            crate::scratch::unsafe_scratch_message(&path),
+        ));
+    }
     let report = format!(
         "# Salvage report - session `{session_id}`\n\n\
          - **status:** `reasoning_budget_exhausted`\n\
@@ -75,7 +86,34 @@ pub(crate) fn write_salvage_report(
          session effort preserved for KV-cache prefix invariance, bounded completion \
          cap).\n\n---\n\n{body}\n"
     );
-    fs::write(&path, report)?;
+    static SALVAGE_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tmp_path = scratch.join(format!(
+        ".salvage.{session_id}.{}.{}.tmp",
+        std::process::id(),
+        SALVAGE_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let write_res = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp_path)?;
+        f.write_all(report.as_bytes())?;
+        drop(f);
+        if let Ok(meta) = fs::symlink_metadata(&path)
+            && crate::scratch::is_link_or_reparse(&meta)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                crate::scratch::unsafe_scratch_message(&path),
+            ));
+        }
+        fs::rename(&tmp_path, &path)
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
     Ok(path)
 }
 
@@ -826,6 +864,44 @@ mod tests {
         assert_eq!(extract_finish_summary(r#"{"summary":"   "}"#), None);
         assert_eq!(extract_finish_summary(r#"{"summary":42}"#), None);
         assert_eq!(extract_finish_summary(r#"{"other":"x"}"#), None);
+    }
+
+    #[test]
+    fn write_salvage_report_refuses_symlinked_leaf() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("ws");
+        let outside = tmp.path().join("outside.md");
+        std::fs::create_dir_all(workspace.join(".scratch")).unwrap();
+        std::fs::write(&outside, "keep").unwrap();
+        let leaf = workspace.join(".scratch").join("salvage_sess_leaf.md");
+        let link_ok = {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&outside, &leaf).is_ok()
+            }
+            #[cfg(windows)]
+            {
+                std::os::windows::fs::symlink_file(&outside, &leaf).is_ok()
+            }
+            #[cfg(not(any(unix, windows)))]
+            {
+                false
+            }
+        };
+        if !link_ok {
+            return; // Platform cannot create file symlinks; leaf check is untestable here.
+        }
+        let err = write_salvage_report(&workspace, "sess_leaf", 1, "summary")
+            .expect_err("a symlinked leaf must be refused");
+        assert!(
+            err.to_string().contains("refusing"),
+            "error must explain refusal: {err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&outside).unwrap(),
+            "keep",
+            "must not write through a symlinked leaf"
+        );
     }
 
     #[test]

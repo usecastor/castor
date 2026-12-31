@@ -94,10 +94,230 @@ fn command_key(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// A top-level shell operator understood by the canonical verification matcher.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CmdOp {
+    Pipe,
+    And,
+    Or,
+    Semi,
+    Background,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CmdToken {
+    Word(String),
+    Op(CmdOp),
+}
+
+/// Lex a command line into literal words and top-level operators.
+///
+/// Quotes group literal text and are stripped, operators and `#` comments
+/// inside quotes never split a command, an escaped character is literal,
+/// and `#` at a word boundary starts a comment running to end of line.
+/// Redirection, substitution, grouping and unbalanced quotes fail closed
+/// (return `None`) so the caller falls back to whole-string equality.
+fn lex_command_segments(cmd: &str) -> Option<Vec<CmdToken>> {
+    let mut tokens: Vec<CmdToken> = Vec::new();
+    let mut word = String::new();
+    let mut has_word = false;
+    let mut quote: Option<char> = None;
+    let mut at_word_start = true;
+    let mut chars = cmd.chars().peekable();
+    while let Some(c) = chars.next() {
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            } else if q == '"' && c == '\\' {
+                if let Some(next) = chars.next() {
+                    word.push(next);
+                }
+            } else {
+                word.push(c);
+            }
+            has_word = true;
+            at_word_start = false;
+            continue;
+        }
+        match c {
+            '\'' | '"' => {
+                quote = Some(c);
+                has_word = true;
+                at_word_start = false;
+            }
+            '\\' => {
+                let next = chars.next()?;
+                word.push(next);
+                has_word = true;
+                at_word_start = false;
+            }
+            ' ' | '\t' => {
+                if has_word {
+                    tokens.push(CmdToken::Word(std::mem::take(&mut word)));
+                    has_word = false;
+                }
+                at_word_start = true;
+            }
+            '\n' | '\r' => {
+                if has_word {
+                    tokens.push(CmdToken::Word(std::mem::take(&mut word)));
+                    has_word = false;
+                }
+                if c == '\r' && chars.peek() == Some(&'\n') {
+                    let _ = chars.next();
+                }
+                tokens.push(CmdToken::Op(CmdOp::Semi));
+                at_word_start = true;
+            }
+            '#' if at_word_start => {
+                // Comment to end of line; the newline itself is handled
+                // by the next loop iteration as a separator.
+                while let Some(&next) = chars.peek() {
+                    if next == '\n' {
+                        break;
+                    }
+                    let _ = chars.next();
+                }
+            }
+            '|' => {
+                if has_word {
+                    tokens.push(CmdToken::Word(std::mem::take(&mut word)));
+                    has_word = false;
+                }
+                if chars.peek() == Some(&'|') {
+                    let _ = chars.next();
+                    tokens.push(CmdToken::Op(CmdOp::Or));
+                } else if chars.peek() == Some(&'&') {
+                    let _ = chars.next();
+                    tokens.push(CmdToken::Op(CmdOp::Pipe));
+                } else {
+                    tokens.push(CmdToken::Op(CmdOp::Pipe));
+                }
+                at_word_start = true;
+            }
+            '&' => {
+                if has_word {
+                    tokens.push(CmdToken::Word(std::mem::take(&mut word)));
+                    has_word = false;
+                }
+                if chars.peek() == Some(&'&') {
+                    let _ = chars.next();
+                    tokens.push(CmdToken::Op(CmdOp::And));
+                } else {
+                    tokens.push(CmdToken::Op(CmdOp::Background));
+                }
+                at_word_start = true;
+            }
+            ';' => {
+                if has_word {
+                    tokens.push(CmdToken::Word(std::mem::take(&mut word)));
+                    has_word = false;
+                }
+                tokens.push(CmdToken::Op(CmdOp::Semi));
+                at_word_start = true;
+            }
+            '>' | '<' | '$' | '`' | '(' | ')' => return None,
+            _ => {
+                word.push(c);
+                has_word = true;
+                at_word_start = false;
+            }
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    if has_word {
+        tokens.push(CmdToken::Word(word));
+    }
+    Some(tokens)
+}
+
+fn split_cmd_tokens(
+    tokens: &[CmdToken],
+) -> Option<(Vec<Vec<String>>, Vec<CmdOp>)> {
+    if tokens.is_empty() {
+        return None;
+    }
+    let mut segments: Vec<Vec<String>> = Vec::new();
+    let mut ops: Vec<CmdOp> = Vec::new();
+    let mut current: Vec<String> = Vec::new();
+    for token in tokens {
+        match token {
+            CmdToken::Word(word) => current.push(word.clone()),
+            CmdToken::Op(op) => {
+                if current.is_empty() {
+                    return None;
+                }
+                segments.push(std::mem::take(&mut current));
+                ops.push(*op);
+            }
+        }
+    }
+    if current.is_empty() {
+        return None;
+    }
+    segments.push(current);
+    Some((segments, ops))
+}
+
+/// The single canonical test-command matcher shared by the session
+/// verification latch and by evidence derivation (`summarize`), so the
+/// `Completed` gate and the reported `verification` can never split-brain.
+///
+/// A command counts only when the expected command is the *final*,
+/// unmasked segment whose exit code determines the shell exit code:
+/// a bare match, or a match preceded by `&&` / `;` (the final command
+/// always runs and its exit code is the shell's). Matches hidden behind
+/// `echo`, `||`, a pipe, a background `&`, a preceding `;`-free wrapper,
+/// quotes (a quoted `"cargo test"` is one word, not two), or comments
+/// never count. When the expected command itself is compound, only an
+/// exactly equal segment/operator sequence counts; when either side
+/// cannot be lexed (redirection, substitution, grouping, ...), only a
+/// whitespace-normalised whole-string equality counts.
+///
+pub(crate) fn command_matches_test_command(actual: &str, expected: &str) -> bool {
+    let actual = actual.trim();
+    let expected = expected.trim();
+    if actual.is_empty() || expected.is_empty() {
+        return false;
+    }
+    let Some(actual_tokens) = lex_command_segments(actual) else {
+        return command_key(actual) == command_key(expected);
+    };
+    let Some(expected_tokens) = lex_command_segments(expected) else {
+        return command_key(actual) == command_key(expected);
+    };
+    let Some((actual_segments, actual_ops)) = split_cmd_tokens(&actual_tokens) else {
+        return command_key(actual) == command_key(expected);
+    };
+    let Some((expected_segments, expected_ops)) = split_cmd_tokens(&expected_tokens) else {
+        return command_key(actual) == command_key(expected);
+    };
+    if expected_segments.len() == 1 {
+        let last = actual_segments.len() - 1;
+        if actual_segments[last] != expected_segments[0] {
+            return false;
+        }
+        actual_segments.len() == 1
+            || matches!(actual_ops[last - 1], CmdOp::And | CmdOp::Semi)
+    } else {
+        actual_segments == expected_segments && actual_ops == expected_ops
+    }
+}
+
 #[derive(Debug, Clone, Default)]
+#[allow(dead_code)]
 struct CallInfo {
     command: Option<String>,
     path: Option<String>,
+    raw_args: Option<String>,
+    run_in_background: bool,
+    turn: Option<i64>,
+    // Dispatch position within its turn; retained as part of the
+    // (turn, seq, tool_call_id) attribution key even though matching
+    // currently prefers `turn` then FIFO order.
+    seq: usize,
 }
 
 fn parse_arguments(raw: &Value) -> Value {
@@ -107,12 +327,18 @@ fn parse_arguments(raw: &Value) -> Value {
     }
 }
 
-/// Extract a command string from an argument object (`command` for bash,
-/// `code` for the Code-Mode `execute` tool).
-fn extract_command(args: &Value) -> Option<String> {
-    args.get("command")
-        .or_else(|| args.get("code"))
-        .and_then(Value::as_str)
+/// Extract a command string from an argument object (`command` or legacy
+/// `cmd` attribution for `bash`, `code` for the Code-Mode `execute` tool).
+fn extract_command(name: &str, args: &Value) -> Option<String> {
+    let raw = match name {
+        "execute" => args.get("code"),
+        "bash" => args.get("command").or_else(|| args.get("cmd")),
+        _ => args
+            .get("command")
+            .or_else(|| args.get("cmd"))
+            .or_else(|| args.get("code")),
+    };
+    raw.and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
@@ -150,7 +376,11 @@ pub fn derive_verification_from_events(
     events: &[Value],
     test_command_override: Option<&str>,
 ) -> VerificationEvidence {
-    let mut calls: std::collections::HashMap<String, CallInfo> = std::collections::HashMap::new();
+    // Queue per `tool_call_id`: ids may repeat across turns, so results are
+    // matched sequentially (preferring the entry from the result's own
+    // `turn`, otherwise FIFO) instead of overwriting earlier dispatches.
+    let mut calls: std::collections::HashMap<String, std::collections::VecDeque<CallInfo>> =
+        std::collections::HashMap::new();
     let mut discovered_test_command: Option<String> = None;
 
     for ev in events {
@@ -170,21 +400,29 @@ pub fn derive_verification_from_events(
                 let Some(tool_calls) = ev.get("tool_calls").and_then(Value::as_array) else {
                     continue;
                 };
-                for call in tool_calls {
+                for (seq, call) in tool_calls.iter().enumerate() {
                     let Some(id) = call.get("id").and_then(Value::as_str) else {
                         continue;
                     };
+                    let raw_name = call.get("name").and_then(Value::as_str).unwrap_or("");
+                    let canonical_name = crate::tools::canonicalize_tool_name(raw_name);
                     let args = call
                         .get("arguments")
                         .map(parse_arguments)
                         .unwrap_or(Value::Null);
-                    calls.insert(
-                        id.to_string(),
-                        CallInfo {
-                            command: extract_command(&args),
-                            path: extract_path(&args),
-                        },
-                    );
+                    let raw_args = serde_json::to_string(&args).ok();
+                    let run_in_background = args
+                        .get("run_in_background")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    calls.entry(id.to_string()).or_default().push_back(CallInfo {
+                        command: extract_command(&canonical_name, &args),
+                        path: extract_path(&args),
+                        raw_args,
+                        run_in_background,
+                        turn: ev.get("turn").and_then(Value::as_i64),
+                        seq,
+                    });
                 }
             }
             _ => {}
@@ -193,21 +431,52 @@ pub fn derive_verification_from_events(
 
     let mut edited_paths: Vec<String> = Vec::new();
     let mut commands_run: Vec<CommandRun> = Vec::new();
+    let mut command_seqs: Vec<usize> = Vec::new();
+    let mut last_verifiable_edit_seq: Option<usize> = None;
+    let mut result_seq: usize = 0;
 
     for ev in events {
         if ev.get("type").and_then(Value::as_str) != Some("tool_result") {
             continue;
         }
+        let this_seq = result_seq;
+        result_seq += 1;
         let raw_name = ev.get("name").and_then(Value::as_str).unwrap_or("");
         let name = crate::tools::canonicalize_tool_name(raw_name);
-        let call = ev
-            .get("tool_call_id")
-            .and_then(Value::as_str)
-            .and_then(|id| calls.get(id));
+        // Consume the next queued dispatch for this id: prefer the entry
+        // from the result's own turn (keyed by (turn, seq, tool_call_id)),
+        // otherwise take the earliest unconsumed dispatch for the id.
+        let call = ev.get("tool_call_id").and_then(Value::as_str).and_then(|id| {
+            let queue = calls.get_mut(id)?;
+            if let Some(turn) = ev.get("turn").and_then(Value::as_i64)
+                && let Some(pos) = queue.iter().position(|c| c.turn == Some(turn))
+            {
+                return queue.remove(pos);
+            }
+            queue.pop_front()
+        });
         let is_error = ev.get("is_error").and_then(Value::as_bool).unwrap_or(false);
         let output = ev.get("output").and_then(Value::as_str).unwrap_or("");
 
         if matches!(name.as_str(), "write_file" | "edit_file" | "ast_replace") && !is_error {
+            let is_verifiable = match call.as_ref().and_then(|c| c.raw_args.as_deref()) {
+                Some(raw_args) => {
+                    crate::runner::session::is_verifiable_code_mutation(&name, raw_args, is_error)
+                }
+                None => {
+                    let fallback = serde_json::json!({
+                        "path": ev.get("path").and_then(Value::as_str).unwrap_or("")
+                    });
+                    crate::runner::session::is_verifiable_code_mutation(
+                        &name,
+                        &fallback.to_string(),
+                        is_error,
+                    )
+                }
+            };
+            if is_verifiable {
+                last_verifiable_edit_seq = Some(this_seq);
+            }
             let path = call
                 .and_then(|c| c.path.clone())
                 .or_else(|| ev.get("path").and_then(Value::as_str).map(str::to_string))
@@ -223,6 +492,16 @@ pub fn derive_verification_from_events(
         }
 
         if !matches!(name.as_str(), "bash" | "execute") {
+            continue;
+        }
+        // A background job spawn returns immediately before the command has
+        // run or exited, so it must never be recorded as a completed run.
+        if call.as_ref().is_some_and(|c| c.run_in_background)
+            || ev
+                .get("run_in_background")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        {
             continue;
         }
         let command = call
@@ -261,10 +540,7 @@ pub fn derive_verification_from_events(
             masked_failure: masked,
             duration_ms: ev.get("duration_ms").and_then(Value::as_u64),
         });
-    }
-
-    if commands_run.len() > MAX_EVIDENCE_COMMANDS {
-        commands_run.drain(..commands_run.len() - MAX_EVIDENCE_COMMANDS);
+        command_seqs.push(this_seq);
     }
 
     let test_command = test_command_override
@@ -273,7 +549,18 @@ pub fn derive_verification_from_events(
         .map(str::to_string)
         .or(discovered_test_command);
 
-    let (test_summary, outcome) = summarize(test_command.as_deref(), &commands_run, &edited_paths);
+    // Summarize over ALL commands first: truncating before this would
+    // false-red `not_run` when the verification run falls out of the
+    // last-20 display window. Only the reported list is truncated, and
+    // the matching verification entry is always retained there.
+    let (test_summary, outcome) = summarize(
+        test_command.as_deref(),
+        &commands_run,
+        &command_seqs,
+        &edited_paths,
+        last_verifiable_edit_seq,
+    );
+    let commands_run = truncate_evidence_commands(commands_run, test_command.as_deref());
 
     VerificationEvidence {
         edited_paths,
@@ -284,30 +571,74 @@ pub fn derive_verification_from_events(
     }
 }
 
+/// Bound `commands_run` to the last [`MAX_EVIDENCE_COMMANDS`] entries for
+/// display, always retaining the last command that matches `test_command`
+/// (dropping the oldest retained entry instead, in chronological order).
+fn truncate_evidence_commands(
+    all: Vec<CommandRun>,
+    test_command: Option<&str>,
+) -> Vec<CommandRun> {
+    if all.len() <= MAX_EVIDENCE_COMMANDS {
+        return all;
+    }
+    let mut keep = vec![false; all.len()];
+    let start = all.len() - MAX_EVIDENCE_COMMANDS;
+    for slot in keep.iter_mut().skip(start) {
+        *slot = true;
+    }
+    if let Some(expected) = test_command.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(match_idx) = all
+            .iter()
+            .rposition(|c| command_matches_test_command(&c.command, expected))
+        && !keep[match_idx]
+    {
+        keep[start] = false;
+        keep[match_idx] = true;
+    }
+    all.into_iter()
+        .zip(keep)
+        .filter_map(|(run, kept)| kept.then_some(run))
+        .collect()
+}
+
 fn summarize(
     test_command: Option<&str>,
     commands_run: &[CommandRun],
+    command_seqs: &[usize],
     edited_paths: &[String],
+    last_verifiable_edit_seq: Option<usize>,
 ) -> (String, String) {
     let any_failed = commands_run
         .iter()
         .any(|c| c.is_error || c.masked_failure || c.exit_code != 0);
     match test_command {
         Some(cmd) => {
-            let key = command_key(cmd);
             let last = commands_run
                 .iter()
+                .enumerate()
                 .rev()
-                .find(|c| command_key(&c.command) == key);
+                .find(|(_, c)| command_matches_test_command(&c.command, cmd));
             match last {
                 None => ("not_run".to_string(), "unverified".to_string()),
-                Some(run) if run.masked_failure => {
+                Some((_, run)) if run.masked_failure => {
                     ("masked_failure".to_string(), "failed".to_string())
                 }
-                Some(run) if run.is_error || run.exit_code != 0 => {
+                Some((_, run)) if run.is_error || run.exit_code != 0 => {
                     ("failed".to_string(), "failed".to_string())
                 }
-                Some(_) => ("passed".to_string(), "verified".to_string()),
+                Some((idx, _)) => {
+                    // A verifiable edit after the last passing run invalidates
+                    // verification until the test command runs again.
+                    if let Some(edit_seq) = last_verifiable_edit_seq
+                        && command_seqs
+                            .get(idx)
+                            .is_some_and(|&pass_seq| edit_seq > pass_seq)
+                    {
+                        ("not_run".to_string(), "unverified".to_string())
+                    } else {
+                        ("passed".to_string(), "verified".to_string())
+                    }
+                }
             }
         }
         None => {
@@ -472,6 +803,120 @@ mod tests {
         ];
         let ev = derive_verification_from_events(&events, None);
         assert!(ev.edited_paths.is_empty());
+    }
+
+    #[test]
+    fn repeated_tool_call_id_matches_results_sequentially() {
+        // The same id is reused on two turns with different commands: the
+        // second dispatch must not overwrite the first, and each result
+        // must be attributed to its own dispatch (by turn, then FIFO).
+        let events = vec![
+            json!({"type":"session_start","test_command":"cargo test"}),
+            json!({"type":"dispatch","turn":1,"tool_calls":[
+                {"id":"b1","name":"bash","arguments":"{\"command\":\"cargo test\"}"}
+            ]}),
+            json!({"type":"tool_result","turn":1,"tool_call_id":"b1","name":"bash","is_error":true,"output":"(exit code 101)\nFAILED"}),
+            json!({"type":"dispatch","turn":2,"tool_calls":[
+                {"id":"b1","name":"bash","arguments":"{\"command\":\"cargo test\"}"}
+            ]}),
+            json!({"type":"tool_result","turn":2,"tool_call_id":"b1","name":"bash","is_error":false,"output":"ok"}),
+        ];
+        let ev = derive_verification_from_events(&events, None);
+        assert_eq!(ev.commands_run.len(), 2);
+        assert_eq!(ev.commands_run[0].exit_code, 101);
+        assert!(ev.commands_run[0].is_error);
+        assert_eq!(ev.commands_run[1].exit_code, 0);
+        assert!(!ev.commands_run[1].is_error);
+        assert_eq!(ev.test_summary, "passed");
+        assert_eq!(ev.outcome, "verified");
+    }
+
+    #[test]
+    fn truncation_keeps_verification_over_all_and_retains_match() {
+        // The verification run is the first of 25 commands, far outside the
+        // last-20 display window: summary must still be `passed` and the
+        // matching entry must still be reported.
+        let mut events = vec![json!({"type":"session_start","test_command":"cargo test"})];
+        events.push(json!({"type":"dispatch","tool_calls":[
+            {"id":"b0","name":"bash","arguments":"{\"command\":\"cargo test\"}"}
+        ]}));
+        events.push(json!({"type":"tool_result","tool_call_id":"b0","name":"bash","is_error":false,"output":"ok"}));
+        for i in 1..25usize {
+            events.push(json!({"type":"dispatch","tool_calls":[
+                {"id":format!("b{i}"),"name":"bash","arguments":serde_json::to_string(&json!({"command":format!("echo {i}")})).unwrap()}
+            ]}));
+            events.push(json!({"type":"tool_result","tool_call_id":format!("b{i}"),"name":"bash","is_error":false,"output":"hi"}));
+        }
+        let ev = derive_verification_from_events(&events, None);
+        assert_eq!(ev.test_summary, "passed");
+        assert_eq!(ev.outcome, "verified");
+        assert_eq!(ev.commands_run.len(), MAX_EVIDENCE_COMMANDS);
+        assert!(
+            ev.commands_run
+                .iter()
+                .any(|c| c.command == "cargo test"),
+            "matching entry must be retained: {:?}",
+            ev.commands_run.iter().map(|c| &c.command).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn canonical_matcher_rejects_masked_wrappers() {
+        let expected = "cargo test --lib";
+        for masked in [
+            "echo cargo test --lib",
+            "cargo test --lib || true",
+            "cargo test --lib || echo fail",
+            "cargo test --lib; echo done",
+            "cargo test --lib && echo done",
+            "cargo test --lib | tail -5",
+            "echo \"cargo test --lib\"",
+            "\"cargo test --lib\"",
+            "echo hi # cargo test --lib",
+            "cargo test --lib-extra",
+            "cargo test",
+        ] {
+            assert!(
+                !command_matches_test_command(masked, expected),
+                "{masked:?} must not match"
+            );
+        }
+        for genuine in [
+            "cargo test --lib",
+            "  cargo   test   --lib  ",
+            "ls && cargo test --lib",
+            "echo hi; cargo test --lib",
+            "cargo test --lib # comment",
+            "\"cargo\" test --lib",
+        ] {
+            assert!(
+                command_matches_test_command(genuine, expected),
+                "{genuine:?} must match"
+            );
+        }
+        // A compound expected command only matches itself exactly.
+        assert!(command_matches_test_command(
+            "cargo test 2>&1 | tail -5",
+            "cargo test 2>&1 | tail -5"
+        ));
+        assert!(!command_matches_test_command(
+            "cargo test | tail -5",
+            "cargo test 2>&1 | tail -5"
+        ));
+    }
+
+    #[test]
+    fn masked_wrappers_do_not_count_as_verification_in_evidence() {
+        let events = vec![
+            json!({"type":"session_start","test_command":"cargo test --lib"}),
+            json!({"type":"dispatch","tool_calls":[
+                {"id":"b1","name":"bash","arguments":"{\"command\":\"cargo test --lib || true\"}"}
+            ]}),
+            json!({"type":"tool_result","tool_call_id":"b1","name":"bash","is_error":false,"output":"ok"}),
+        ];
+        let ev = derive_verification_from_events(&events, None);
+        assert_eq!(ev.test_summary, "not_run");
+        assert_eq!(ev.outcome, "unverified");
     }
 
     #[tokio::test]

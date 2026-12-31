@@ -387,11 +387,7 @@ fn is_readonly_bash_call(tc: &ToolCall) -> bool {
     {
         return false;
     }
-    let Some(cmd) = args
-        .get("command")
-        .or_else(|| args.get("cmd"))
-        .and_then(|v| v.as_str())
-    else {
+    let Some(cmd) = args.get("command").and_then(|v| v.as_str()) else {
         return false;
     };
     crate::tools::shell::readonly::is_read_only_bash_command(cmd)
@@ -558,13 +554,19 @@ fn is_mutating_tool(name: &str) -> bool {
     matches!(name, "edit_file" | "write_file" | "ast_replace" | "bash")
 }
 
-/// The file extensions (ASCII-lowercased) that count as executable / compiled
-/// source code: a successful mutation of a file with one of these extensions is
-/// a change that a build or test command can verify.
-const VERIFIABLE_CODE_EXTENSIONS: [&str; 33] = [
+/// The file extensions (ASCII-lowercased) that count as verifiable source /
+/// build / config: a successful mutation of a file with one of these
+/// extensions is a change that a build or test command can verify. This
+/// includes source languages, build and lock files (`.toml`, `.lock`), CI /
+/// config data (`.yml`, `.yaml`, `.json`), shell / batch scripts
+/// (`.sh`, `.bash`, `.bat`, `.ps1`) and CUDA sources (`.cu`, `.cuh`).
+/// Extensionless build files (`Makefile`) are handled by name in
+/// [`is_verifiable_code_mutation`].
+const VERIFIABLE_CODE_EXTENSIONS: [&str; 42] = [
     "rs", "py", "js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx", "go", "c", "cc", "cpp",
     "cxx", "h", "hpp", "java", "cs", "rb", "php", "swift", "kt", "kts", "scala", "dart", "sol",
-    "hs", "ex", "exs", "lua", "sh", "bash",
+    "hs", "ex", "exs", "lua", "sh", "bash", "toml", "lock", "yml", "yaml", "json", "bat",
+    "ps1", "cu", "cuh",
 ];
 
 /// Pure decision: does a tool call count as a *verifiable code mutation* —
@@ -574,10 +576,10 @@ const VERIFIABLE_CODE_EXTENSIONS: [&str; 33] = [
 /// one of the three file-mutation tools. Otherwise it extracts the `"path"`
 /// argument from `args_json` (via `serde_json`) and rejects any path that
 /// contains a `.scratch` segment. The file extension (ASCII-lowercased) must
-/// be one of [`VERIFIABLE_CODE_EXTENSIONS`] for the call to be verifiable.
-/// Documentation, data, and other non-source files (`.md`, `.json`, `.toml`,
-/// `.yaml`, `.html`, `.css`, `.lock`, extensionless, …) are *not* verifiable:
-/// editing them never requires a build/test verification command.
+/// be one of [`VERIFIABLE_CODE_EXTENSIONS`] — or the basename must be a
+/// build file such as `Makefile` / `Cargo.toml` / `Cargo.lock` — for the
+/// call to be verifiable. Documentation and other inert files (`.md`,
+/// `.html`, `.css`, …) are *not* verifiable.
 ///
 /// This is the loop-proof gate for the post-mutation verification nudge.
 pub(crate) fn is_verifiable_code_mutation(
@@ -594,8 +596,13 @@ pub(crate) fn is_verifiable_code_mutation(
     let Ok(args) = serde_json::from_str::<serde_json::Value>(args_json) else {
         return false;
     };
-    let Some(path) = args.get("path").and_then(|v| v.as_str()) else {
-        return false;
+    let path = match args.get("path").and_then(|v| v.as_str()) {
+        Some(p) if !p.trim().is_empty() => p,
+        _ => {
+            // Path-less `ast_replace` rewrites matching files across the
+            // entire workspace, so it must always arm the verification latch.
+            return tool_name == "ast_replace";
+        }
     };
 
     // A `.scratch` segment (the sanctioned scratchpad) is never verifiable
@@ -604,7 +611,16 @@ pub(crate) fn is_verifiable_code_mutation(
         return false;
     }
 
-    // The ASCII-lowercased extension must be a known source-code extension.
+    // Extensionless / special build filenames are verifiable by name.
+    let base = path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if matches!(base.as_str(), "makefile" | "cargo.toml" | "cargo.lock") {
+        return true;
+    }
+    // The ASCII-lowercased extension must be a known verifiable extension.
     let ext = path.rsplit('.').next().unwrap_or("");
     VERIFIABLE_CODE_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str())
 }
@@ -632,20 +648,44 @@ impl VerificationLatch {
         state.sessions().join(session_id).join(Self::FILE)
     }
 
+    /// Fail-closed latch: when persisted state cannot be trusted, assume
+    /// outstanding verification debt rather than disarmed.
+    fn armed_fail_closed() -> Self {
+        Self {
+            unverified_code_edit: true,
+            last_verification_failed: true,
+            advisory_sent: false,
+        }
+    }
+
     fn load(state: Option<&crate::state::StateDir>, session_id: &str) -> Self {
         let Some(state) = state else {
             return Self::default();
         };
         let path = Self::path(state, session_id);
-        let Ok(raw) = std::fs::read_to_string(&path) else {
-            return Self::default();
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Self::default(),
+            Err(e) => {
+                // An existing but unreadable latch file must fail closed:
+                // a missing file is a fresh session, a present-but-unreadable
+                // one is treated as outstanding verification debt.
+                if std::fs::symlink_metadata(&path).is_ok() {
+                    tracing::warn!(
+                        session = %session_id,
+                        "failed to read persisted verification latch ({e}); failing closed"
+                    );
+                    return Self::armed_fail_closed();
+                }
+                return Self::default();
+            }
         };
         serde_json::from_str(&raw).unwrap_or_else(|e| {
             tracing::warn!(
                 session = %session_id,
-                "failed to parse persisted verification latch: {e}"
+                "failed to parse persisted verification latch: {e}; failing closed"
             );
-            Self::default()
+            Self::armed_fail_closed()
         })
     }
 
@@ -702,17 +742,31 @@ enum VerificationUpdate {
 }
 
 /// Apply the post-mutation verification guard bookkeeping for one executed
-/// tool call: a successful verifiable code mutation arms the latch; a
+/// tool call: a verifiable code mutation — or any non-read-only `bash` /
+/// `execute` call, which may mutate workspace state — arms the latch; a
 /// matching verification command clears it on success and records failure on
 /// error. No-op on the ceiling synthesis turn (tool dispatch is disabled
 /// there).
 ///
 /// When the session carries a dispatch-supplied `test_command`
-/// ([`SessionOptions::test_command`]), only a `bash` call whose `command`
-/// argument contains that exact command counts as verification — an
-/// unrelated `bash` invocation never disarms the latch, and a failed run of
-/// the exact command keeps the verification debt (and the failure flag)
-/// armed.
+/// ([`SessionOptions::test_command`]), only a `bash`/`execute` call whose
+/// command is the exact test command (see
+/// [`crate::task::verification::command_matches_test_command`]) counts as
+/// verification — an unrelated invocation never disarms the latch (a
+/// non-read-only one re-arms it, a read-only `bash` leaves it untouched),
+/// and a failed run of the exact command keeps the verification debt (and
+/// the failure flag) armed until the exact command succeeds after the
+/// last mutation.
+fn is_background_bash_call(tc: &ToolCall) -> bool {
+    if tc.name != "bash" {
+        return false;
+    }
+    serde_json::from_str::<serde_json::Value>(&tc.arguments)
+        .ok()
+        .and_then(|v| v.get("run_in_background").and_then(|b| b.as_bool()))
+        .unwrap_or(false)
+}
+
 fn record_verification_state(
     latch: &mut VerificationLatch,
     break_after_turn: bool,
@@ -723,23 +777,49 @@ fn record_verification_state(
     if break_after_turn {
         return VerificationUpdate::Unchanged;
     }
-    if tc.name == "bash" {
-        if !bash_runs_test_command(tc, test_command) {
-            return VerificationUpdate::Unchanged;
+    if matches!(tc.name.as_str(), "bash" | "execute") {
+        // A background spawn returns immediately before the command has run
+        // or exited; it must never disarm the latch or count as a pass/fail.
+        if is_background_bash_call(tc) {
+            latch.unverified_code_edit = true;
+            return VerificationUpdate::Armed;
         }
-        if test_command.is_none() {
+        if let Some(expected) = test_command.map(str::trim).filter(|c| !c.is_empty()) {
+            if bash_runs_test_command(tc, Some(expected)) {
+                if outcome_is_error {
+                    latch.last_verification_failed = true;
+                    return VerificationUpdate::Failed;
+                }
+                latch.unverified_code_edit = false;
+                latch.last_verification_failed = false;
+                return VerificationUpdate::Verified;
+            }
+            // Unrelated shell / code-mode call: never disarm. Read-only
+            // `bash` (per the shared read-only classifier) cannot mutate,
+            // so it leaves the latch untouched; anything else is a
+            // potential mutation and (re-)arms it, failing closed.
+            if tc.name == "bash" && is_readonly_bash_call(tc) {
+                return VerificationUpdate::Unchanged;
+            }
+            latch.unverified_code_edit = true;
+            return VerificationUpdate::Armed;
+        }
+        // No configured `test_command`: any *succeeding* `bash` counts as
+        // verification, while a failing `bash` keeps verification debt armed
+        // and `execute` is a potential mutation.
+        if tc.name == "bash" {
+            if outcome_is_error {
+                latch.last_verification_failed = true;
+                return VerificationUpdate::Failed;
+            }
             latch.unverified_code_edit = false;
             latch.last_verification_failed = false;
             return VerificationUpdate::Verified;
         }
-        if outcome_is_error {
-            latch.last_verification_failed = true;
-            return VerificationUpdate::Failed;
-        }
-        latch.unverified_code_edit = false;
-        latch.last_verification_failed = false;
-        VerificationUpdate::Verified
-    } else if is_verifiable_code_mutation(&tc.name, &tc.arguments, outcome_is_error) {
+        latch.unverified_code_edit = true;
+        return VerificationUpdate::Armed;
+    }
+    if is_verifiable_code_mutation(&tc.name, &tc.arguments, outcome_is_error) {
         latch.unverified_code_edit = true;
         VerificationUpdate::Armed
     } else {
@@ -770,22 +850,34 @@ fn finish_verification_defer_message(
     }
 }
 
-/// Pure decision: does this `bash` tool call run the dispatch-supplied
-/// `test_command`? With no `test_command` configured, any `bash` call counts
-/// (the latch applies to any `bash` call). With one configured, the call's parsed
-/// JSON `command` argument must *contain* the exact command string; a
-/// different shell invocation does not verify.
+/// Pure decision: does this `bash`/`execute` tool call run the
+/// dispatch-supplied `test_command`? With no `test_command` configured, any
+/// call counts (the latch applies to any `bash` call). With one configured,
+/// the call's parsed command (`command`/`cmd` for `bash`, `code` for
+/// `execute`) must match it exactly under the shared canonical matcher in
+/// [`crate::task::verification::command_matches_test_command`] — masked
+/// wrappers (`echo`, `||`, `;` followed by another command, pipes, quotes,
+/// comments) never count, so the latch and evidence verification cannot
+/// split-brain.
 fn bash_runs_test_command(tc: &ToolCall, test_command: Option<&str>) -> bool {
+    if is_background_bash_call(tc) {
+        return false;
+    }
     let Some(expected) = test_command.map(str::trim).filter(|c| !c.is_empty()) else {
         return true;
     };
     let Ok(args) = serde_json::from_str::<serde_json::Value>(&tc.arguments) else {
         return false;
     };
-    let Some(cmd) = args.get("command").and_then(|v| v.as_str()) else {
+    let field = match tc.name.as_str() {
+        "bash" => "command",
+        "execute" => "code",
+        _ => return false,
+    };
+    let Some(cmd) = args.get(field).and_then(|v| v.as_str()) else {
         return false;
     };
-    cmd.contains(expected)
+    crate::task::verification::command_matches_test_command(cmd, expected)
 }
 
 /// The verification nudge text for a session: names the exact
@@ -2223,20 +2315,18 @@ pub async fn run_session(
                 FileErrorDecision::Break | FileErrorDecision::Ok => {}
             }
             if fuzzy_storm || file_outcome.decision == FileErrorDecision::Break {
-                tracing::warn!(
-                    session = %session_id,
-                    turn = turns,
-                    tool = %tc.name,
-                    file = %file,
-                    "per-file circuit breaker tripped"
-                );
-                let _ = logger.append(serde_json::json!({
-                    "type": "file_error_breaker",
-                    "turn": turns,
-                    "tool": tc.name,
-                    "file": file,
-                }));
-                await_pending_save(&mut pending_save).await;
+                let signal = if file_outcome.decision == FileErrorDecision::Break {
+                    "file_error"
+                } else {
+                    "fuzzy_retry_stagnation"
+                };
+                let streak = if file_outcome.decision == FileErrorDecision::Break
+                    && file_outcome.streak > 0
+                {
+                    file_outcome.streak
+                } else {
+                    TOOL_ERROR_STREAK
+                };
                 let reason = if fuzzy_storm && file_outcome.decision == FileErrorDecision::Ok {
                     format!(
                         "{TOOL_ERROR_STREAK} consecutive failing near-identical `{}` calls \
@@ -2257,6 +2347,27 @@ pub async fn run_session(
                         tc.name
                     )
                 };
+                tracing::warn!(
+                    session = %session_id,
+                    turn = turns,
+                    tool = %tc.name,
+                    file = %file,
+                    signal = signal,
+                    streak = streak,
+                    threshold = TOOL_ERROR_STREAK,
+                    "per-file circuit breaker tripped"
+                );
+                let _ = logger.append(serde_json::json!({
+                    "type": "file_error_breaker",
+                    "turn": turns,
+                    "tool": tc.name,
+                    "file": file,
+                    "signal": signal,
+                    "streak": streak,
+                    "threshold": TOOL_ERROR_STREAK,
+                    "reason": reason,
+                }));
+                await_pending_save(&mut pending_save).await;
                 return Err(RunnerError::AntiThrashBreak { reason });
             }
 
@@ -2371,11 +2482,13 @@ impasse, state your findings and ask for alignment rather than continuing to re-
                 if ct.trim().is_empty() { None } else { Some(ct) }
             });
 
-            let must_wait_for_verification =
-                verification_latch.finish_must_wait(test_command)
-                    && (test_command.is_some() || !has_bash);
+            let must_wait_for_verification = verification_latch.last_verification_failed
+                || (verification_latch.finish_must_wait(test_command)
+                    && (test_command.is_some() || !has_bash));
             let defer_finish_for_verification = must_wait_for_verification
-                && (test_command.is_some() || !verification_latch.advisory_sent);
+                && (test_command.is_some()
+                    || verification_latch.last_verification_failed
+                    || !verification_latch.advisory_sent);
             if defer_finish_for_verification {
                 // Verification intercept: with `test_command` configured this
                 // fires on every finish attempt until the exact command passes
@@ -3085,6 +3198,136 @@ mod tests {
         let _ = std::fs::remove_dir_all(state.root());
     }
 
+    #[test]
+    fn bash_runs_test_command_uses_canonical_matcher() {
+        let expected = Some("cargo test --lib");
+        let runs = |args: &str| bash_runs_test_command(&tc("b", "bash", args), expected);
+        assert!(runs(r#"{"command":"cargo test --lib"}"#));
+        assert!(runs(r#"{"command":"ls && cargo test --lib"}"#));
+        assert!(runs(r#"{"command":"echo hi; cargo test --lib"}"#));
+        for masked in [
+            r#"{"command":"echo cargo test --lib"}"#,
+            r#"{"command":"cargo test --lib || true"}"#,
+            r#"{"command":"cargo test --lib; echo done"}"#,
+            r#"{"command":"cargo test --lib && echo done"}"#,
+            r#"{"command":"cargo test --lib | tail -5"}"#,
+            r#"{"command":"\"cargo test --lib\""}"#,
+            r#"{"command":"echo hi # cargo test --lib"}"#,
+            r#"{"command":"cargo test --lib-extra"}"#,
+        ] {
+            assert!(!runs(masked), "{masked} must not count as verification");
+        }
+        // With no test_command, any bash call counts (historical semantics).
+        assert!(bash_runs_test_command(
+            &tc("b", "bash", r#"{"command":"echo hi"}"#),
+            None
+        ));
+        // `execute` code is matched the same way.
+        assert!(bash_runs_test_command(
+            &tc("e", "execute", r#"{"code":"cargo test --lib"}"#),
+            expected
+        ));
+        assert!(!bash_runs_test_command(
+            &tc("e", "execute", r#"{"code":"print('cargo test --lib')"}"#),
+            expected
+        ));
+    }
+
+    #[test]
+    fn verification_latch_load_fails_closed_on_corrupt_state() {
+        let (state, _guard) = tmp_state();
+        let dir = state.sessions().join("sess_corrupt");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("verification_state.json"), "{not json").unwrap();
+        let latch = VerificationLatch::load(Some(&state), "sess_corrupt");
+        assert!(latch.pending(), "corrupt latch state must fail closed");
+        assert!(latch.unverified_code_edit && latch.last_verification_failed);
+        // A missing latch file is a fresh session, not a failure.
+        let fresh = VerificationLatch::load(Some(&state), "sess_absent");
+        assert!(!fresh.pending());
+    }
+
+    #[test]
+    fn record_verification_state_rejects_masked_and_arms_shell_mutations() {
+        let expected = Some("cargo test --lib");
+        let mut latch = VerificationLatch::default();
+        // Masked wrappers never disarm (and a non-read-only wrapper arms).
+        for masked in [
+            r#"{"command":"echo cargo test --lib"}"#,
+            r#"{"command":"cargo test --lib || true"}"#,
+            r#"{"command":"cargo test --lib; echo done"}"#,
+        ] {
+            assert_eq!(
+                record_verification_state(
+                    &mut latch,
+                    false,
+                    &tc("b", "bash", masked),
+                    false,
+                    expected
+                ),
+                VerificationUpdate::Armed,
+                "{masked} must arm, not verify"
+            );
+        }
+        // Read-only bash leaves the latch untouched.
+        assert_eq!(
+            record_verification_state(
+                &mut latch,
+                false,
+                &tc("b", "bash", r#"{"command":"ls"}"#),
+                false,
+                expected
+            ),
+            VerificationUpdate::Unchanged
+        );
+        // A non-read-only unrelated bash arms even from a disarmed latch.
+        let mut fresh = VerificationLatch::default();
+        assert_eq!(
+            record_verification_state(
+                &mut fresh,
+                false,
+                &tc("b", "bash", r#"{"command":"touch src/lib.rs"}"#),
+                false,
+                expected
+            ),
+            VerificationUpdate::Armed
+        );
+        // `execute` is a potential mutation and arms.
+        assert_eq!(
+            record_verification_state(
+                &mut fresh,
+                false,
+                &tc("e", "execute", r#"{"code":"open('x','w').write('1')"}"#),
+                false,
+                expected
+            ),
+            VerificationUpdate::Armed
+        );
+        // Only the exact command succeeds disarm; a failure stays armed.
+        assert_eq!(
+            record_verification_state(
+                &mut latch,
+                false,
+                &tc("b", "bash", r#"{"command":"cargo test --lib"}"#),
+                true,
+                expected
+            ),
+            VerificationUpdate::Failed
+        );
+        assert!(latch.pending());
+        assert_eq!(
+            record_verification_state(
+                &mut latch,
+                false,
+                &tc("b", "bash", r#"{"command":"cargo test --lib"}"#),
+                false,
+                expected
+            ),
+            VerificationUpdate::Verified
+        );
+        assert!(!latch.pending());
+    }
+
     // Pure gate: only a *successful* source-code mutation by the three file
     // tools counts as verifiable. Errors, non-mutating tools, non-source
     // extensions, `.scratch` paths, and malformed args are all rejected.
@@ -3123,28 +3366,44 @@ mod tests {
             r#"{"path":"pkg/index.ts","pattern":"x"}"#,
             false
         ));
-        // Non-source extensions: not verifiable.
+        // Build / config / CI / CUDA files are verifiable.
         for p in [
-            "README.md",
-            "notes.txt",
+            "Cargo.toml",
+            "Cargo.lock",
+            "Makefile",
+            "makefile",
             "data.json",
             "config.toml",
             "flow.yaml",
             "flow.yml",
+            "build.bat",
+            "deploy.ps1",
+            "kernel.cu",
+            "kernel.cuh",
+            "script.sh",
+        ] {
+            assert!(
+                is_verifiable_code_mutation("write_file", &format!("{{\"path\":\"{p}\"}}"), false),
+                "{p} must be verifiable"
+            );
+        }
+        // Non-source extensions: not verifiable.
+        for p in [
+            "README.md",
+            "notes.txt",
             "paper.tex",
             "index.html",
             "site.css",
-            "Cargo.lock",
         ] {
             assert!(
                 !is_verifiable_code_mutation("write_file", &format!("{{\"path\":\"{p}\"}}"), false),
                 "{p} must not be verifiable"
             );
         }
-        // Extensionless file: not verifiable.
+        // Extensionless non-build file: not verifiable.
         assert!(!is_verifiable_code_mutation(
             "write_file",
-            r#"{"path":"Makefile"}"#,
+            r#"{"path":"LICENSE"}"#,
             false
         ));
         // A `.scratch` segment disqualifies even a source extension.
@@ -3682,7 +3941,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(state.root());
     }
 
-    // (B) Non-code edits are ignored: editing a `.md`, `.toml`, and a
+    // (B) Non-code edits are ignored: editing a `.md`, `.txt`, and a
     // `.scratch/*.rs` file never arms the verification gate, so stopping after
     // them produces zero nudges.
     #[tokio::test]
@@ -3694,7 +3953,7 @@ mod tests {
                 "Updating docs and scratch.",
                 vec![
                     tc("m1", "write_file", r#"{"path":"README.md","content":"hi"}"#),
-                    tc("m2", "edit_file", r#"{"path":"Cargo.toml","content":"x"}"#),
+                    tc("m2", "edit_file", r#"{"path":"notes.txt","content":"x"}"#),
                     tc(
                         "m3",
                         "write_file",
@@ -4067,6 +4326,13 @@ mod tests {
             .collect();
         assert_eq!(breaker.len(), 1, "exactly one breaker event: {events:?}");
         assert_eq!(breaker[0]["file"].as_str(), Some("src/broken.py"));
+        assert_eq!(breaker[0]["signal"].as_str(), Some("fuzzy_retry_stagnation"));
+        assert_eq!(breaker[0]["streak"].as_u64(), Some(4));
+        assert_eq!(breaker[0]["threshold"].as_u64(), Some(4));
+        assert!(
+            breaker[0]["reason"].as_str().is_some_and(|r| r.contains("broken.py")),
+            "breaker event must carry the reason: {breaker:?}"
+        );
 
         let _ = std::fs::remove_dir_all(state.root());
     }
